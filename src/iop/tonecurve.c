@@ -72,13 +72,13 @@ typedef struct dt_iop_tonecurve_node_t
 
 typedef enum dt_iop_tonecurve_autoscale_t
 {
-  s_scale_manual = 0,           // user specified curves
-  s_scale_automatic = 1,        // automatically adjust saturation based on L_out/L_in
-  s_scale_automatic_xyz = 2,    // automatically adjust saturation by
-                                // transforming the curve C to C' like:
-                                // L_out=C(L_in) -> Y_out=C'(Y_in) and applying C' to the X and Z
-                                // channels, too (and then transforming it back to Lab of course)
-  s_scale_automatic_rgb = 3,    // similar to above but use an rgb working space
+  s_scale_manual = 0,        // user specified curves
+  s_scale_automatic = 1,     // automatically adjust saturation based on L_out/L_in
+  s_scale_automatic_xyz = 2, // automatically adjust saturation by
+                             // transforming the curve C to C' like:
+                             // L_out=C(L_in) -> Y_out=C'(Y_in) and applying C' to the X and Z
+                             // channels, too (and then transforming it back to Lab of course)
+  s_scale_automatic_rgb = 3, // similar to above but use an rgb working space
 } dt_iop_tonecurve_autoscale_t;
 
 // parameter structure of tonecurve 1st version, needed for use in legacy_params()
@@ -163,8 +163,8 @@ int flags()
   return IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_ALLOW_TILING;
 }
 
-int legacy_params(dt_iop_module_t *self, const void *const old_params, const int old_version,
-                  void *new_params, const int new_version)
+int legacy_params(dt_iop_module_t *self, const void *const old_params, const int old_version, void *new_params,
+                  const int new_version)
 {
   if(old_version == 1 && new_version == 4)
   {
@@ -329,14 +329,12 @@ void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const 
         {
           // new style handling of a/b curves: lut lookup with two-sided extrapolation;
           // mind the x-axis reversal for the left-handed side
-          out[1] = (a_in > xm_ar)
-                       ? dt_iop_eval_exp(d->unbounded_coeffs_ab, a_in)
-                       : ((a_in < xm_al) ? dt_iop_eval_exp(d->unbounded_coeffs_ab + 3, 1.0f - a_in)
-                                         : d->table[ch_a][CLAMP((int)(a_in * 0x10000ul), 0, 0xffff)]);
-          out[2] = (b_in > xm_br)
-                       ? dt_iop_eval_exp(d->unbounded_coeffs_ab + 6, b_in)
-                       : ((b_in < xm_bl) ? dt_iop_eval_exp(d->unbounded_coeffs_ab + 9, 1.0f - b_in)
-                                         : d->table[ch_b][CLAMP((int)(b_in * 0x10000ul), 0, 0xffff)]);
+          out[1] = (a_in > xm_ar) ? dt_iop_eval_exp(d->unbounded_coeffs_ab, a_in)
+                                  : ((a_in < xm_al) ? dt_iop_eval_exp(d->unbounded_coeffs_ab + 3, 1.0f - a_in)
+                                                    : d->table[ch_a][CLAMP((int)(a_in * 0x10000ul), 0, 0xffff)]);
+          out[2] = (b_in > xm_br) ? dt_iop_eval_exp(d->unbounded_coeffs_ab + 6, b_in)
+                                  : ((b_in < xm_bl) ? dt_iop_eval_exp(d->unbounded_coeffs_ab + 9, 1.0f - b_in)
+                                                    : d->table[ch_b][CLAMP((int)(b_in * 0x10000ul), 0, 0xffff)]);
         }
       }
       else if(autoscale_ab == s_scale_automatic)
@@ -357,16 +355,16 @@ void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const 
       {
         float XYZ[3];
         dt_Lab_to_XYZ(in, XYZ);
-        for(int c=0;c<3;c++)
+        for(int c = 0; c < 3; c++)
           XYZ[c] = (XYZ[c] < xm_L) ? d->table[ch_L][CLAMP((int)(XYZ[c] * 0x10000ul), 0, 0xffff)]
                                    : dt_iop_eval_exp(d->unbounded_coeffs_L, XYZ[c]);
         dt_XYZ_to_Lab(XYZ, out);
       }
       else if(autoscale_ab == s_scale_automatic_rgb)
       {
-        float rgb[3] = {0, 0, 0};
+        float rgb[3] = { 0, 0, 0 };
         dt_Lab_to_prophotorgb(in, rgb);
-        for(int c=0;c<3;c++)
+        for(int c = 0; c < 3; c++)
           rgb[c] = (rgb[c] < xm_L) ? d->table[ch_L][CLAMP((int)(rgb[c] * 0x10000ul), 0, 0xffff)]
                                    : dt_iop_eval_exp(d->unbounded_coeffs_L, rgb[c]);
         dt_prophotorgb_to_Lab(rgb, out);
@@ -465,7 +463,7 @@ void init_presets(dt_iop_module_so_t *self)
   for(int k = 1; k < 5; k++) p.tonecurve[ch_L][k].y = powf(p.tonecurve[ch_L][k].y, 2.2f);
   dt_gui_presets_add_generic(_("high contrast"), self->op, self->version(), &p, sizeof(p), 1);
 
-  for (int k=0; k<sizeof(preset_camera_curves)/sizeof(preset_camera_curves[0]); k++)
+  for(int k = 0; k < sizeof(preset_camera_curves) / sizeof(preset_camera_curves[0]); k++)
   {
     // insert the preset
     dt_gui_presets_add_generic(preset_camera_curves[k].name, self->op, self->version(),
@@ -525,12 +523,12 @@ void commit_params(struct dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pix
   if(p->tonecurve_autoscale_ab == s_scale_automatic_xyz)
   {
     // derive curve for XYZ:
-    for(int k=0;k<0x10000;k++)
+    for(int k = 0; k < 0x10000; k++)
     {
-      float XYZ[3] = {k/(float)0x10000, k/(float)0x10000, k/(float)0x10000};
-      float Lab[3] = {0.0};
+      float XYZ[3] = { k / (float)0x10000, k / (float)0x10000, k / (float)0x10000 };
+      float Lab[3] = { 0.0 };
       dt_XYZ_to_Lab(XYZ, Lab);
-      Lab[0] = d->table[ch_L][CLAMP((int)(Lab[0]/100.0f * 0x10000), 0, 0xffff)];
+      Lab[0] = d->table[ch_L][CLAMP((int)(Lab[0] / 100.0f * 0x10000), 0, 0xffff)];
       dt_Lab_to_XYZ(Lab, XYZ);
       d->table[ch_L][k] = XYZ[1]; // now mapping Y_in to Y_out
     }
@@ -538,12 +536,12 @@ void commit_params(struct dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pix
   else if(p->tonecurve_autoscale_ab == s_scale_automatic_rgb)
   {
     // derive curve for rgb:
-    for(int k=0;k<0x10000;k++)
+    for(int k = 0; k < 0x10000; k++)
     {
-      float rgb[3] = {k/(float)0x10000, k/(float)0x10000, k/(float)0x10000};
-      float Lab[3] = {0.0};
+      float rgb[3] = { k / (float)0x10000, k / (float)0x10000, k / (float)0x10000 };
+      float Lab[3] = { 0.0 };
       dt_prophotorgb_to_Lab(rgb, Lab);
-      Lab[0] = d->table[ch_L][CLAMP((int)(Lab[0]/100.0f * 0x10000), 0, 0xffff)];
+      Lab[0] = d->table[ch_L][CLAMP((int)(Lab[0] / 100.0f * 0x10000), 0, 0xffff)];
       dt_Lab_to_prophotorgb(Lab, rgb);
       d->table[ch_L][k] = rgb[1]; // now mapping G_in to G_out
     }
@@ -648,14 +646,13 @@ void init(dt_iop_module_t *module)
   module->default_params = calloc(1, sizeof(dt_iop_tonecurve_params_t));
   module->default_enabled = 0;
   module->request_histogram |= (DT_REQUEST_ON);
-  module->priority = 676; // module order created by iop_dependencies.py, do not edit!
+  module->priority = 681; // module order created by iop_dependencies.py, do not edit!
   module->params_size = sizeof(dt_iop_tonecurve_params_t);
   module->gui_data = NULL;
   dt_iop_tonecurve_params_t tmp = (dt_iop_tonecurve_params_t){
     { { // three curves (L, a, b) with a number of nodes
         { 0.0, 0.0 },
-        { 1.0, 1.0 }
-      },
+        { 1.0, 1.0 } },
       { { 0.0, 0.0 }, { 0.5, 0.5 }, { 1.0, 1.0 } },
       { { 0.0, 0.0 }, { 0.5, 0.5 }, { 1.0, 1.0 } } },
     { 2, 3, 3 }, // number of nodes per curve
@@ -911,18 +908,21 @@ void gui_init(struct dt_iop_module_t *self)
   // tabs
   c->channel_tabs = GTK_NOTEBOOK(gtk_notebook_new());
 
-  gtk_notebook_append_page(GTK_NOTEBOOK(c->channel_tabs),
-                           GTK_WIDGET(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0)), gtk_label_new(_("  L  ")));
-  gtk_widget_set_tooltip_text(gtk_notebook_get_tab_label(c->channel_tabs, gtk_notebook_get_nth_page(c->channel_tabs, -1)),
-                              _("tonecurve for L channel"));
-  gtk_notebook_append_page(GTK_NOTEBOOK(c->channel_tabs),
-                           GTK_WIDGET(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0)), gtk_label_new(_("  a  ")));
-  gtk_widget_set_tooltip_text(gtk_notebook_get_tab_label(c->channel_tabs, gtk_notebook_get_nth_page(c->channel_tabs, -1)),
-                              _("tonecurve for a channel"));
-  gtk_notebook_append_page(GTK_NOTEBOOK(c->channel_tabs),
-                           GTK_WIDGET(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0)), gtk_label_new(_("  b  ")));
-  gtk_widget_set_tooltip_text(gtk_notebook_get_tab_label(c->channel_tabs, gtk_notebook_get_nth_page(c->channel_tabs, -1)),
-                              _("tonecurve for b channel"));
+  gtk_notebook_append_page(GTK_NOTEBOOK(c->channel_tabs), GTK_WIDGET(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0)),
+                           gtk_label_new(_("  L  ")));
+  gtk_widget_set_tooltip_text(
+      gtk_notebook_get_tab_label(c->channel_tabs, gtk_notebook_get_nth_page(c->channel_tabs, -1)),
+      _("tonecurve for L channel"));
+  gtk_notebook_append_page(GTK_NOTEBOOK(c->channel_tabs), GTK_WIDGET(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0)),
+                           gtk_label_new(_("  a  ")));
+  gtk_widget_set_tooltip_text(
+      gtk_notebook_get_tab_label(c->channel_tabs, gtk_notebook_get_nth_page(c->channel_tabs, -1)),
+      _("tonecurve for a channel"));
+  gtk_notebook_append_page(GTK_NOTEBOOK(c->channel_tabs), GTK_WIDGET(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0)),
+                           gtk_label_new(_("  b  ")));
+  gtk_widget_set_tooltip_text(
+      gtk_notebook_get_tab_label(c->channel_tabs, gtk_notebook_get_nth_page(c->channel_tabs, -1)),
+      _("tonecurve for b channel"));
 
   gtk_widget_show_all(GTK_WIDGET(gtk_notebook_get_nth_page(c->channel_tabs, c->channel)));
   gtk_notebook_set_current_page(GTK_NOTEBOOK(c->channel_tabs), c->channel);
@@ -947,8 +947,8 @@ void gui_init(struct dt_iop_module_t *self)
 
   gtk_widget_add_events(GTK_WIDGET(c->area), GDK_POINTER_MOTION_MASK | GDK_POINTER_MOTION_HINT_MASK
                                                  | GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK
-                                                 | GDK_LEAVE_NOTIFY_MASK | GDK_SCROLL_MASK
-                                                 | GDK_SMOOTH_SCROLL_MASK | GDK_KEY_PRESS_MASK);
+                                                 | GDK_LEAVE_NOTIFY_MASK | GDK_SCROLL_MASK | GDK_SMOOTH_SCROLL_MASK
+                                                 | GDK_KEY_PRESS_MASK);
   gtk_widget_set_can_focus(GTK_WIDGET(c->area), TRUE);
   g_signal_connect(G_OBJECT(c->area), "draw", G_CALLBACK(dt_iop_tonecurve_draw), self);
   g_signal_connect(G_OBJECT(c->area), "button-press-event", G_CALLBACK(dt_iop_tonecurve_button_press), self);
@@ -1018,11 +1018,9 @@ static gboolean dt_iop_tonecurve_draw(GtkWidget *widget, cairo_t *crf, gpointer 
   dt_iop_tonecurve_params_t *p = (dt_iop_tonecurve_params_t *)self->params;
   dt_develop_t *dev = darktable.develop;
 
-  const float color_labels_left[3][3]
-      = { { 0.3f, 0.3f, 0.3f }, { 0.0f, 0.34f, 0.27f }, { 0.0f, 0.27f, 0.58f } };
+  const float color_labels_left[3][3] = { { 0.3f, 0.3f, 0.3f }, { 0.0f, 0.34f, 0.27f }, { 0.0f, 0.27f, 0.58f } };
 
-  const float color_labels_right[3][3]
-      = { { 0.3f, 0.3f, 0.3f }, { 0.53f, 0.08f, 0.28f }, { 0.81f, 0.66f, 0.0f } };
+  const float color_labels_right[3][3] = { { 0.3f, 0.3f, 0.3f }, { 0.53f, 0.08f, 0.28f }, { 0.81f, 0.66f, 0.0f } };
 
   int ch = c->channel;
   int nodes = p->tonecurve_nodes[ch];
@@ -1201,7 +1199,7 @@ static gboolean dt_iop_tonecurve_draw(GtkWidget *widget, cairo_t *crf, gpointer 
         snprintf(text, sizeof(text), "100.00 / 100.00 ( +100.00)");
         pango_layout_set_text(layout, text, -1);
         pango_layout_get_pixel_extents(layout, &ink, NULL);
-        pango_font_description_set_absolute_size(desc, width*1.0/ink.width * PANGO_SCALE);
+        pango_font_description_set_absolute_size(desc, width * 1.0 / ink.width * PANGO_SCALE);
         pango_layout_set_font_description(layout, desc);
 
         cairo_set_source_rgba(cr, 0.7, 0.5, 0.5, 0.33);
@@ -1243,7 +1241,7 @@ static gboolean dt_iop_tonecurve_draw(GtkWidget *widget, cairo_t *crf, gpointer 
     snprintf(text, sizeof(text), "100.00 / 100.00 ( +100.00)");
     pango_layout_set_text(layout, text, -1);
     pango_layout_get_pixel_extents(layout, &ink, NULL);
-    pango_font_description_set_absolute_size(desc, width*1.0/ink.width * PANGO_SCALE);
+    pango_font_description_set_absolute_size(desc, width * 1.0 / ink.width * PANGO_SCALE);
     pango_layout_set_font_description(layout, desc);
 
     const float min_scale_value = ch == ch_L ? 0.0f : -128.0f;
@@ -1265,8 +1263,8 @@ static gboolean dt_iop_tonecurve_draw(GtkWidget *widget, cairo_t *crf, gpointer 
 
     // enlarge selected node
     cairo_set_source_rgb(cr, .9, .9, .9);
-    cairo_arc(cr, tonecurve[c->selected].x * width, -tonecurve[c->selected].y * height, DT_PIXEL_APPLY_DPI(4),
-              0, 2. * M_PI);
+    cairo_arc(cr, tonecurve[c->selected].x * width, -tonecurve[c->selected].y * height, DT_PIXEL_APPLY_DPI(4), 0,
+              2. * M_PI);
     cairo_stroke(cr);
   }
 
@@ -1378,8 +1376,7 @@ static gboolean dt_iop_tonecurve_motion_notify(GtkWidget *widget, GdkEventMotion
     int nearest = -1;
     for(int k = 0; k < nodes; k++)
     {
-      float dist = (my - tonecurve[k].y) * (my - tonecurve[k].y)
-                   + (mx - tonecurve[k].x) * (mx - tonecurve[k].x);
+      float dist = (my - tonecurve[k].y) * (my - tonecurve[k].y) + (mx - tonecurve[k].x) * (mx - tonecurve[k].x);
       if(dist < min)
       {
         min = dist;
@@ -1439,8 +1436,8 @@ static gboolean dt_iop_tonecurve_button_press(GtkWidget *widget, GdkEventButton 
       if(selected == -1) selected = nodes;
       // > 0 -> check distance to left neighbour
       // < nodes -> check distance to right neighbour
-      if(!((selected > 0 && mx - tonecurve[selected - 1].x <= 0.025) ||
-           (selected < nodes && tonecurve[selected].x - mx <= 0.025)))
+      if(!((selected > 0 && mx - tonecurve[selected - 1].x <= 0.025)
+           || (selected < nodes && tonecurve[selected].x - mx <= 0.025)))
       {
         // evaluate the curve at the current x position
         const float y = dt_draw_curve_calc_value(c->minmax_curve[ch], mx);
