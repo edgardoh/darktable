@@ -1,17 +1,19 @@
 /*
     This file is part of darktable,
-    copyright (c) 2011-2014 ulrich pegelow.
-
+    Copyright (C) 2011-2015, 2017 Ulrich Pegelow.
+    Copyright (C) 2012 Michal Babej.
+    Copyright (C) 2022, 2026 Aurélien PIERRE.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -295,56 +297,3 @@ overlay(const float4 in_a, const float4 in_b, const float opacity, const float t
   /* output scaled back pixel */
   return a * scale;
 }
-
-
-#define UNBOUND_L              1
-#define UNBOUND_A              2
-#define UNBOUND_B              4
-#define UNBOUND_SHADOWS_L      UNBOUND_L
-#define UNBOUND_SHADOWS_A      UNBOUND_A
-#define UNBOUND_SHADOWS_B      UNBOUND_B
-#define UNBOUND_HIGHLIGHTS_L   (UNBOUND_L << 3)   /* 8 */
-#define UNBOUND_HIGHLIGHTS_A   (UNBOUND_A << 3)   /* 16 */
-#define UNBOUND_HIGHLIGHTS_B   (UNBOUND_B << 3)   /* 32 */
-
-kernel void 
-shadows_highlights_mix(read_only image2d_t in, read_only image2d_t mask, write_only image2d_t out, 
-                       unsigned int width, unsigned int height, 
-                       const float shadows, const float highlights, const float compress,
-                       const float shadows_ccorrect, const float highlights_ccorrect, 
-                       const unsigned int flags, const int unbound_mask, const float low_approximation,
-                       const float whitepoint)
-{
-  const unsigned int x = get_global_id(0);
-  const unsigned int y = get_global_id(1);
-
-  if(x >= width || y >= height) return;
-
-  float4 io = read_imagef(in, sampleri, (int2)(x, y));
-  float w = io.w;
-  float4 m = (float4)0.0f;
-  float xform;
-  int4 unbound;
-
-  /* blurred, inverted and desaturaed mask in m */
-  m.x = 100.0f - read_imagef(mask, sampleri, (int2)(x, y)).x;
-
-  /* white point adjustment */
-  io.x = io.x > 0.0f ? io.x/whitepoint : io.x;
-  m.x = m.x > 0.0f ? m.x/whitepoint : m.x;
-
-  /* overlay highlights */
-  xform = clamp(1.0f - 0.01f * m.x/(1.0f-compress), 0.0f, 1.0f);
-  unbound = (int4)(flags & UNBOUND_HIGHLIGHTS_L, flags & UNBOUND_HIGHLIGHTS_A, flags & UNBOUND_HIGHLIGHTS_B, unbound_mask);
-  io = overlay(io, m, -highlights, xform, 1.0f - highlights_ccorrect, unbound, low_approximation);
-
-  /* overlay shadows */
-  xform = clamp(0.01f * m.x/(1.0f-compress) - compress/(1.0f-compress), 0.0f, 1.0f);
-  unbound = (int4)(flags & UNBOUND_SHADOWS_L, flags & UNBOUND_SHADOWS_A, flags & UNBOUND_SHADOWS_B, unbound_mask);
-  io = overlay(io, m, shadows, xform, shadows_ccorrect, unbound, low_approximation);
-
-  io.w = w;
-  write_imagef(out, (int2)(x, y), io);
-}
-
-

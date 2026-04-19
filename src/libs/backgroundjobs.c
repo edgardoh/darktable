@@ -1,18 +1,33 @@
 /*
     This file is part of darktable,
-    copyright (c) 2011 Henrik Andersson.
-    copyright (c) 2014 tobias ellinghaus.
-
+    Copyright (C) 2011 Henrik Andersson.
+    Copyright (C) 2011, 2013 Pascal de Bruijn.
+    Copyright (C) 2012-2013 parafin.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2012, 2014-2018 Tobias Ellinghaus.
+    Copyright (C) 2013 johannes hanika.
+    Copyright (C) 2013 Simon Spannagel.
+    Copyright (C) 2014 Edouard Gomez.
+    Copyright (C) 2014-2015 Jérémy Rosen.
+    Copyright (C) 2014, 2020-2021 Pascal Obry.
+    Copyright (C) 2014-2016 Roman Lebedev.
+    Copyright (C) 2019, 2025 Aurélien PIERRE.
+    Copyright (C) 2020 Marco.
+    Copyright (C) 2021 Ralf Brown.
+    Copyright (C) 2022 Aldric Renaudin.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 Nicolas Auffray.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -48,7 +63,7 @@ static void _lib_backgroundjobs_message_updated(dt_lib_module_t *self, dt_lib_ba
                                                 const gchar *message);
 
 
-const char *name(dt_lib_module_t *self)
+const char *name(struct dt_lib_module_t *self)
 {
   return _("background jobs");
 }
@@ -92,18 +107,16 @@ void gui_init(dt_lib_module_t *self)
 
   // iterate over darktable.control->progress_system.list and add everything that is already there and update
   // its gui_data!
-  GList *iter = darktable.control->progress_system.list;
-  while(iter)
+  for(const GList *iter = darktable.control->progress_system.list; iter; iter = g_list_next(iter))
   {
     dt_progress_t *progress = (dt_progress_t *)iter->data;
     void *gui_data = dt_control_progress_get_gui_data(progress);
-    free(gui_data);
+    dt_free(gui_data);
     gui_data = _lib_backgroundjobs_added(self, dt_control_progress_has_progress_bar(progress),
                                          dt_control_progress_get_message(progress));
     dt_control_progress_set_gui_data(progress, gui_data);
     if(dt_control_progress_cancellable(progress)) _lib_backgroundjobs_cancellable(self, gui_data, progress);
     _lib_backgroundjobs_updated(self, gui_data, dt_control_progress_get_progress(progress));
-    iter = g_list_next(iter);
   }
 
   dt_pthread_mutex_unlock(&darktable.control->progress_system.mutex);
@@ -138,7 +151,7 @@ static gboolean _added_gui_thread(gpointer user_data)
   gtk_widget_show_all(params->instance_widget);
   gtk_widget_show(params->self_widget);
 
-  free(params);
+  dt_free(params);
   return FALSE;
 }
 
@@ -147,18 +160,19 @@ static void *_lib_backgroundjobs_added(dt_lib_module_t *self, gboolean has_progr
   // add a new gui thingy
   dt_lib_backgroundjob_element_t *instance
       = (dt_lib_backgroundjob_element_t *)calloc(1, sizeof(dt_lib_backgroundjob_element_t));
-  if(!instance) return NULL;
+  if(IS_NULL_PTR(instance)) return NULL;
   _added_gui_thread_t *params = (_added_gui_thread_t *)malloc(sizeof(_added_gui_thread_t));
-  if(!params)
+  if(IS_NULL_PTR(params))
   {
-    free(instance);
+    dt_free(instance);
     return NULL;
   }
 
   instance->widget = gtk_event_box_new();
 
   /* initialize the ui elements for job */
-  gtk_widget_set_name(GTK_WIDGET(instance->widget), "background_job_eventbox");
+  gtk_widget_set_name(GTK_WIDGET(instance->widget), "background-job-eventbox");
+  dt_gui_add_class(GTK_WIDGET(instance->widget), "dt_big_btn_canvas");
   GtkBox *vbox = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 0));
   instance->hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
   gtk_container_add(GTK_CONTAINER(instance->widget), GTK_WIDGET(vbox));
@@ -201,15 +215,13 @@ static gboolean _destroyed_gui_thread(gpointer user_data)
     gtk_container_remove(GTK_CONTAINER(params->self->widget), params->instance->widget);
   params->instance->widget = NULL;
 
-  /* if jobbox is empty lets hide */
-  GList *childs = gtk_container_get_children(GTK_CONTAINER(params->self->widget));
-  if(!childs) gtk_widget_hide(params->self->widget);
-
-  g_list_free(childs);
+  /* if jobbox is empty let's hide */
+  if(!dt_gui_container_has_children(GTK_CONTAINER(params->self->widget)))
+    gtk_widget_hide(params->self->widget);
 
   // free data
-  free(params->instance);
-  free(params);
+  dt_free(params->instance);
+  dt_free(params);
   return FALSE;
 }
 
@@ -217,7 +229,7 @@ static gboolean _destroyed_gui_thread(gpointer user_data)
 static void _lib_backgroundjobs_destroyed(dt_lib_module_t *self, dt_lib_backgroundjob_element_t *instance)
 {
   _destroyed_gui_thread_t *params = (_destroyed_gui_thread_t *)malloc(sizeof(_destroyed_gui_thread_t));
-  if(!params) return;
+  if(IS_NULL_PTR(params)) return;
   params->self = self;
   params->instance = instance;
   g_main_context_invoke(NULL, _destroyed_gui_thread, params);
@@ -240,12 +252,12 @@ static gboolean _cancellable_gui_thread(gpointer user_data)
   _cancellable_gui_thread_t *params = (_cancellable_gui_thread_t *)user_data;
 
   GtkBox *hbox = GTK_BOX(params->instance->hbox);
-  GtkWidget *button = dtgtk_button_new(dtgtk_cairo_paint_cancel, CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
+  GtkWidget *button = dtgtk_button_new(dtgtk_cairo_paint_cancel, 0, NULL);
   g_signal_connect(G_OBJECT(button), "clicked", G_CALLBACK(_lib_backgroundjobs_cancel_callback_new), params->progress);
   gtk_box_pack_start(hbox, GTK_WIDGET(button), FALSE, FALSE, 0);
   gtk_widget_show_all(button);
 
-  free(params);
+  dt_free(params);
   return FALSE;
 }
 
@@ -257,7 +269,7 @@ static void _lib_backgroundjobs_cancellable(dt_lib_module_t *self, dt_lib_backgr
   if(!darktable.control->running) return;
 
   _cancellable_gui_thread_t *params = (_cancellable_gui_thread_t *)malloc(sizeof(_cancellable_gui_thread_t));
-  if(!params) return;
+  if(IS_NULL_PTR(params)) return;
   params->instance = instance;
   params->progress = progress;
   g_main_context_invoke(NULL, _cancellable_gui_thread, params);
@@ -275,7 +287,7 @@ static gboolean _update_gui_thread(gpointer user_data)
 
   gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(params->instance->progressbar), CLAMP(params->value, 0, 1.0));
 
-  free(params);
+  dt_free(params);
   return FALSE;
 }
 
@@ -286,7 +298,7 @@ static void _lib_backgroundjobs_updated(dt_lib_module_t *self, dt_lib_background
   if(!darktable.control->running) return;
 
   _update_gui_thread_t *params = (_update_gui_thread_t *)malloc(sizeof(_update_gui_thread_t));
-  if(!params) return;
+  if(IS_NULL_PTR(params)) return;
   params->instance = instance;
   params->value = value;
   g_main_context_invoke(NULL, _update_gui_thread, params);
@@ -304,8 +316,8 @@ static gboolean _update_message_gui_thread(gpointer user_data)
 
   gtk_label_set_text(GTK_LABEL(params->instance->label), params->message);
 
-  g_free(params->message);
-  free(params);
+  dt_free(params->message);
+  dt_free(params);
   return FALSE;
 }
 
@@ -316,12 +328,14 @@ static void _lib_backgroundjobs_message_updated(dt_lib_module_t *self, dt_lib_ba
   if(!darktable.control->running) return;
 
   _update_label_gui_thread_t *params = (_update_label_gui_thread_t *)malloc(sizeof(_update_label_gui_thread_t));
-  if(!params) return;
+  if(IS_NULL_PTR(params)) return;
   params->instance = instance;
   params->message = g_strdup(message);
   g_main_context_invoke(NULL, _update_message_gui_thread, params);
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

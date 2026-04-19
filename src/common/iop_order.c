@@ -1,17 +1,35 @@
 /*
     This file is part of darktable,
-    copyright (c) 2018 edgardo hoszowski.
-
+    Copyright (C) 2018-2021, 2023, 2025-2026 Aurélien PIERRE.
+    Copyright (C) 2018-2019 Edgardo Hoszowski.
+    Copyright (C) 2019, 2021 Aldric Renaudin.
+    Copyright (C) 2019 Andreas Schneider.
+    Copyright (C) 2019, 2021 Hanno Schwalm.
+    Copyright (C) 2019 Heiko Bauke.
+    Copyright (C) 2019 Jacques Le Clerc.
+    Copyright (C) 2019 jakubfi.
+    Copyright (C) 2019 luzpaz.
+    Copyright (C) 2019-2022 Pascal Obry.
+    Copyright (C) 2019-2020 Philippe Weyland.
+    Copyright (C) 2019, 2021 Sakari Kapanen.
+    Copyright (C) 2019 Tobias Ellinghaus.
+    Copyright (C) 2020 rawfiner.
+    Copyright (C) 2021 Anna.
+    Copyright (C) 2021 Hubert Kowalski.
+    Copyright (C) 2021 Ralf Brown.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2025 Guillaume Stutin.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -20,484 +38,1769 @@
 #endif
 
 #include "common/darktable.h"
-#include "common/colorspaces_inline_conversions.h"
 #include "common/iop_order.h"
+#include "common/styles.h"
 #include "common/debug.h"
+#include "common/deprecations.h"
 #include "develop/imageop.h"
-#include "develop/imageop_math.h"
 #include "develop/pixelpipe.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define DT_IOP_ORDER_VERSION 2
+#define DT_IOP_ORDER_VERSION 5
 
-static void _ioppr_insert_iop_after(GList **_iop_order_list, GList *history_list, const char *op_new, const char *op_previous, const int dont_move);
-static void _ioppr_insert_iop_before(GList **_iop_order_list, GList *history_list, const char *op_new, const char *op_next, const int dont_move);
-static void _ioppr_move_iop_after(GList **_iop_order_list, const char *op_current, const char *op_prev, const int dont_move);
-static void _ioppr_move_iop_before(GList **_iop_order_list, const char *op_current, const char *op_next, const int dont_move);
+#define DT_IOP_ORDER_INFO (darktable.unmuted & DT_DEBUG_IOPORDER)
 
+static void _ioppr_reset_iop_order(GList *iop_order_list);
+static dt_iop_order_entry_t *dt_ioppr_get_iop_order_entry(GList *iop_order_list, const char *op_name,
+                                                          const int multi_priority);
+static gboolean dt_ioppr_write_iop_order(const dt_iop_order_t kind, GList *iop_order_list, const int32_t imgid);
+static void dt_ioppr_resync_iop_list(dt_develop_t *dev);
+static void dt_ioppr_update_for_entries(dt_develop_t *dev, GList *entry_list, gboolean append);
+static void dt_ioppr_check_duplicate_iop_order(GList **_iop_list, GList *history_list);
+static void dt_ioppr_migrate_iop_order(struct dt_develop_t *dev, const int32_t imgid);
+static GList *dt_ioppr_extract_multi_instances_list(GList *iop_order_list);
+static GList *dt_ioppr_merge_multi_instance_iop_order_list(GList *iop_order_list, GList *multi_instance_list);
 
-/* migrates *_iop_order_list from old_version to the next version (version + 1)
- * limitations:
- * - to move an existing module that is always enabled a new version must be created, otherwise
- *   modules can be added/moved in the current version
- * - a module can't be more than once on the same version
- */
-static int _ioppr_legacy_iop_order_step(GList **_iop_order_list, GList *history_list, const int old_version, const int dont_move)
+const char *iop_order_string[] =
 {
-  int new_version = -1;
+  N_("custom"),
+  N_("legacy"),
+  N_("v3.0 RAW"),
+  N_("v3.0 JPEG")
+};
 
-  // version 1 --> 2
-  if(old_version == 1)
-  {
-    _ioppr_move_iop_after(_iop_order_list, "colorin", "demosaic", dont_move);
-    _ioppr_move_iop_before(_iop_order_list, "colorout", "clahe", dont_move);
-    _ioppr_insert_iop_after(_iop_order_list, history_list, "basicadj", "colorin", dont_move);
-    _ioppr_insert_iop_after(_iop_order_list, history_list, "rgbcurve", "levels", dont_move);
-    _ioppr_insert_iop_after(_iop_order_list, history_list, "lut3d", "grain", dont_move);
-    _ioppr_insert_iop_before(_iop_order_list, history_list, "rgblevels", "rgbcurve", dont_move);
-    _ioppr_move_iop_before(_iop_order_list, "dither", "borders", dont_move);
-
-    new_version = 2;
-  }
-
-  if(new_version <= 0)
-    fprintf(stderr, "[_ioppr_legacy_iop_order_step] missing step migrating from version %i\n", old_version);
-
-  return new_version;
+const char *dt_iop_order_string(const dt_iop_order_t order)
+{
+  if(order >= DT_IOP_ORDER_LAST)
+    return "???";
+  else
+    return iop_order_string[order];
 }
 
-// returns a list of dt_iop_order_rule_t
-// this do not have versions
+// note legacy_order & v30_order have the original iop-order double that is
+// used only for the initial database migration.
+//
+// in the new code only the iop-order as int is used to order the module on the GUI.
+
+// @@_NEW_MODULE: For new module it is required to insert the new module name in both lists below.
+
+const dt_iop_order_entry_t legacy_order[] = {
+  { { 1.0f }, "rawprepare", 0},
+  { { 2.0f }, "invert", 0},
+  { { 3.0f }, "temperature", 0},
+  { { 4.0f }, "highlights", 0},
+  { { 5.0f }, "cacorrect", 0},
+  { { 6.0f }, "hotpixels", 0},
+  { { 7.0f }, "rawdenoise", 0},
+  { { 8.0f }, "demosaic", 0},
+  { { 8.5f }, "detailmask", 0},
+  { { 9.0f }, "mask_manager", 0},
+  { {10.0f }, "denoiseprofile", 0},
+  { {11.0f }, "tonemap", 0},
+  { {12.0f }, "exposure", 0},
+  { {13.0f }, "spots", 0},
+  { {14.0f }, "retouch", 0},
+  { {15.0f }, "lens", 0},
+  { {15.5f }, "cacorrectrgb", 0},
+  { {15.5f }, "initialscale", 0},
+  { {16.0f }, "ashift", 0},
+  { {17.0f }, "liquify", 0},
+  { {18.0f }, "rotatepixels", 0},
+  { {19.0f }, "scalepixels", 0},
+  { {20.0f }, "flip", 0},
+  { {21.0f }, "clipping", 0},
+  { {21.5f }, "toneequal", 0},
+  { {21.7f }, "crop", 0},
+  { {22.0f }, "graduatednd", 0},
+  { {23.0f }, "basecurve", 0},
+  { {24.0f }, "bilateral", 0},
+  { {25.0f }, "profile_gamma", 0},
+  { {26.0f }, "hazeremoval", 0},
+  { {27.0f }, "colorin", 0},
+  { {27.5f }, "channelmixerrgb", 0},
+  { {27.5f }, "diffuse", 0},
+  { {27.5f }, "censorize", 0},
+  { {27.5f }, "negadoctor", 0},
+  { {27.5f }, "blurs", 0},
+  { {27.5f }, "basicadj", 0},
+  { {28.0f }, "colorreconstruct", 0},
+  { {29.0f }, "colorchecker", 0},
+  { {30.0f }, "defringe", 0},
+  { {31.0f }, "equalizer", 0},
+  { {32.0f }, "vibrance", 0},
+  { {33.0f }, "colorbalance", 0},
+  { {33.4f }, "splittoningrgb", 0},
+  { {33.45f }, "colorprimaries", 0},
+  { {33.5f }, "colorbalancergb", 0},
+  { {33.6f }, "colorequal", 0},
+  { {33.7f }, "drawlayer", 0},
+  { {34.0f }, "colorize", 0},
+  { {36.0f }, "colormapping", 0},
+  { {37.0f }, "bloom", 0},
+  { {38.0f }, "nlmeans", 0},
+  { {39.0f }, "globaltonemap", 0},
+  { {40.0f }, "shadhi", 0},
+  { {41.0f }, "atrous", 0},
+  { {42.0f }, "bilat", 0},
+  { {43.0f }, "colorzones", 0},
+  { {44.0f }, "lowlight", 0},
+  { {45.0f }, "monochrome", 0},
+  { {46.0f }, "filmic", 0},
+  { {46.25f }, "crystgrain", 0},
+  { {46.5f }, "filmicrgb", 0},
+  { {47.0f }, "colisa", 0},
+  { {48.0f }, "zonesystem", 0},
+  { {49.0f }, "tonecurve", 0},
+  { {50.0f }, "levels", 0},
+  { {50.2f }, "rgblevels", 0},
+  { {50.5f }, "rgbcurve", 0},
+  { {51.0f }, "relight", 0},
+  { {52.0f }, "colorcorrection", 0},
+  { {53.0f }, "sharpen", 0},
+  { {54.0f }, "lowpass", 0},
+  { {55.0f }, "highpass", 0},
+  { {56.0f }, "grain", 0},
+  { {56.5f }, "lut3d", 0},
+  { {57.0f }, "colorcontrast", 0},
+  { {58.0f }, "colorout", 0},
+  { {59.0f }, "channelmixer", 0},
+  { {60.0f }, "soften", 0},
+  { {61.0f }, "vignette", 0},
+  { {62.0f }, "splittoning", 0},
+  { {63.0f }, "velvia", 0},
+  { {65.0f }, "finalscale", 0},
+  { {66.0f }, "overexposed", 0},
+  { {67.0f }, "rawoverexposed", 0},
+  { {67.5f }, "dither", 0},
+  { {68.0f }, "borders", 0},
+  { {69.0f }, "watermark", 0},
+  { {71.0f }, "gamma", 0},
+  { { 0.0f }, "", 0}
+};
+
+// default order for RAW files, assumed to be linear from start
+const dt_iop_order_entry_t v30_order[] = {
+  { { 1.0 }, "rawprepare", 0},
+  { { 2.0 }, "invert", 0},
+  { { 3.0f }, "temperature", 0},
+  { { 4.0f }, "highlights", 0},
+  { { 5.0f }, "cacorrect", 0},
+  { { 6.0f }, "hotpixels", 0},
+  { { 7.0f }, "rawdenoise", 0},
+  { { 8.0f }, "demosaic", 0},
+  { { 8.5f }, "detailmask", 0},
+  { { 9.0f }, "denoiseprofile", 0},
+  { {10.0f }, "bilateral", 0},
+  { {11.0f }, "rotatepixels", 0},
+  { {12.0f }, "scalepixels", 0},
+  { {13.0f }, "lens", 0},
+  { {13.5f }, "cacorrectrgb", 0}, // correct chromatic aberrations after lens correction so that lensfun
+                                  // does not reintroduce chromatic aberrations when trying to correct them
+  { {14.0f }, "hazeremoval", 0},
+  { {14.0f }, "initialscale", 0},
+  { {15.0f }, "ashift", 0},
+  { {16.0f }, "flip", 0},
+  { {17.0f }, "clipping", 0},
+  { {18.0f }, "liquify", 0},
+  { {19.0f }, "spots", 0},
+  { {20.0f }, "retouch", 0},
+  { {21.0f }, "exposure", 0},
+  { {22.0f }, "mask_manager", 0},
+  { {23.0f }, "tonemap", 0},
+  { {24.0f }, "toneequal", 0},       // last module that need enlarged roi_in
+  { {24.5f }, "crop", 0},            // should go after all modules that may need a wider roi_in
+  { {25.0f }, "graduatednd", 0},
+  { {26.0f }, "profile_gamma", 0},
+  { {28.0f }, "colorin", 0},
+  { {28.5f }, "channelmixerrgb", 0},
+  { {28.5f }, "diffuse", 0},
+  { {28.5f }, "censorize", 0},
+  { {28.5f }, "negadoctor", 0},      // Cineon film encoding comes after scanner input color profile
+  { {28.5f }, "blurs", 0},           // physically-accurate blurs (motion and lens)
+  { {29.0f }, "nlmeans", 0},         // signal processing (denoising)
+                                  //    -> needs a signal as scene-referred as possible (even if it works in Lab)
+  { {30.0f }, "colorchecker", 0},    // calibration to "neutral" exchange colour space
+                                  //    -> improve colour calibration of colorin and reproductibility
+                                  //    of further edits (styles etc.)
+  { {31.0f }, "defringe", 0},        // desaturate fringes in Lab, so needs properly calibrated colours
+                                  //    in order for chromaticity to be meaningful,
+  { {32.0f }, "atrous", 0},          // frequential operation, needs a signal as scene-referred as possible to avoid halos
+  { {33.0f }, "lowpass", 0},         // same
+  { {34.0f }, "highpass", 0},        // same
+  { {35.0f }, "sharpen", 0},         // same, worst than atrous in same use-case, less control overall
+
+  { {37.0f }, "colortransfer", 0},   // probably better if source and destination colours are neutralized in the same
+                                  //    colour exchange space, hence after colorin and colorcheckr,
+                                  //    but apply after frequential ops in case it does non-linear witchcraft,
+                                  //    just to be safe
+  { {38.0f }, "colormapping", 0},    // same
+  { {39.0f }, "channelmixer", 0},    // does exactly the same thing as colorin, aka RGB to RGB matrix conversion,
+                                  //    but coefs are user-defined instead of calibrated and read from ICC profile.
+                                  //    Really versatile yet under-used module, doing linear ops,
+                                  //    very good in scene-referred workflow
+  { {40.0f }, "basicadj", 0},        // module mixing view/model/control at once, usage should be discouraged
+  { {41.0f }, "colorbalance", 0},    // scene-referred color manipulation
+  { {41.4f }, "splittoningrgb", 0},  // keyed CAT16 plus RGB mixer before primary warping
+  { {41.45f }, "colorprimaries", 0}, // editable RGB/CYM primary nodes in dt UCS
+  { {41.5f }, "colorbalancergb", 0}, // scene-referred color manipulation
+  { {41.6f }, "colorequal", 0},      // dynamic hue-defined RGB stretching around the achromatic axis
+  { {41.7f }, "drawlayer", 0},       // TIFF-backed paint layers in scene-referred RGB
+  { {42.0f }, "rgbcurve", 0},        // really versatile way to edit colour in scene-referred and display-referred workflow
+  { {43.0f }, "rgblevels", 0},       // same
+  { {44.0f }, "basecurve", 0},       // conversion from scene-referred to display referred, reverse-engineered
+                                  //    on camera JPEG default look
+  { {45.0f }, "filmic", 0},          // same, but different (parametric) approach
+  { {45.5f }, "crystgrain", 0},      // scene-referred grain, before filmic RGB
+  { {46.0f }, "filmicrgb", 0},       // same, upgraded
+  { {36.0f }, "lut3d", 0},           // apply a creative style or film emulation, possibly non-linear
+  { {47.0f }, "colisa", 0},          // edit contrast while damaging colour
+  { {48.0f }, "tonecurve", 0},       // same
+  { {49.0f }, "levels", 0},          // same
+  { {50.0f }, "shadhi", 0},          // same
+  { {51.0f }, "zonesystem", 0},      // same
+  { {52.0f }, "globaltonemap", 0},   // same
+  { {53.0f }, "relight", 0},         // flatten local contrast while pretending do add lightness
+  { {54.0f }, "bilat", 0},           // improve clarity/local contrast after all the bad things we have done
+                                  //    to it with tonemapping
+  { {55.0f }, "colorcorrection", 0}, // now that the colours have been damaged by contrast manipulations,
+                                  // try to recover them - global adjustment of white balance for shadows and highlights
+  { {56.0f }, "colorcontrast", 0},   // adjust chrominance globally
+  { {57.0f }, "velvia", 0},          // same
+  { {58.0f }, "vibrance", 0},        // same, but more subtle
+  { {60.0f }, "colorzones", 0},      // same, but locally
+  { {61.0f }, "bloom", 0},           // creative module
+  { {62.0f }, "colorize", 0},        // creative module
+  { {63.0f }, "lowlight", 0},        // creative module
+  { {64.0f }, "monochrome", 0},      // creative module
+  { {65.0f }, "grain", 0},           // creative module
+  { {66.0f }, "soften", 0},          // creative module
+  { {67.0f }, "splittoning", 0},     // creative module
+  { {68.0f }, "vignette", 0},        // creative module
+  { {69.0f }, "colorreconstruct", 0},// try to salvage blown areas before ICC intents in LittleCMS2 do things with them.
+  { {70.0f }, "colorout", 0},
+  { {72.0f }, "finalscale", 0},
+  { {73.0f }, "overexposed", 0},
+  { {74.0f }, "rawoverexposed", 0},
+  { {75.0f }, "dither", 0},
+  { {76.0f }, "borders", 0},
+  { {77.0f }, "watermark", 0},
+  { {78.0f }, "gamma", 0},
+  { { 0.0f }, "", 0 }
+};
+
+// default order for JPEG/TIFF/PNG files, non-linear before colorin
+const dt_iop_order_entry_t v30_jpg_order[] = {
+  // the following modules are not used anyway for non-RAW images :
+  { { 1.0 }, "rawprepare", 0 },
+  { { 2.0 }, "invert", 0 },
+  { { 3.0f }, "temperature", 0 },
+  { { 4.0f }, "highlights", 0 },
+  { { 5.0f }, "cacorrect", 0 },
+  { { 6.0f }, "hotpixels", 0 },
+  { { 7.0f }, "rawdenoise", 0 },
+  { { 8.0f }, "demosaic", 0 },
+  { { 8.5f }, "detailmask", 0 },
+  // all the modules between [8; 28] expect linear RGB, so they need to be moved after colorin
+  { { 28.0f }, "colorin", 0 },
+  // moved modules : (copy-pasted in the same order)
+  { { 28.0f }, "denoiseprofile", 0},
+  { { 28.0f }, "bilateral", 0},
+  { { 28.0f }, "rotatepixels", 0},
+  { { 28.0f }, "scalepixels", 0},
+  { { 28.0f }, "lens", 0},
+  { { 28.0f }, "cacorrectrgb", 0}, // correct chromatic aberrations after lens correction so that lensfun
+                                  // does not reintroduce chromatic aberrations when trying to correct them
+  { { 28.0f }, "hazeremoval", 0},
+  { { 28.0f }, "initialscale", 0 },
+  { { 28.0f }, "ashift", 0},
+  { { 28.0f }, "flip", 0},
+  { { 28.0f }, "clipping", 0},
+  { { 28.0f }, "liquify", 0},
+  { { 28.0f }, "spots", 0},
+  { { 28.0f }, "retouch", 0},
+  { { 28.0f }, "exposure", 0},
+  { { 28.0f }, "mask_manager", 0},
+  { { 28.0f }, "tonemap", 0},
+  { { 28.0f }, "toneequal", 0},       // last module that need enlarged roi_in
+  { { 28.0f }, "crop", 0},            // should go after all modules that may need a wider roi_in
+  { { 28.0f }, "graduatednd", 0},
+  { { 28.0f }, "profile_gamma", 0},
+  // from there, it's the same as the raw order
+  { { 28.5f }, "channelmixerrgb", 0 },
+  { { 28.5f }, "diffuse", 0 },
+  { { 28.5f }, "censorize", 0 },
+  { { 28.5f }, "negadoctor", 0 },   // Cineon film encoding comes after scanner input color profile
+  { { 28.5f }, "blurs", 0 },        // physically-accurate blurs (motion and lens)
+  { { 29.0f }, "nlmeans", 0 },      // signal processing (denoising)
+                                    //    -> needs a signal as scene-referred as possible (even if it works in Lab)
+  { { 30.0f }, "colorchecker", 0 }, // calibration to "neutral" exchange colour space
+                                    //    -> improve colour calibration of colorin and reproductibility
+                                    //    of further edits (styles etc.)
+  { { 31.0f }, "defringe", 0 },     // desaturate fringes in Lab, so needs properly calibrated colours
+                                    //    in order for chromaticity to be meaningful,
+  { { 32.0f }, "atrous", 0 }, // frequential operation, needs a signal as scene-referred as possible to avoid halos
+  { { 33.0f }, "lowpass", 0 },       // same
+  { { 34.0f }, "highpass", 0 },      // same
+  { { 35.0f }, "sharpen", 0 },       // same, worst than atrous in same use-case, less control overall
+  { { 38.0f }, "colormapping", 0 },  // same
+  { { 39.0f }, "channelmixer", 0 },  // does exactly the same thing as colorin, aka RGB to RGB matrix conversion,
+                                     //    but coefs are user-defined instead of calibrated and read from ICC
+                                    //    profile. Really versatile yet under-used module, doing linear ops, very
+                                    //    good in scene-referred workflow
+  { { 40.0f }, "basicadj", 0 },        // module mixing view/model/control at once, usage should be discouraged
+  { { 41.0f }, "colorbalance", 0 },    // scene-referred color manipulation
+  { { 41.4f }, "splittoningrgb", 0 },  // keyed CAT16 plus RGB mixer before primary warping
+  { { 41.45f }, "colorprimaries", 0 }, // editable RGB/CYM primary nodes in dt UCS
+  { { 41.5f }, "colorbalancergb", 0 }, // scene-referred color manipulation
+  { { 41.6f }, "colorequal", 0 },      // dynamic hue-defined RGB stretching around the achromatic axis
+  { { 41.7f }, "drawlayer", 0 },       // TIFF-backed paint layers in scene-referred RGB
+  { { 42.0f }, "rgbcurve", 0 },      // really versatile way to edit colour in scene-referred and display-referred
+                                     // workflow
+  { { 43.0f }, "rgblevels", 0 },     // same
+  { { 44.0f }, "basecurve", 0 },     // conversion from scene-referred to display referred, reverse-engineered
+                                     //    on camera JPEG default look
+  { { 45.0f }, "filmic", 0 },        // same, but different (parametric) approach
+  { { 45.5f }, "crystgrain", 0 },       // scene-referred grain, before filmic RGB
+  { { 46.0f }, "filmicrgb", 0 },     // same, upgraded
+  { { 36.0f }, "lut3d", 0 },         // apply a creative style or film emulation, possibly non-linear
+  { { 47.0f }, "colisa", 0 },        // edit contrast while damaging colour
+  { { 48.0f }, "tonecurve", 0 },     // same
+  { { 49.0f }, "levels", 0 },        // same
+  { { 50.0f }, "shadhi", 0 },        // same
+  { { 51.0f }, "zonesystem", 0 },    // same
+  { { 52.0f }, "globaltonemap", 0 }, // same
+  { { 53.0f }, "relight", 0 },       // flatten local contrast while pretending do add lightness
+  { { 54.0f }, "bilat", 0 },         // improve clarity/local contrast after all the bad things we have done
+                                     //    to it with tonemapping
+  { { 55.0f }, "colorcorrection", 0 },  // now that the colours have been damaged by contrast manipulations,
+                                        // try to recover them - global adjustment of white balance for shadows and
+                                        // highlights
+  { { 56.0f }, "colorcontrast", 0 },    // adjust chrominance globally
+  { { 57.0f }, "velvia", 0 },           // same
+  { { 58.0f }, "vibrance", 0 },         // same, but more subtle
+  { { 60.0f }, "colorzones", 0 },       // same, but locally
+  { { 61.0f }, "bloom", 0 },            // creative module
+  { { 62.0f }, "colorize", 0 },         // creative module
+  { { 63.0f }, "lowlight", 0 },         // creative module
+  { { 64.0f }, "monochrome", 0 },       // creative module
+  { { 65.0f }, "grain", 0 },            // creative module
+  { { 66.0f }, "soften", 0 },           // creative module
+  { { 67.0f }, "splittoning", 0 },      // creative module
+  { { 68.0f }, "vignette", 0 },         // creative module
+  { { 69.0f }, "colorreconstruct", 0 }, // try to salvage blown areas before ICC intents in LittleCMS2 do things
+                                        // with them.
+  { { 70.0f }, "colorout", 0 },
+  { { 72.0f }, "finalscale", 0 },
+  { { 73.0f }, "overexposed", 0 },
+  { { 74.0f }, "rawoverexposed", 0 },
+  { { 75.0f }, "dither", 0 },
+  { { 76.0f }, "borders", 0 },
+  { { 77.0f }, "watermark", 0 },
+  { { 78.0f }, "gamma", 0 },
+  { { 0.0f }, "", 0 }
+};
+
+const dt_iop_order_entry_t ansel_jpg_order[] = {
+  // RAW modules. Not used on JPG anyway
+  { { 1.0 }, "rawprepare", 0 },
+  { { 2.0 }, "invert", 0 },
+  { { 4.0f }, "highlights", 0 },
+  { { 5.0f }, "cacorrect", 0 },
+  { { 6.0f }, "hotpixels", 0 },
+  { { 7.0f }, "rawdenoise", 0 },
+  { { 8.0f }, "demosaic", 0 },
+
+  // input color profile: undo RGB TRC/gamma/EOTF
+  { { 28.0f }, "colorin", 0 },
+
+  // so from there we are in "linear RGB", meaning there has probably been some tone curve applied
+  // on the pixels before saving to raster, but now we don't carry the uint8_t encoding
+
+  { { 8.5f }, "detailmask", 0 },
+  { { 3.0f }, "temperature", 0 },
+  { { 28.0f }, "denoiseprofile", 0},
+  { { 28.0f }, "bilateral", 0},  // RGB surface blur
+  { { 28.0f }, "rotatepixels", 0},
+  { { 28.0f }, "scalepixels", 0},
+  { { 28.0f }, "lens", 0},
+  { { 28.0f }, "cacorrectrgb", 0}, // correct chromatic aberrations after lens correction so that lensfun
+                                  // does not reintroduce chromatic aberrations when trying to correct them
+  { { 28.0f }, "hazeremoval", 0},
+  { { 28.0f }, "initialscale", 0 },
+  { { 28.0f }, "ashift", 0},
+  { { 28.0f }, "flip", 0},
+  { { 28.0f }, "clipping", 0},
+  { { 28.0f }, "liquify", 0},
+  { { 28.0f }, "spots", 0},
+  { { 28.0f }, "retouch", 0},
+  { { 28.0f }, "mask_manager", 0},
+
+  // Tone corrections
+  { { 28.0f }, "exposure", 0},
+  { { 68.0f }, "vignette", 0 },       // creative module but emulates lens vignetting, RGB, linear
+  { { 28.0f }, "graduatednd", 0},
+  { { 28.0f }, "toneequal", 0},       // last module that need enlarged roi_in
+  { { 28.0f }, "crop", 0},            // should go after all modules that may need a wider roi_in
+  { { 28.0f }, "profile_gamma", 0},   // shouldn't be needed for JPG
+
+  // from there, it's the same as the raw order
+
+  // Linear color handling
+  { { 28.5f }, "negadoctor", 0 },      // Cineon film encoding comes after scanner input color profile
+  { { 28.5f }, "channelmixerrgb", 0 }, // CAT & new channel mixer
+  { { 39.0f }, "channelmixer", 0 },    // Old channel mixer : used HSL...
+
+  // Linear convolutions
+  { { 28.5f }, "diffuse", 0 },
+  { { 28.5f }, "censorize", 0 },
+  { { 28.5f }, "blurs", 0 },        // physically-accurate blurs (motion and lens)
+
+  // Color work in RGB
+  { { 40.0f }, "basicadj", 0 },        // legacy shit duplicating features
+  { { 41.4f }, "splittoningrgb", 0 },  // keyed CAT16 plus RGB mixer before primary warping
+  { { 41.4f }, "colorprimaries", 0 },  // editable RGB/CYM primary nodes in dt UCS
+  { { 41.0f }, "colorbalance", 0 },    // scene-referred color manipulation
+  { { 41.5f }, "colorbalancergb", 0 }, // scene-referred color manipulation
+  { { 41.6f }, "colorequal", 0 },      // dynamic hue-defined RGB stretching around the achromatic axis
+  { { 41.7f }, "drawlayer", 0 },       // TIFF-backed paint layers in scene-referred RGB
+  { { 45.5f }, "crystgrain", 0 },    // scene-referred grain, before filmic RGB
+
+  // Interpolation for export pipelines: works better before non-linear transforms
+  { { 72.0f }, "finalscale", 0 },    
+
+  { { 28.0f }, "tonemap", 0},         // shitty but at least it's unbounded RGB
+
+  // Display transforms: HDR -> SDR
+  { { 45.0f }, "filmic", 0 },        // same, but different (parametric) approach
+  { { 46.0f }, "filmicrgb", 0 },     // same, upgraded
+  { { 44.0f }, "basecurve", 0 },     // conversion from scene-referred to display referred, reverse-engineered
+                                     //    on camera JPEG default look
+
+  // SDR modules :
+
+  // Wannabe signal-processing modules but they work in Lab so it's shit
+  { { 29.0f }, "nlmeans", 0 },      // denoise
+  { { 31.0f }, "defringe", 0 },     // desaturate fringes
+  { { 54.0f }, "bilat", 0 },         // local contrast
+  { { 32.0f }, "atrous", 0 }, // frequential operation, needs a signal as scene-referred as possible to avoid halos
+  { { 33.0f }, "lowpass", 0 },       // same
+  { { 34.0f }, "highpass", 0 },      // same
+  { { 35.0f }, "sharpen", 0 },       // same, worst than atrous in same use-case, less control overall
+
+  // RGB modules but don't support HDR white
+  { { 36.0f }, "lut3d", 0 },         
+  { { 42.0f }, "rgbcurve", 0 },
+  { { 43.0f }, "rgblevels", 0 },
+  { { 67.0f }, "splittoning", 0 },      // HSL inside
+
+  // Lab color modules
+  { { 30.0f }, "colorchecker", 0 },  // calibration
+  { { 38.0f }, "colormapping", 0 },  // automagic shit. toy filter
+  { { 55.0f }, "colorcorrection", 0 },  // now that the colours have been damaged by contrast manipulations,
+                                        // try to recover them - global adjustment of white balance for shadows and
+                                        // highlights
+  { { 56.0f }, "colorcontrast", 0 },    // adjust chrominance globally
+  { { 57.0f }, "velvia", 0 },           // same
+  { { 58.0f }, "vibrance", 0 },         // same, but more subtle
+  { { 60.0f }, "colorzones", 0 },       // same, but locally
+
+  // Legacy Lab shit that should never have existed
+  { { 47.0f }, "colisa", 0 },        // contrast, lightness, saturation
+  { { 48.0f }, "tonecurve", 0 },     // same
+  { { 49.0f }, "levels", 0 },        // same
+  { { 50.0f }, "shadhi", 0 },        // same
+  { { 51.0f }, "zonesystem", 0 },    // same
+  { { 52.0f }, "globaltonemap", 0 }, 
+
+  // Lab toy filters
+  { { 53.0f }, "relight", 0 },          // tone EQ but worse
+  { { 61.0f }, "bloom", 0 },            // blurs but worse
+  { { 62.0f }, "colorize", 0 },         // somewhere between channel mixer and color balance
+  { { 63.0f }, "lowlight", 0 },         // simulate scotopic (night) vision
+  { { 64.0f }, "monochrome", 0 },       // channel mixer B&W mode but worse
+  { { 65.0f }, "grain", 0 },            // crystgrain but worse
+  { { 66.0f }, "soften", 0 },           // blurs but worse
+  { { 69.0f }, "colorreconstruct", 0 }, // try to salvage blown areas before ICC intents in LittleCMS2 do things
+                                        // with them.
+
+  // Display RGB from there
+  { { 70.0f }, "colorout", 0 },
+  { { 73.0f }, "overexposed", 0 },
+  { { 74.0f }, "rawoverexposed", 0 },
+
+  // Those 2 are shit because they internally rely on display RGB being sRGB
+  // Doesn't work for large gamut displays...
+  { { 76.0f }, "borders", 0 },
+  { { 77.0f }, "watermark", 0 },
+
+  // Hide quantization errors with noise
+  { { 75.0f }, "dither", 0 },
+
+  // Float to uint8 but only for darkroom pipelines. 
+  // Also handles mask previews.
+  { { 78.0f }, "gamma", 0 },
+
+  { { 0.0f }, "", 0 }
+};
+
+// default order for RAW files, assumed to be linear from start
+const dt_iop_order_entry_t ansel_raw_order[] = {
+  // RAW stuff
+  { { 1.0 }, "rawprepare", 0},
+  { { 2.0 }, "invert", 0},
+  { { 3.0f }, "temperature", 0},
+  { { 4.0f }, "highlights", 0},
+  { { 5.0f }, "cacorrect", 0},
+  { { 6.0f }, "hotpixels", 0},
+  { { 7.0f }, "rawdenoise", 0},
+  { { 8.0f }, "demosaic", 0},
+
+  // Sensor RGB
+  { { 9.0f }, "denoiseprofile", 0},
+  { {10.0f }, "bilateral", 0},
+  { {11.0f }, "rotatepixels", 0},
+  { {12.0f }, "scalepixels", 0},
+  { { 8.5f }, "detailmask", 0},
+  { {13.0f }, "lens", 0},
+  { {13.5f }, "cacorrectrgb", 0}, // correct chromatic aberrations after lens correction so that lensfun
+                                  // does not reintroduce chromatic aberrations when trying to correct them
+  { {14.0f }, "hazeremoval", 0},
+
+  { {14.0f }, "initialscale", 0},
+  { {15.0f }, "ashift", 0},
+  { {16.0f }, "flip", 0},
+  { {17.0f }, "clipping", 0},
+  { {18.0f }, "liquify", 0},
+  { {19.0f }, "spots", 0},
+  { {20.0f }, "retouch", 0},
+
+  // From there we support masking in modules
+  { {22.0f }, "mask_manager", 0},
+
+  // Linear tone corrections
+  { {21.0f }, "exposure", 0},
+  { {68.0f }, "vignette", 0 },       // creative module but emulates lens vignetting, RGB, linear
+  { {28.0f }, "graduatednd", 0},
+  { {24.0f }, "toneequal", 0},       // last module that need enlarged roi_in
+  { {24.5f }, "crop", 0},            // should go after all modules that may need a wider roi_in
+
+  // Needed by some very old cameras in RAW mode
+  { {26.0f }, "profile_gamma", 0},
+
+  { {28.0f }, "colorin", 0},
+
+  // from there, it's the same as the JPEG order
+
+  // Linear color handling
+  { { 28.5f }, "negadoctor", 0 },      // Cineon film encoding comes after scanner input color profile
+  { { 28.5f }, "channelmixerrgb", 0 }, // CAT & new channel mixer
+  { { 39.0f }, "channelmixer", 0 },    // Old channel mixer : used HSL...
+
+  // Linear convolutions
+  { { 28.5f }, "diffuse", 0 },
+  { { 28.5f }, "censorize", 0 },
+  { { 28.5f }, "blurs", 0 },        // physically-accurate blurs (motion and lens)
+
+  // Color work in RGB
+  { { 40.0f }, "basicadj", 0 },        // legacy shit duplicating features
+  { { 41.4f }, "splittoningrgb", 0 },  // keyed CAT16 plus RGB mixer before primary warping
+  { { 41.4f }, "colorprimaries", 0 },  // editable RGB/CYM primary nodes in dt UCS
+  { { 41.0f }, "colorbalance", 0 },    // scene-referred color manipulation
+  { { 41.5f }, "colorbalancergb", 0 }, // scene-referred color manipulation
+  { { 41.6f }, "colorequal", 0 },      // dynamic hue-defined RGB stretching around the achromatic axis
+  { { 41.7f }, "drawlayer", 0 },       // TIFF-backed paint layers in scene-referred RGB
+  { { 45.5f }, "crystgrain", 0 },    // scene-referred grain, before filmic RGB
+
+  // Interpolation for export pipelines: works better before non-linear transforms
+  { { 72.0f }, "finalscale", 0 },    
+
+  { { 28.0f }, "tonemap", 0},         // shitty but at least it's unbounded RGB
+
+  // Display transforms: HDR -> SDR
+  { { 45.0f }, "filmic", 0 },        // same, but different (parametric) approach
+  { { 46.0f }, "filmicrgb", 0 },     // same, upgraded
+  { { 44.0f }, "basecurve", 0 },     // conversion from scene-referred to display referred, reverse-engineered
+                                     //    on camera JPEG default look
+
+  // SDR modules :
+
+  // Wannabe signal-processing modules but they work in Lab so it's shit
+  { { 29.0f }, "nlmeans", 0 },      // denoise
+  { { 31.0f }, "defringe", 0 },     // desaturate fringes
+  { { 54.0f }, "bilat", 0 },         // local contrast
+  { { 32.0f }, "atrous", 0 }, // frequential operation, needs a signal as scene-referred as possible to avoid halos
+  { { 33.0f }, "lowpass", 0 },       // same
+  { { 34.0f }, "highpass", 0 },      // same
+  { { 35.0f }, "sharpen", 0 },       // same, worst than atrous in same use-case, less control overall
+
+  // RGB modules but don't support HDR white
+  { { 36.0f }, "lut3d", 0 },         
+  { { 42.0f }, "rgbcurve", 0 },
+  { { 43.0f }, "rgblevels", 0 },
+  { { 67.0f }, "splittoning", 0 },      // HSL inside
+
+  // Lab color modules
+  { { 30.0f }, "colorchecker", 0 },  // calibration
+  { { 38.0f }, "colormapping", 0 },  // automagic shit. toy filter
+  { { 55.0f }, "colorcorrection", 0 },  // now that the colours have been damaged by contrast manipulations,
+                                        // try to recover them - global adjustment of white balance for shadows and
+                                        // highlights
+  { { 56.0f }, "colorcontrast", 0 },    // adjust chrominance globally
+  { { 57.0f }, "velvia", 0 },           // same
+  { { 58.0f }, "vibrance", 0 },         // same, but more subtle
+  { { 60.0f }, "colorzones", 0 },       // same, but locally
+
+  // Legacy Lab shit that should never have existed
+  { { 47.0f }, "colisa", 0 },        // contrast, lightness, saturation
+  { { 48.0f }, "tonecurve", 0 },     // same
+  { { 49.0f }, "levels", 0 },        // same
+  { { 50.0f }, "shadhi", 0 },        // same
+  { { 51.0f }, "zonesystem", 0 },    // same
+  { { 52.0f }, "globaltonemap", 0 }, 
+
+  // Lab toy filters
+  { { 53.0f }, "relight", 0 },          // tone EQ but worse
+  { { 61.0f }, "bloom", 0 },            // blurs but worse
+  { { 62.0f }, "colorize", 0 },         // somewhere between channel mixer and color balance
+  { { 63.0f }, "lowlight", 0 },         // simulate scotopic (night) vision
+  { { 64.0f }, "monochrome", 0 },       // channel mixer B&W mode but worse
+  { { 65.0f }, "grain", 0 },            // crystgrain but worse
+  { { 66.0f }, "soften", 0 },           // blurs but worse
+  { { 69.0f }, "colorreconstruct", 0 }, // try to salvage blown areas before ICC intents in LittleCMS2 do things
+                                        // with them.
+
+  // Display RGB from there
+  { { 70.0f }, "colorout", 0 },
+  { { 73.0f }, "overexposed", 0 },
+  { { 74.0f }, "rawoverexposed", 0 },
+
+  // Those 2 are shit because they internally rely on display RGB being sRGB
+  // Doesn't work for large gamut displays...
+  { { 76.0f }, "borders", 0 },
+  { { 77.0f }, "watermark", 0 },
+
+  // Hide quantization errors with noise
+  { { 75.0f }, "dither", 0 },
+
+  // Float to uint8 but only for darkroom pipelines. 
+  // Also handles mask previews.
+  { { 78.0f }, "gamma", 0 },
+
+  { { 0.0f }, "", 0 }
+};
+
+static void *_dup_iop_order_entry(const void *src, gpointer data);
+static int _count_entries_operation(GList *e_list, const char *operation);
+
+
+/**
+ * @brief Insert a missing module entry before another module in an order list.
+ *
+ * This is used to migrate older/custom lists when new modules appear in
+ * built-in orders.
+ *
+ * @param iop_order_list Order list to update.
+ * @param module Existing module name to insert before.
+ * @param new_module New module name to insert if missing.
+ * @return Updated list head.
+ */
+static GList *_insert_before(GList *iop_order_list, const char *module, const char *new_module)
+{
+  gboolean exists = FALSE;
+
+  // first check that new module is missing
+
+  for(const GList *l = iop_order_list; l; l = g_list_next(l))
+  {
+    const dt_iop_order_entry_t *const restrict entry = (dt_iop_order_entry_t *)l->data;
+    if(!strcmp(entry->operation, new_module))
+    {
+      exists = TRUE;
+      break;
+    }
+  }
+
+  // the insert it if needed
+
+  if(!exists)
+  {
+    for(GList *l = iop_order_list; l; l = g_list_next(l))
+    {
+      const dt_iop_order_entry_t *const restrict entry = (dt_iop_order_entry_t *)l->data;
+
+      if(!strcmp(entry->operation, module))
+      {
+        dt_iop_order_entry_t *new_entry = (dt_iop_order_entry_t *)malloc(sizeof(dt_iop_order_entry_t));
+
+        g_strlcpy(new_entry->operation, new_module, sizeof(new_entry->operation));
+        new_entry->instance = 0;
+        new_entry->o.iop_order = 0;
+
+        iop_order_list = g_list_insert_before(iop_order_list, l, new_entry);
+        break;
+      }
+    }
+  }
+
+  return iop_order_list;
+}
+
+
+dt_iop_order_t dt_ioppr_get_iop_order_version(const int32_t imgid)
+{
+  dt_iop_order_t iop_order_version = DT_IOP_ORDER_ANSEL_RAW;
+
+  // check current iop order version
+  sqlite3_stmt *stmt;
+  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), "SELECT version FROM main.module_order WHERE imgid = ?1",
+                              -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+  if(sqlite3_step(stmt) == SQLITE_ROW)
+  {
+    iop_order_version = sqlite3_column_int(stmt, 0);
+  }
+  sqlite3_finalize(stmt);
+
+  return iop_order_version;
+}
+
+// a rule prevents operations to be switched,
+// that is a prev operation will not be allowed to be moved on top of the next operation.
 GList *dt_ioppr_get_iop_order_rules()
 {
   GList *rules = NULL;
 
-  const dt_iop_order_rule_t rule_entry[] = { { "rawprepare", "invert" },
-                                                { "invert", "temperature" },
-                                                { "temperature", "highlights" },
-                                                { "highlights", "cacorrect" },
-                                                { "cacorrect", "hotpixels" },
-                                                { "hotpixels", "rawdenoise" },
-                                                { "rawdenoise", "demosaic" },
-                                                { "demosaic", "colorin" },
-                                                { "colorin", "colorout" },
-                                                { "colorout", "gamma" },
-                                                { "\0", "\0" } };
+  const dt_iop_order_rule_t rule_entry[] = {
+    { .op_prev = "rawprepare",  .op_next = "invert"      },
+    { .op_prev = "invert",      .op_next = "temperature" },
+    { .op_prev = "temperature", .op_next = "highlights"  },
+    { .op_prev = "highlights",  .op_next = "cacorrect"   },
+    { .op_prev = "cacorrect",   .op_next = "hotpixels"   },
+    { .op_prev = "hotpixels",   .op_next = "rawdenoise"  },
+    { .op_prev = "rawdenoise",  .op_next = "demosaic"    },
+    { .op_prev = "demosaic",    .op_next = "colorin"     },
+    { .op_prev = "colorin",     .op_next = "colorout"    },
+    { .op_prev = "colorout",    .op_next = "gamma"       },
+    { .op_prev = "flip",        .op_next = "crop"        }, // crop GUI broken if flip is done on top
+    { .op_prev = "flip",        .op_next = "clipping"    }, // clipping GUI broken if flip is done on top
+    { .op_prev = "ashift",      .op_next = "clipping"    }, // clipping GUI broken if ashift is done on top
+    { .op_prev = "colorin",     .op_next = "channelmixerrgb"},
+    { "\0", "\0" } };
 
   int i = 0;
   while(rule_entry[i].op_prev[0])
   {
     dt_iop_order_rule_t *rule = calloc(1, sizeof(dt_iop_order_rule_t));
 
-    snprintf(rule->op_prev, sizeof(rule->op_prev), "%s", rule_entry[i].op_prev);
-    snprintf(rule->op_next, sizeof(rule->op_next), "%s", rule_entry[i].op_next);
+    memcpy(rule->op_prev, rule_entry[i].op_prev, sizeof(rule->op_prev));
+    memcpy(rule->op_next, rule_entry[i].op_next, sizeof(rule->op_next));
 
-    rules = g_list_append(rules, rule);
+    rules = g_list_prepend(rules, rule);
     i++;
   }
 
-  return rules;
+  return g_list_reverse(rules);  // list was built in reverse order, so un-reverse it
 }
 
-// first version of iop order, must never be modified
-// it returns a list with the default iop_order per module, starting at 1.0, increment by 1.0
-static GList *_ioppr_get_iop_order_v1()
+GList *dt_ioppr_get_iop_order_link(GList *iop_order_list, const char *op_name, const int multi_priority)
 {
-  GList *iop_order_list = NULL;
+  GList *link = NULL;
 
-  const dt_iop_order_entry_t prior_entry[] = { { 0.0, "rawprepare" },
-                                                  { 0.0, "invert" },
-                                                  { 0.0, "temperature" },
-                                                  { 0.0, "highlights" },
-                                                  { 0.0, "cacorrect" },
-                                                  { 0.0, "hotpixels" },
-                                                  { 0.0, "rawdenoise" },
-                                                  { 0.0, "demosaic" },
-                                                  { 0.0, "mask_manager" },
-                                                  { 0.0, "denoiseprofile" },
-                                                  { 0.0, "tonemap" },
-                                                  { 0.0, "exposure" },
-                                                  { 0.0, "spots" },
-                                                  { 0.0, "retouch" },
-                                                  { 0.0, "lens" },
-                                                  { 0.0, "ashift" },
-                                                  { 0.0, "liquify" },
-                                                  { 0.0, "rotatepixels" },
-                                                  { 0.0, "scalepixels" },
-                                                  { 0.0, "flip" },
-                                                  { 0.0, "clipping" },
-                                                  { 0.0, "graduatednd" },
-                                                  { 0.0, "basecurve" },
-                                                  { 0.0, "bilateral" },
-                                                  { 0.0, "profile_gamma" },
-                                                  { 0.0, "hazeremoval" },
-                                                  { 0.0, "colorin" },
-                                                  { 0.0, "colorreconstruct" },
-                                                  { 0.0, "colorchecker" },
-                                                  { 0.0, "defringe" },
-                                                  { 0.0, "equalizer" },
-                                                  { 0.0, "vibrance" },
-                                                  { 0.0, "colorbalance" },
-                                                  { 0.0, "colorize" },
-                                                  { 0.0, "colortransfer" },
-                                                  { 0.0, "colormapping" },
-                                                  { 0.0, "bloom" },
-                                                  { 0.0, "nlmeans" },
-                                                  { 0.0, "globaltonemap" },
-                                                  { 0.0, "shadhi" },
-                                                  { 0.0, "atrous" },
-                                                  { 0.0, "bilat" },
-                                                  { 0.0, "colorzones" },
-                                                  { 0.0, "lowlight" },
-                                                  { 0.0, "monochrome" },
-                                                  { 0.0, "filmic" },
-                                                  { 0.0, "colisa" },
-                                                  { 0.0, "zonesystem" },
-                                                  { 0.0, "tonecurve" },
-                                                  { 0.0, "levels" },
-                                                  { 0.0, "relight" },
-                                                  { 0.0, "colorcorrection" },
-                                                  { 0.0, "sharpen" },
-                                                  { 0.0, "lowpass" },
-                                                  { 0.0, "highpass" },
-                                                  { 0.0, "grain" },
-                                                  { 0.0, "colorcontrast" },
-                                                  { 0.0, "colorout" },
-                                                  { 0.0, "channelmixer" },
-                                                  { 0.0, "soften" },
-                                                  { 0.0, "vignette" },
-                                                  { 0.0, "splittoning" },
-                                                  { 0.0, "velvia" },
-                                                  { 0.0, "clahe" },
-                                                  { 0.0, "finalscale" },
-                                                  { 0.0, "overexposed" },
-                                                  { 0.0, "rawoverexposed" },
-                                                  { 0.0, "borders" },
-                                                  { 0.0, "watermark" },
-                                                  { 0.0, "dither" },
-                                                  { 0.0, "gamma" },
-                                                  { 0.0, "\0" }
-  };
-
-  int i = 0;
-  while(prior_entry[i].operation[0] != '\0')
+  for(GList *iops_order = iop_order_list; iops_order; iops_order = g_list_next(iops_order))
   {
-    dt_iop_order_entry_t *order_entry = calloc(1, sizeof(dt_iop_order_entry_t));
+    dt_iop_order_entry_t *order_entry = (dt_iop_order_entry_t *)iops_order->data;
 
-    order_entry->iop_order = (double)(i + 1);
-    snprintf(order_entry->operation, sizeof(order_entry->operation), "%s", prior_entry[i].operation);
-
-    iop_order_list = g_list_append(iop_order_list, order_entry);
-    i++;
-  }
-
-  return iop_order_list;
-}
-
-// returns the first iop order entry that matches operation == op_name
-dt_iop_order_entry_t *dt_ioppr_get_iop_order_entry(GList *iop_order_list, const char *op_name)
-{
-  dt_iop_order_entry_t *iop_order_entry = NULL;
-
-  GList *iops_order = g_list_first(iop_order_list);
-  while(iops_order)
-  {
-    dt_iop_order_entry_t *order_entry = (dt_iop_order_entry_t *)(iops_order->data);
-
-    if(strcmp(order_entry->operation, op_name) == 0)
+    if(strcmp(order_entry->operation, op_name) == 0
+       && (order_entry->instance == multi_priority || multi_priority == -1))
     {
-      iop_order_entry = order_entry;
+      link = iops_order;
       break;
     }
-
-    iops_order = g_list_next(iops_order);
   }
 
-  return iop_order_entry;
+  return link;
+}
+
+/**
+ * @brief Return the first order entry matching operation/instance.
+ *
+ * @param iop_order_list Order list.
+ * @param op_name Operation name.
+ * @param multi_priority Instance priority (or -1 for any).
+ * @return Matching entry or NULL.
+ */
+static dt_iop_order_entry_t *dt_ioppr_get_iop_order_entry(GList *iop_order_list, const char *op_name,
+                                                          const int multi_priority)
+{
+  const GList * const restrict link = dt_ioppr_get_iop_order_link(iop_order_list, op_name, multi_priority);
+  if(link)
+    return (dt_iop_order_entry_t *)link->data;
+  else
+    return NULL;
 }
 
 // returns the iop_order associated with the iop order entry that matches operation == op_name
-double dt_ioppr_get_iop_order(GList *iop_order_list, const char *op_name)
+int dt_ioppr_get_iop_order(GList *iop_order_list, const char *op_name, const int multi_priority)
 {
-  double iop_order = DBL_MAX;
-  dt_iop_order_entry_t *order_entry = dt_ioppr_get_iop_order_entry(iop_order_list, op_name);
+  int iop_order = INT_MAX;
+  const dt_iop_order_entry_t *const restrict order_entry =
+    dt_ioppr_get_iop_order_entry(iop_order_list, op_name, multi_priority);
 
   if(order_entry)
-    iop_order = order_entry->iop_order;
+  {
+    iop_order = order_entry->o.iop_order;
+  }
+  else if(!dt_deprecated(op_name))
+    fprintf(stderr, "cannot get iop-order for %s instance %d\n", op_name, multi_priority);
 
   return iop_order;
 }
 
-// insert op_new before op_next on *_iop_order_list
-// it sets the iop_order on op_new
-// if check_history == 1 it check that the generated iop_order do not exists on any module in history
-static void _ioppr_insert_iop_before(GList **_iop_order_list, GList *history_list, const char *op_new, const char *op_next, const int check_history)
+gint dt_sort_iop_list_by_order(gconstpointer a, gconstpointer b)
 {
-  GList *iop_order_list = *_iop_order_list;
-
-  // check that the new operation don't exists on the list
-  if(dt_ioppr_get_iop_order_entry(iop_order_list, op_new) == NULL)
-  {
-    // create a new iop order entry
-    dt_iop_order_entry_t *iop_order_new = (dt_iop_order_entry_t*)calloc(1, sizeof(dt_iop_order_entry_t));
-    snprintf(iop_order_new->operation, sizeof(iop_order_new->operation), "%s", op_new);
-
-    // search for the previous one
-    int position = 0;
-    int found = 0;
-    double iop_order_prev = DBL_MAX;
-    double iop_order_next = DBL_MAX;
-    GList *iops_order = g_list_first(iop_order_list);
-    while(iops_order)
-    {
-      dt_iop_order_entry_t *order_entry = (dt_iop_order_entry_t *)(iops_order->data);
-      if(strcmp(order_entry->operation, op_next) == 0)
-      {
-        iop_order_next = order_entry->iop_order;
-        found = 1;
-        break;
-      }
-      iop_order_prev = order_entry->iop_order;
-      position++;
-
-      iops_order = g_list_next(iops_order);
-    }
-
-    // now we have to check if there's a module with iop_order between iop_order_prev and iop_order_next
-    if(found)
-    {
-      if(!check_history)
-      {
-        GList *history = g_list_first(history_list);
-        while(history)
-        {
-          dt_dev_history_item_t *hist = (dt_dev_history_item_t *)(history->data);
-
-          if(hist->iop_order >= iop_order_prev && hist->iop_order <= iop_order_next)
-            iop_order_prev = hist->iop_order;
-
-          history = g_list_next(history);
-        }
-      }
-    }
-    else
-      fprintf(stderr, "[_ioppr_insert_iop_before] module %s don't exists on iop order list\n", op_next);
-
-    if(found)
-    {
-      // set the iop_order
-      iop_order_new->iop_order = iop_order_prev + (iop_order_next - iop_order_prev) / 2.0;
-
-      // insert it on the proper order
-      iop_order_list = g_list_insert(iop_order_list, iop_order_new, position);
-    }
-  }
-  else
-    fprintf(stderr, "[_ioppr_insert_iop_before] module %s already exists on iop order list\n", op_new);
-
-  *_iop_order_list = iop_order_list;
+  const dt_iop_order_entry_t *const restrict am = (const dt_iop_order_entry_t *)a;
+  const dt_iop_order_entry_t *const restrict bm = (const dt_iop_order_entry_t *)b;
+  if(am->o.iop_order > bm->o.iop_order) return 1;
+  if(am->o.iop_order < bm->o.iop_order) return -1;
+  return 0;
 }
 
-// insert op_new after op_prev on *_iop_order_list
-// it updates the iop_order on op_new
-// if check_history == 1 it check that the generated iop_order do not exists on any module in history
-static void _ioppr_insert_iop_after(GList **_iop_order_list, GList *history_list, const char *op_new, const char *op_prev, const int check_history)
+gint dt_sort_iop_list_by_order_f(gconstpointer a, gconstpointer b)
 {
-  GList *iop_order_list = *_iop_order_list;
-
-  // inserting after op_prev is the same as moving before the very next one after op_prev
-  dt_iop_order_entry_t *prior_next = NULL;
-  GList *iops_order = g_list_last(iop_order_list);
-  while(iops_order)
-  {
-    dt_iop_order_entry_t *order_entry = (dt_iop_order_entry_t *)iops_order->data;
-    if(strcmp(order_entry->operation, op_prev) == 0) break;
-
-    prior_next = order_entry;
-    iops_order = g_list_previous(iops_order);
-  }
-  if(prior_next == NULL)
-  {
-    fprintf(
-        stderr,
-        "[_ioppr_insert_iop_after] can't find module previous to %s while moving %s after it\n",
-        op_prev, op_new);
-  }
-  else
-    _ioppr_insert_iop_before(&iop_order_list, history_list, op_new, prior_next->operation, check_history);
-
-  *_iop_order_list = iop_order_list;
+  const dt_iop_order_entry_t *const restrict am = (const dt_iop_order_entry_t *)a;
+  const dt_iop_order_entry_t *const restrict bm = (const dt_iop_order_entry_t *)b;
+  if(am->o.iop_order_f > bm->o.iop_order_f) return 1;
+  if(am->o.iop_order_f < bm->o.iop_order_f) return -1;
+  return 0;
 }
 
-// moves op_current before op_next by updating the iop_order
-// only if dont_move == FALSE
-static void _ioppr_move_iop_before(GList **_iop_order_list, const char *op_current, const char *op_next, const int dont_move)
+dt_iop_order_t dt_ioppr_get_iop_order_list_kind(GList *iop_order_list)
 {
-  if(dont_move) return;
-
-  GList *iop_order_list = *_iop_order_list;
-
-  int position = 0;
-  int found = 0;
-  dt_iop_order_entry_t *iop_order_prev = NULL;
-  dt_iop_order_entry_t *iop_order_next = NULL;
-  dt_iop_order_entry_t *iop_order_current = NULL;
-  GList *iops_order_current = NULL;
-
-  // search for the current one
-  GList *iops_order = g_list_first(iop_order_list);
-  while(iops_order)
+  // first check if this is the v30 order RAW
+  int k = 0;
+  GList *l = iop_order_list;
+  gboolean ok = TRUE;
+  while(l)
   {
-    dt_iop_order_entry_t *order_entry = (dt_iop_order_entry_t *)(iops_order->data);
-    if(strcmp(order_entry->operation, op_current) == 0)
+    const dt_iop_order_entry_t *const restrict entry = (dt_iop_order_entry_t *)l->data;
+    if(strcmp(v30_order[k].operation, entry->operation))
     {
-      iops_order_current = iops_order;
-      iop_order_current = order_entry;
-      found = 1;
+      ok = FALSE;
       break;
     }
-
-    iops_order = g_list_next(iops_order);
-  }
-
-  if(found)
-  {
-    // remove it from the list
-    iop_order_list = g_list_remove_link(iop_order_list, iops_order_current);
-  }
-  else
-    fprintf(stderr, "[_ioppr_move_iop_before] current module %s don't exists on iop order list\n", op_current);
-
-  // search for the previous and next one
-  if(found)
-  {
-    found = 0;
-    iops_order = g_list_first(iop_order_list);
-    while(iops_order)
+    else
     {
-      dt_iop_order_entry_t *order_entry = (dt_iop_order_entry_t *)(iops_order->data);
-      if(strcmp(order_entry->operation, op_next) == 0)
-      {
-        iop_order_next = order_entry;
-        found = 1;
-        break;
-      }
-      iop_order_prev = order_entry;
-      position++;
-
-      iops_order = g_list_next(iops_order);
+      // skip all the other instance of same module if any
+      while(g_list_next(l)
+            && !strcmp(v30_order[k].operation, ((dt_iop_order_entry_t *)(g_list_next(l)->data))->operation))
+        l = g_list_next(l);
     }
+
+    k++;
+    l = g_list_next(l);
   }
 
-  if(found)
+  if(ok) return DT_IOP_ORDER_ANSEL_RAW;
+
+  // then check if this is the v30 order JPG
+  k = 0;
+  l = iop_order_list;
+  ok = TRUE;
+  while(l)
   {
-    // set the iop_order
-    iop_order_current->iop_order = iop_order_prev->iop_order + (iop_order_next->iop_order - iop_order_prev->iop_order) / 2.0;
+    const dt_iop_order_entry_t *const restrict entry = (dt_iop_order_entry_t *)l->data;
+    if(strcmp(v30_jpg_order[k].operation, entry->operation))
+    {
+      ok = FALSE;
+      break;
+    }
+    else
+    {
+      // skip all the other instance of same module if any
+      while(g_list_next(l)
+            && !strcmp(v30_jpg_order[k].operation, ((dt_iop_order_entry_t *)(g_list_next(l)->data))->operation))
+        l = g_list_next(l);
+    }
 
-    // insert it on the proper order
-    iop_order_list = g_list_insert(iop_order_list, iop_order_current, position);
+    k++;
+    l = g_list_next(l);
   }
-  else
-    fprintf(stderr, "[_ioppr_move_iop_before] next module %s don't exists on iop order list\n", op_next);
 
-  *_iop_order_list = iop_order_list;
+  if(ok) return DT_IOP_ORDER_ANSEL_JPG;
+
+  // then check if this is the legacy order
+  k = 0;
+  l = iop_order_list;
+  ok = TRUE;
+  while(l)
+  {
+    const dt_iop_order_entry_t *const restrict entry = (dt_iop_order_entry_t *)l->data;
+    if(strcmp(legacy_order[k].operation, entry->operation))
+    {
+      ok = FALSE;
+      break;
+    }
+    else
+    {
+      // skip all the other instance of same module if any
+      while(g_list_next(l)
+            && !strcmp(legacy_order[k].operation, ((dt_iop_order_entry_t *)(g_list_next(l)->data))->operation))
+        l = g_list_next(l);
+    }
+
+    k++;
+    l = g_list_next(l);
+  }
+
+  if(ok) return DT_IOP_ORDER_LEGACY;
+
+  return DT_IOP_ORDER_CUSTOM;
 }
 
-// moves op_current after op_prev by updating the iop_order
-// only if dont_move == FALSE
-static void _ioppr_move_iop_after(GList **_iop_order_list, const char *op_current, const char *op_prev, const int dont_move)
+gboolean dt_ioppr_has_multiple_instances(GList *iop_order_list)
 {
-  if(dont_move) return;
+  GList *l = iop_order_list;
 
-  GList *iop_order_list = *_iop_order_list;
-
-  // moving after op_prev is the same as moving before the very next one after op_prev
-  dt_iop_order_entry_t *prior_next = NULL;
-  GList *iops_order = g_list_last(iop_order_list);
-  while(iops_order)
+  while(l)
   {
-    dt_iop_order_entry_t *order_entry = (dt_iop_order_entry_t *)iops_order->data;
-    if(strcmp(order_entry->operation, op_prev) == 0) break;
-
-    prior_next = order_entry;
-    iops_order = g_list_previous(iops_order);
+    GList *next = g_list_next(l);
+    if(next
+       && (strcmp(((dt_iop_order_entry_t *)(l->data))->operation,
+                  ((dt_iop_order_entry_t *)(next->data))->operation) == 0))
+    {
+      return TRUE;
+    }
+    l = next;
   }
-  if(prior_next == NULL)
-  {
-    fprintf(
-        stderr,
-        "[_ioppr_move_iop_after] can't find module previous to %s while moving %s after it\n",
-        op_prev, op_current);
-  }
-  else
-    _ioppr_move_iop_before(&iop_order_list, op_current, prior_next->operation, dont_move);
-
-  *_iop_order_list = iop_order_list;
+  return FALSE;
 }
 
-// returns a list of dt_iop_order_entry_t
-// if *_version == 0 it returns the current version and updates *_version
-GList *dt_ioppr_get_iop_order_list(int *_version)
+/**
+ * @brief Persist an order list for a given image with a specific kind.
+ *
+ * Handles both built-in orders (stores version only) and custom orders
+ * (stores serialized list in DB).
+ *
+ * @param kind Order kind to store.
+ * @param iop_order_list Order list to serialize if needed.
+ * @param imgid Image id.
+ * @return TRUE on success, FALSE on error.
+ */
+static gboolean dt_ioppr_write_iop_order(const dt_iop_order_t kind, GList *iop_order_list, const int32_t imgid)
 {
-  GList *iop_order_list = _ioppr_get_iop_order_v1();
-  int old_version = 1;
-  const int version = ((_version == NULL) || (*_version == 0)) ? DT_IOP_ORDER_VERSION: *_version;
+  sqlite3_stmt *stmt;
 
-  while(old_version < version && old_version > 0)
+  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                              "INSERT OR REPLACE INTO main.module_order VALUES (?1, 0, NULL)", -1,
+                              &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+  if(sqlite3_step(stmt) != SQLITE_DONE) return FALSE;
+  sqlite3_finalize(stmt);
+
+  if(kind == DT_IOP_ORDER_CUSTOM || dt_ioppr_has_multiple_instances(iop_order_list))
   {
-    old_version = _ioppr_legacy_iop_order_step(&iop_order_list, NULL, old_version, FALSE);
+    gchar *iop_list_txt = dt_ioppr_serialize_text_iop_order_list(iop_order_list);
+    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                                "UPDATE main.module_order SET version = ?2, iop_list = ?3 WHERE imgid = ?1", -1,
+                                &stmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, kind);
+    DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 3, iop_list_txt, -1, SQLITE_TRANSIENT);
+    if(sqlite3_step(stmt) != SQLITE_DONE) return FALSE;
+    sqlite3_finalize(stmt);
+
+    dt_free(iop_list_txt);
+  }
+  else
+  {
+    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                                "UPDATE main.module_order SET version = ?2, iop_list = NULL WHERE imgid = ?1", -1,
+                                &stmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, kind);
+    if(sqlite3_step(stmt) != SQLITE_DONE) return FALSE;
+    sqlite3_finalize(stmt);
   }
 
-  if(old_version != version)
+  return TRUE;
+}
+
+gboolean dt_ioppr_write_iop_order_list(GList *iop_order_list, const int32_t imgid)
+{
+  const dt_iop_order_t kind = dt_ioppr_get_iop_order_list_kind(iop_order_list);
+  return dt_ioppr_write_iop_order(kind, iop_order_list, imgid);
+}
+
+/**
+ * @brief Build an order list from a static entry table.
+ *
+ * @param entries Zero-terminated array of @ref dt_iop_order_entry_t.
+ * @return Newly-allocated order list.
+ */
+GList *_table_to_list(const dt_iop_order_entry_t entries[])
+{
+  GList *iop_order_list = NULL;
+  int k = 0;
+  while(entries[k].operation[0])
   {
-    fprintf(stderr, "[dt_ioppr_get_iop_order_list] error building iop_order_list to version %i\n", version);
+    dt_iop_order_entry_t *entry = (dt_iop_order_entry_t *)malloc(sizeof(dt_iop_order_entry_t));
+
+    g_strlcpy(entry->operation, entries[k].operation, sizeof(entry->operation));
+    entry->instance = 0;
+    entry->o.iop_order_f = entries[k].o.iop_order_f;
+    iop_order_list = g_list_prepend(iop_order_list, entry);
+
+    k++;
   }
 
-  if(_version && *_version == 0 && old_version > 0) *_version = old_version;
+  return g_list_reverse(iop_order_list);  // list was built in reverse order, so un-reverse it
+}
+
+GList *dt_ioppr_get_iop_order_list_version(dt_iop_order_t version)
+{
+  GList *iop_order_list = NULL;
+
+  if(version == DT_IOP_ORDER_LEGACY)
+  {
+    iop_order_list = _table_to_list(legacy_order);
+  }
+  else if(version == DT_IOP_ORDER_V30)
+  {
+    iop_order_list = _table_to_list(v30_order);
+  }
+  else if(version == DT_IOP_ORDER_V30_JPG)
+  {
+    iop_order_list = _table_to_list(v30_jpg_order);
+  }
+  else if(version == DT_IOP_ORDER_ANSEL_RAW)
+  {
+    iop_order_list = _table_to_list(ansel_raw_order);
+  }
+  else if(version == DT_IOP_ORDER_ANSEL_JPG)
+  {
+    iop_order_list = _table_to_list(ansel_jpg_order);
+  }
+
 
   return iop_order_list;
 }
 
-// sets the iop_order on each module of *_iop_list
-// iop_order is set only for base modules, multi-instances will be flagged as unused with DBL_MAX
-// if a module do not exists on iop_order_list it is flagged as unused with DBL_MAX
-void dt_ioppr_set_default_iop_order(GList **_iop_list, GList *iop_order_list)
+gboolean dt_ioppr_has_iop_order_list(int32_t imgid)
 {
-  GList *iop_list = *_iop_list;
+  gboolean result = FALSE;
+  sqlite3_stmt *stmt;
 
-  GList *modules = g_list_first(iop_list);
+  // clang-format off
+  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                              "SELECT version, iop_list"
+                              " FROM main.module_order"
+                              " WHERE imgid=?1", -1, &stmt, NULL);
+  // clang-format on
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+
+  if(sqlite3_step(stmt) == SQLITE_ROW)
+  {
+    result = (sqlite3_column_type(stmt, 1) != SQLITE_NULL);
+  }
+
+  sqlite3_finalize(stmt);
+
+  return result;
+}
+
+GList *dt_ioppr_get_iop_order_list(int32_t imgid, gboolean sorted)
+{
+  GList *iop_order_list = NULL;
+
+  if(imgid > 0)
+  {
+    sqlite3_stmt *stmt;
+
+    // we read the iop-order-list in the preset table, the actual version is
+    // the first int32_t serialized into the io_params. This is then a sequential
+    // search, but there will not be many such presets and we do call this routine
+    // only when loading an image and when changing the iop-order.
+
+    // clang-format off
+    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                                "SELECT version, iop_list"
+                                " FROM main.module_order"
+                                " WHERE imgid=?1", -1, &stmt, NULL);
+    // clang-format on
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+
+    if(sqlite3_step(stmt) == SQLITE_ROW)
+    {
+      const dt_iop_order_t version = sqlite3_column_int(stmt, 0);
+      const gboolean has_iop_list = (sqlite3_column_type(stmt, 1) != SQLITE_NULL);
+
+      if(version == DT_IOP_ORDER_CUSTOM || has_iop_list)
+      {
+        const char *buf = (char *)sqlite3_column_text(stmt, 1);
+        if(buf) iop_order_list = dt_ioppr_deserialize_text_iop_order_list(buf);
+
+        if(!iop_order_list)
+        {
+          // preset not found, fall back to last built-in version, will be loaded below
+          fprintf(stderr, "[dt_ioppr_get_iop_order_list] error building iop_order_list imgid %d\n", imgid);
+        }
+        else
+        {
+          // @@_NEW_MODULE: For new module it is required to insert the new module name in the iop-order list here.
+          //                The insertion can be done depending on the current iop-order list kind.
+          _insert_before(iop_order_list, "nlmeans", "negadoctor");
+          _insert_before(iop_order_list, "negadoctor", "channelmixerrgb");
+          _insert_before(iop_order_list, "negadoctor", "censorize");
+          _insert_before(iop_order_list, "rgbcurve", "colorbalancergb");
+          _insert_before(iop_order_list, "colorbalancergb", "colorprimaries");
+          _insert_before(iop_order_list, "colorprimaries", "splittoningrgb");
+          _insert_before(iop_order_list, "drawlayer", "colorequal");
+          _insert_before(iop_order_list, "rgbcurve", "drawlayer");
+          _insert_before(iop_order_list, "ashift", "cacorrectrgb");
+          _insert_before(iop_order_list, "graduatednd", "crop");
+          _insert_before(iop_order_list, "colorbalance", "diffuse");
+          _insert_before(iop_order_list, "nlmeans", "blurs");
+          _insert_before(iop_order_list, "ashift", "initialscale");
+          _insert_before(iop_order_list, "filmicrgb", "crystgrain");
+          _insert_before(iop_order_list, "maskmanager", "detailmask");
+        }
+      }
+      else if(version == DT_IOP_ORDER_LEGACY)
+      {
+        iop_order_list = _table_to_list(legacy_order);
+      }
+      else if(version == DT_IOP_ORDER_V30)
+      {
+        iop_order_list = _table_to_list(v30_order);
+      }
+      else if(version == DT_IOP_ORDER_V30_JPG)
+      {
+        iop_order_list = _table_to_list(v30_jpg_order);
+      }
+      else if(version == DT_IOP_ORDER_ANSEL_RAW)
+      {
+        iop_order_list = _table_to_list(ansel_raw_order);
+      }
+      else if(version == DT_IOP_ORDER_ANSEL_JPG)
+      {
+        iop_order_list = _table_to_list(ansel_jpg_order);
+      }
+      else
+        fprintf(stderr, "[dt_ioppr_get_iop_order_list] invalid iop order version %d for imgid %d\n", version, imgid);
+
+      if(iop_order_list)
+      {
+        _ioppr_reset_iop_order(iop_order_list);
+      }
+    }
+
+    sqlite3_finalize(stmt);
+  }
+
+  // fallback to last iop order list (also used to initialize the pipe when imgid = UNKNOWN_IMAGE)
+  // and new image not yet loaded or whose history has been reset.
+  if(!iop_order_list) iop_order_list = _table_to_list(ansel_raw_order);
+
+  if(sorted) iop_order_list = g_list_sort(iop_order_list, dt_sort_iop_list_by_order);
+
+  return iop_order_list;
+}
+
+/**
+ * @brief Reset iop_order values to a sequential order for a list.
+ *
+ * Ensures the list has monotonically increasing iop_order values.
+ *
+ * @param iop_order_list Order list to normalize.
+ */
+static void _ioppr_reset_iop_order(GList *iop_order_list)
+{
+  // iop-order must start with a number > 0 and be incremented. There is no
+  // other constraints.
+  int iop_order = 1;
+  for(const GList *l = iop_order_list; l; l = g_list_next(l))
+  {
+    dt_iop_order_entry_t *e = (dt_iop_order_entry_t *)l->data;
+    e->o.iop_order = iop_order++;
+  }
+}
+
+/**
+ * @brief Resynchronize dev->iop list order against dev->iop_order_list.
+ *
+ * This updates each module's iop_order and then sorts the module list.
+ *
+ * @param dev Develop context.
+ */
+static void dt_ioppr_resync_iop_list(dt_develop_t *dev)
+{
+  // make sure that the iop_order_list does not contains possibly removed modules
+
+  GList *l = dev->iop_order_list;
+  while(l)
+  {
+    GList *next = g_list_next(l); // need to get next pointer now, as we may be deleting this node
+    const dt_iop_order_entry_t *const restrict e = (dt_iop_order_entry_t *)l->data;
+    const dt_iop_module_t *const restrict mod = dt_iop_get_module_by_op_priority(dev->iop, e->operation, e->instance);
+    if(IS_NULL_PTR(mod))
+    {
+      dev->iop_order_list = g_list_remove_link(dev->iop_order_list, l);
+    }
+
+    l = next;
+  }
+}
+
+void dt_ioppr_resync_pipeline(dt_develop_t *dev, const int32_t imgid, const char *msg, gboolean check_duplicates)
+{
+  dt_ioppr_resync_modules_order(dev);
+  dt_ioppr_resync_iop_list(dev);
+  if(check_duplicates) dt_ioppr_check_duplicate_iop_order(&dev->iop, dev->history);
+  if(msg) dt_ioppr_check_iop_order(dev, imgid, msg);
+}
+
+void dt_ioppr_resync_modules_order(dt_develop_t *dev)
+{
+  _ioppr_reset_iop_order(dev->iop_order_list);
+
+  // and reset all module iop_order
+
+  GList *modules = dev->iop;
   while(modules)
   {
     dt_iop_module_t *mod = (dt_iop_module_t *)(modules->data);
+    GList *next = g_list_next(modules);
 
-    if(mod->multi_priority == 0)
+    // modules with iop_order set to INT_MAX we keep them as they will be removed (non visible)
+    // _update_iop_visibility.
+    if(mod->iop_order != INT_MAX)
+      mod->iop_order = dt_ioppr_get_iop_order(dev->iop_order_list, mod->op, mod->multi_priority);
+
+    modules = next;
+  }
+
+  dev->iop = g_list_sort(dev->iop, dt_sort_iop_by_order);
+}
+
+void dt_ioppr_rebuild_iop_order_from_modules(struct dt_develop_t *dev, GList *ordered_modules)
+{
+  if(IS_NULL_PTR(dev) || !ordered_modules) return;
+
+  GList *new_iop_order_list = NULL;
+  int order = 1;
+
+  for(const GList *l = ordered_modules; l; l = g_list_next(l))
+  {
+    const dt_iop_module_t *mod = (const dt_iop_module_t *)l->data;
+    if(IS_NULL_PTR(mod)) continue;
+
+    dt_iop_order_entry_t *entry = (dt_iop_order_entry_t *)calloc(1, sizeof(dt_iop_order_entry_t));
+    g_strlcpy(entry->operation, mod->op, sizeof(entry->operation));
+    entry->instance = mod->multi_priority;
+    g_strlcpy(entry->name, mod->multi_name, sizeof(entry->name));
+    entry->o.iop_order = order++;
+    new_iop_order_list = g_list_append(new_iop_order_list, entry);
+  }
+
+  if(new_iop_order_list)
+  {
+    g_list_free_full(dev->iop_order_list, dt_free_gpointer);
+    dev->iop_order_list = new_iop_order_list;
+    dt_ioppr_resync_modules_order(dev);
+  }
+}
+
+// sets the iop_order on each module of *_iop_list
+// iop_order is set only for base modules, multi-instances will be flagged as unused with INT_MAX
+// if a module do not exists on iop_order_list it is flagged as unused with INT_MAX
+void dt_ioppr_set_default_iop_order(dt_develop_t *dev, const int32_t imgid)
+{
+  // get the iop-order for this image
+
+  GList *iop_order_list = dt_ioppr_get_iop_order_list(imgid, FALSE);
+
+  // we assign a single iop-order to each module
+
+  _ioppr_reset_iop_order(iop_order_list);
+
+  if(dev->iop_order_list)
+  {
+    g_list_free_full(dev->iop_order_list, dt_free_gpointer);
+    dev->iop_order_list = NULL;
+  }
+  dev->iop_order_list = iop_order_list;
+
+  // we now set the module list given to this iop-order
+
+  dt_ioppr_resync_modules_order(dev);
+}
+
+/**
+ * @brief Apply a new order list by reloading history and rebuilding UI/pipelines.
+ *
+ * @param dev Develop context.
+ * @param imgid Image id.
+ */
+static void dt_ioppr_migrate_iop_order(struct dt_develop_t *dev, const int32_t imgid)
+{
+  dt_ioppr_set_default_iop_order(dev, imgid);
+  dt_dev_reload_history_items(dev, dev->image_storage.id);
+  dt_dev_history_gui_update(dev);
+  dt_dev_history_pixelpipe_update(dev, TRUE);
+  dt_dev_history_notify_change(dev, imgid);
+}
+
+void dt_ioppr_change_iop_order(struct dt_develop_t *dev, const int32_t imgid, GList *new_iop_list)
+{
+  GList *iop_list = dt_ioppr_iop_order_copy_deep(new_iop_list);
+  GList *mi = dt_ioppr_extract_multi_instances_list(darktable.develop->iop_order_list);
+
+  if(mi) iop_list = dt_ioppr_merge_multi_instance_iop_order_list(iop_list, mi);
+
+  dt_dev_write_history(darktable.develop, FALSE);
+  dt_ioppr_write_iop_order(DT_IOP_ORDER_CUSTOM, iop_list, imgid);
+  g_list_free_full(iop_list, dt_free_gpointer);
+  iop_list = NULL;
+
+  dt_ioppr_migrate_iop_order(darktable.develop, imgid);
+}
+
+/**
+ * @brief Extract all order entries that have multiple instances.
+ *
+ * @param iop_order_list Order list to scan.
+ * @return List of duplicated entries corresponding to multi-instance ops.
+ */
+static GList *dt_ioppr_extract_multi_instances_list(GList *iop_order_list)
+{
+  GList *mi = NULL;
+
+  for(const GList *l = iop_order_list; l; l = g_list_next(l))
+  {
+    const dt_iop_order_entry_t *const restrict entry = (dt_iop_order_entry_t *)l->data;
+
+    if(_count_entries_operation(iop_order_list, entry->operation) > 1)
     {
-      mod->iop_order = dt_ioppr_get_iop_order(iop_order_list, mod->op);
+      dt_iop_order_entry_t *copy = (dt_iop_order_entry_t *)_dup_iop_order_entry((void *)entry, NULL);
+      mi = g_list_prepend(mi, copy);
     }
-    // muti-instances will be set by read history
+  }
+
+  return g_list_reverse(mi);  // list was built in reverse order, so un-reverse it
+}
+
+/**
+ * @brief Merge an operation's multiple instances into the order list.
+ *
+ * Updates instance numbers in-place and inserts additional entries as needed.
+ *
+ * @param iop_order_list Base order list.
+ * @param operation Operation name.
+ * @param multi_instance_list List of instances for that operation.
+ * @return Updated order list.
+ */
+GList *dt_ioppr_merge_module_multi_instance_iop_order_list(GList *iop_order_list,
+                                                           const char *operation, GList *multi_instance_list)
+{
+  const int count_to = _count_entries_operation(iop_order_list, operation);
+
+  int item_nb = 0;
+
+  GList *link = iop_order_list;
+
+  for(const GList *l = multi_instance_list; l; l = g_list_next(l))
+  {
+    dt_iop_order_entry_t *entry = (dt_iop_order_entry_t *)l->data;
+
+    item_nb++;
+
+    if(item_nb <= count_to)
+    {
+      link = dt_ioppr_get_iop_order_link(link, operation, -1);
+      dt_iop_order_entry_t *e = (dt_iop_order_entry_t *)link->data;
+      e->instance = entry->instance;
+
+      // free this entry as not merged into the list
+      dt_free(entry);
+
+      // next replace should happen to any module after this one
+      link = g_list_next(link);
+    }
     else
     {
-      mod->iop_order = DBL_MAX;
+      iop_order_list = g_list_insert_before(iop_order_list, link, entry);
+    }
+  }
+
+  // if needed removes all other instance of this operation which are superfluous
+  if(g_list_shorter_than(multi_instance_list, count_to))
+  {
+    while(link)
+    {
+      const dt_iop_order_entry_t *const restrict entry = (dt_iop_order_entry_t *)link->data;
+      GList *next = g_list_next(link);
+      if(strcmp(operation, entry->operation) == 0)
+      {
+        iop_order_list = g_list_remove_link(iop_order_list, link);
+      }
+
+      link = next;
+    }
+  }
+
+  return iop_order_list;
+}
+
+/**
+ * @brief Merge multiple-instance entries into an order list.
+ *
+ * Groups all instances of the same operation together, then merges them
+ * back into the main list while preserving relative ordering.
+ *
+ * @param iop_order_list Base order list to update.
+ * @param multi_instance_list List of entries containing multiple instances.
+ * @return Updated order list.
+ */
+static GList *dt_ioppr_merge_multi_instance_iop_order_list(GList *iop_order_list, GList *multi_instance_list)
+{
+  GList *op = NULL;
+
+  GList *copy = dt_ioppr_iop_order_copy_deep(multi_instance_list);
+  GList *l = copy;
+
+  while(l)
+  {
+    dt_iop_order_entry_t *entry = (dt_iop_order_entry_t *)l->data;
+    GList *l_next = g_list_next(l);
+
+    op = g_list_append(op, entry);
+
+    copy = g_list_remove_link(copy, l);
+
+    GList *mi = l_next;
+    while(mi)
+    {
+      GList *next = g_list_next(mi);
+      dt_iop_order_entry_t *mi_entry = (dt_iop_order_entry_t *)mi->data;
+      if(strcmp(entry->operation, mi_entry->operation) == 0)
+      {
+        op = g_list_append(op, mi_entry);
+        copy = g_list_remove_link(copy, mi);
+      }
+
+      mi = next;
     }
 
-    modules = g_list_next(modules);
-  }
-  // we need to set the right order
-  iop_list = g_list_sort(iop_list, dt_sort_iop_by_order);
+    // copy operation as entry may be freed
+    char operation[20];
+    memcpy(operation, entry->operation, sizeof(entry->operation));
 
-  *_iop_list = iop_list;
+    iop_order_list = dt_ioppr_merge_module_multi_instance_iop_order_list(iop_order_list, operation, op);
+
+    g_list_free(op);
+    op = NULL;
+
+    l = copy;
+  }
+
+  return iop_order_list;
+}
+
+/**
+ * @brief Count module instances and track their highest priorities.
+ *
+ * @param iop Module list.
+ * @param operation Operation name to count.
+ * @param max_multi_priority Output: maximum multi_priority among all instances.
+ * @param count Output: total number of instances.
+ * @param max_multi_priority_enabled Output: maximum multi_priority among enabled instances.
+ * @param count_enabled Output: number of enabled instances.
+ */
+static void _count_iop_module(GList *iop, const char *operation, int *max_multi_priority, int *count,
+                              int *max_multi_priority_enabled, int *count_enabled)
+{
+  *max_multi_priority = 0;
+  *count = 0;
+  *max_multi_priority_enabled = 0;
+  *count_enabled = 0;
+
+  for(const GList *modules = iop; modules; modules = g_list_next(modules))
+  {
+    const dt_iop_module_t *const restrict mod = (dt_iop_module_t *)modules->data;
+    if(!strcmp(mod->op, operation))
+    {
+      (*count)++;
+      if(*max_multi_priority < mod->multi_priority) *max_multi_priority = mod->multi_priority;
+
+      if(mod->enabled)
+      {
+        (*count_enabled)++;
+        if(*max_multi_priority_enabled < mod->multi_priority) *max_multi_priority_enabled = mod->multi_priority;
+      }
+    }
+  }
+
+  assert(*count >= *count_enabled);
+}
+
+/**
+ * @brief Count order-list entries matching an operation name.
+ *
+ * @param e_list Entry list.
+ * @param operation Operation name to match.
+ * @return Count of entries.
+ */
+static int _count_entries_operation(GList *e_list, const char *operation)
+{
+  int count = 0;
+
+  for(const GList *l = e_list; l; l = g_list_next(l))
+  {
+    dt_iop_order_entry_t *ep = (dt_iop_order_entry_t *)l->data;
+    if(!strcmp(ep->operation, operation)) count++;
+  }
+
+  return count;
+}
+
+/**
+ * @brief Check if an operation was already handled earlier in the list.
+ *
+ * @param e_list Current list node.
+ * @param operation Operation name to search.
+ * @return TRUE if found earlier, FALSE otherwise.
+ */
+static gboolean _operation_already_handled(GList *e_list, const char *operation)
+{
+  for(const GList *l = g_list_previous(e_list); l; l = g_list_previous(l))
+  {
+    const dt_iop_order_entry_t *const restrict ep = (dt_iop_order_entry_t *)l->data;
+    if(!strcmp(ep->operation, operation)) return TRUE;
+  }
+  return FALSE;
+}
+
+/**
+ * @brief Return the multi_priority of the n-th instance of an operation.
+ *
+ * @param dev Develop context.
+ * @param operation Operation name.
+ * @param n Instance index (1-based).
+ * @param only_disabled If TRUE, only consider disabled instances.
+ * @return multi_priority or INT_MAX if not found.
+ */
+int _get_multi_priority(dt_develop_t *dev, const char *operation, const int n, const gboolean only_disabled)
+{
+  int count = 0;
+  for(const GList *l = dev->iop; l; l = g_list_next(l))
+  {
+    const dt_iop_module_t *const restrict mod = (dt_iop_module_t *)l->data;
+    if((!only_disabled || mod->enabled == FALSE) && !strcmp(mod->op, operation))
+    {
+      count++;
+      if(count == n) return mod->multi_priority;
+    }
+  }
+
+  return INT_MAX;
+}
+
+/**
+ * @brief Update dev->iop_order_list to include entries from @p entry_list.
+ *
+ * Used by update paths for modules and style items.
+ *
+ * @param dev Develop context.
+ * @param entry_list List of @ref dt_iop_order_entry_t.
+ * @param append Whether to append missing entries at the end.
+ */
+static void dt_ioppr_update_for_entries(dt_develop_t *dev, GList *entry_list, gboolean append)
+{
+
+  // for each priority list to be checked
+  for(GList *e_list = entry_list; e_list; e_list = g_list_next(e_list))
+  {
+    const dt_iop_order_entry_t *const restrict ep = (dt_iop_order_entry_t *)e_list->data;
+
+    gboolean force_append = FALSE;
+
+    // we also need to force append (even if overwrite mode is
+    // selected - append = FALSE) when a module has a specific name
+    // and this name is not present into the current iop list.
+
+    if(*ep->name && !dt_iop_get_module_by_instance_name(dev->iop, ep->operation, ep->name))
+      force_append = TRUE;
+
+    int max_multi_priority = 0, count = 0;
+    int max_multi_priority_enabled = 0, count_enabled = 0;
+
+    // is it a currently active module and if so how many active instances we have
+    _count_iop_module(dev->iop, ep->operation,
+                      &max_multi_priority, &count, &max_multi_priority_enabled, &count_enabled);
+
+    // look for this operation into the target iop-order list and add there as much operation as needed
+
+    for(GList *l = g_list_last(dev->iop_order_list); l; l = g_list_previous(l))
+    {
+      const dt_iop_order_entry_t *const restrict e = (dt_iop_order_entry_t *)l->data;
+      if(!strcmp(e->operation, ep->operation) && !_operation_already_handled(e_list, ep->operation))
+      {
+        // how many instances of this module in the entry list, and re-number multi-priority accordingly
+        const int new_active_instances = _count_entries_operation(entry_list, ep->operation);
+
+        int add_count = 0;
+        int start_multi_priority = 0;
+        int nb_replace = 0;
+
+        if(append || force_append)
+        {
+          nb_replace = count - count_enabled;
+          add_count = MAX(0, new_active_instances - nb_replace);
+          start_multi_priority = max_multi_priority + 1;
+        }
+        else
+        {
+          nb_replace = count;
+          add_count = MAX(0, new_active_instances - count);
+          start_multi_priority = max_multi_priority + 1;
+        }
+
+        // update multi_priority to be unique in iop list
+        int multi_priority = start_multi_priority;
+        int nb = 0;
+
+        for(const GList *s = entry_list; s; s = g_list_next(s))
+        {
+          dt_iop_order_entry_t *item = (dt_iop_order_entry_t *)s->data;
+          if(!strcmp(item->operation, e->operation))
+          {
+            nb++;
+            if(nb <= nb_replace)
+            {
+              // this one replaces current module, get it's multi-priority
+              item->instance = _get_multi_priority(dev, item->operation, nb, append);
+            }
+            else
+            {
+              // otherwise create a new multi-priority
+              item->instance = multi_priority++;
+            }
+          }
+        }
+
+        multi_priority = start_multi_priority;
+
+        l = g_list_next(l);
+
+        for(int k = 0; k<add_count; k++)
+        {
+          dt_iop_order_entry_t *n = (dt_iop_order_entry_t *)malloc(sizeof(dt_iop_order_entry_t));
+          g_strlcpy(n->operation, ep->operation, sizeof(n->operation));
+          n->instance = multi_priority++;
+          n->o.iop_order = 0;
+          dev->iop_order_list = g_list_insert_before(dev->iop_order_list, l, n);
+        }
+        break;
+      }
+    }
+  }
+
+  _ioppr_reset_iop_order(dev->iop_order_list);
+
+//  dt_ioppr_print_iop_order(dev->iop_order_list, "upd sitem");
+}
+
+void dt_ioppr_update_for_style_items(dt_develop_t *dev, GList *st_items, gboolean append)
+{
+  GList *e_list = NULL;
+
+  // for each priority list to be checked
+  for(const GList *si_list = st_items; si_list; si_list = g_list_next(si_list))
+  {
+    const dt_style_item_t *const restrict si = (dt_style_item_t *)si_list->data;
+
+    dt_iop_order_entry_t *n = (dt_iop_order_entry_t *)malloc(sizeof(dt_iop_order_entry_t));
+    memcpy(n->operation, si->operation, sizeof(n->operation));
+    n->instance = si->multi_priority;
+    g_strlcpy(n->name, si->multi_name, sizeof(n->name));
+    n->o.iop_order = 0;
+    e_list = g_list_prepend(e_list, n);
+  }
+  e_list = g_list_reverse(e_list);  // list was built in reverse order, so un-reverse it
+
+  dt_ioppr_update_for_entries(dev, e_list, append);
+
+  // write back the multi-priority
+
+  GList *el = e_list;
+  for(const GList *si_list = st_items; si_list; si_list = g_list_next(si_list))
+  {
+    dt_style_item_t *si = (dt_style_item_t *)si_list->data;
+    const dt_iop_order_entry_t *const restrict e = (dt_iop_order_entry_t *)el->data;
+
+    si->multi_priority = e->instance;
+    si->iop_order = dt_ioppr_get_iop_order(dev->iop_order_list, si->operation, si->multi_priority);
+    el = g_list_next(el);
+  }
+
+  g_list_free(e_list);
+  e_list = NULL;
+}
+
+void dt_ioppr_update_for_modules(dt_develop_t *dev, GList *modules, gboolean append)
+{
+  GList *e_list = NULL;
+
+  // for each priority list to be checked
+  for(const GList *m_list = modules; m_list; m_list = g_list_next(m_list))
+  {
+    const dt_iop_module_t *const restrict mod = (dt_iop_module_t *)m_list->data;
+
+    dt_iop_order_entry_t *n = (dt_iop_order_entry_t *)malloc(sizeof(dt_iop_order_entry_t));
+    g_strlcpy(n->operation, mod->op, sizeof(n->operation));
+    n->instance = mod->multi_priority;
+    g_strlcpy(n->name, mod->multi_name, sizeof(n->name));
+    n->o.iop_order = 0;
+    e_list = g_list_prepend(e_list, n);
+  }
+  e_list = g_list_reverse(e_list);  // list was built in reverse order, so un-reverse it
+
+  dt_ioppr_update_for_entries(dev, e_list, append);
+
+  // write back the multi-priority
+
+  GList *el = e_list;
+  for(const GList *m_list = modules; m_list; m_list = g_list_next(m_list))
+  {
+    dt_iop_module_t *mod = (dt_iop_module_t *)m_list->data;
+    dt_iop_order_entry_t *e = (dt_iop_order_entry_t *)el->data;
+
+    mod->multi_priority = e->instance;
+    mod->iop_order = dt_ioppr_get_iop_order(dev->iop_order_list, mod->op, mod->multi_priority);
+
+    el = g_list_next(el);
+  }
+
+  g_list_free_full(e_list, dt_free_gpointer);
+  e_list = NULL;
 }
 
 // returns the first dt_dev_history_item_t on history_list where hist->module == mod
+/**
+ * @brief Find a history item referencing a given module instance.
+ *
+ * @param history_list History list.
+ * @param mod Module instance.
+ * @return First matching history item or NULL.
+ */
 static dt_dev_history_item_t *_ioppr_search_history_by_module(GList *history_list, dt_iop_module_t *mod)
 {
   dt_dev_history_item_t *hist_entry = NULL;
 
-  GList *history = g_list_first(history_list);
-  while(history)
+  for(const GList *history = history_list; history; history = g_list_next(history))
   {
     dt_dev_history_item_t *hist = (dt_dev_history_item_t *)(history->data);
 
@@ -506,8 +1809,6 @@ static dt_dev_history_item_t *_ioppr_search_history_by_module(GList *history_lis
       hist_entry = hist;
       break;
     }
-
-    history = g_list_next(history);
   }
 
   return hist_entry;
@@ -515,13 +1816,22 @@ static dt_dev_history_item_t *_ioppr_search_history_by_module(GList *history_lis
 
 // check if there's duplicate iop_order entries in iop_list
 // if so, updates the iop_order to be unique, but only if the module is disabled and not in history
-void dt_ioppr_check_duplicate_iop_order(GList **_iop_list, GList *history_list)
+/**
+ * @brief Detect and resolve duplicate iop_order values.
+ *
+ * Walks the module list, reorders or removes disabled duplicates not present
+ * in history to keep a consistent ordering.
+ *
+ * @param _iop_list Pointer to module list to mutate.
+ * @param history_list History list used to preserve required instances.
+ */
+static void dt_ioppr_check_duplicate_iop_order(GList **_iop_list, GList *history_list)
 {
   GList *iop_list = *_iop_list;
   dt_iop_module_t *mod_prev = NULL;
 
   // get the first module
-  GList *modules = g_list_first(iop_list);
+  GList *modules = iop_list;
   if(modules)
   {
     mod_prev = (dt_iop_module_t *)(modules->data);
@@ -534,7 +1844,7 @@ void dt_ioppr_check_duplicate_iop_order(GList **_iop_list, GList *history_list)
     int reset_list = 0;
     dt_iop_module_t *mod = (dt_iop_module_t *)(modules->data);
 
-    if(mod->iop_order == mod_prev->iop_order && mod->iop_order != DBL_MAX)
+    if(mod->iop_order == mod_prev->iop_order && mod->iop_order != INT_MAX)
     {
       int can_move = 0;
 
@@ -577,8 +1887,9 @@ void dt_ioppr_check_duplicate_iop_order(GList **_iop_list, GList *history_list)
           else
           {
             can_move = 0;
-            fprintf(stderr, "[dt_ioppr_check_duplicate_iop_order 1] modules %s %s(%f) and %s %s(%f) has the same iop_order\n",
-                mod_prev->op, mod_prev->multi_name, mod_prev->iop_order, mod->op, mod->multi_name, mod->iop_order);
+            fprintf(stderr,
+                    "[dt_ioppr_check_duplicate_iop_order 1] modules %s %s(%d) and %s %s(%d) have the same iop_order\n",
+                    mod_prev->op, mod_prev->multi_name, mod_prev->iop_order, mod->op, mod->multi_name, mod->iop_order);
           }
         }
         else
@@ -589,14 +1900,15 @@ void dt_ioppr_check_duplicate_iop_order(GList **_iop_list, GList *history_list)
 
       if(!can_move)
       {
-        fprintf(stderr, "[dt_ioppr_check_duplicate_iop_order] modules %s %s(%f) and %s %s(%f) has the same iop_order\n",
-            mod_prev->op, mod_prev->multi_name, mod_prev->iop_order, mod->op, mod->multi_name, mod->iop_order);
+        fprintf(stderr,
+                "[dt_ioppr_check_duplicate_iop_order] modules %s %s(%d) and %s %s(%d) have the same iop_order\n",
+                mod_prev->op, mod_prev->multi_name, mod_prev->iop_order, mod->op, mod->multi_name, mod->iop_order);
       }
     }
 
     if(reset_list)
     {
-      modules = g_list_first(iop_list);
+      modules = iop_list;
       if(modules)
       {
         mod_prev = (dt_iop_module_t *)(modules->data);
@@ -613,73 +1925,37 @@ void dt_ioppr_check_duplicate_iop_order(GList **_iop_list, GList *history_list)
   *_iop_list = iop_list;
 }
 
-// upgrades iop & iop order to current version
-void dt_ioppr_legacy_iop_order(GList **_iop_list, GList **_iop_order_list, GList *history_list, const int _old_version)
-{
-  GList *iop_list = *_iop_list;
-  GList *iop_order_list = *_iop_order_list;
-  int dt_version = DT_IOP_ORDER_VERSION;
-  int old_version = _old_version;
-
-  // we want to add any module created after this version of iop_order
-  // but we won't move existing modules so only add methods will be executed
-  while(old_version < dt_version && old_version > 0)
-  {
-    old_version = _ioppr_legacy_iop_order_step(&iop_order_list, history_list, old_version, TRUE);
-  }
-
-  // now that we have a list of iop_order for version new_version but with all new modules
-  // we take care of the iop_order of new modules on iop list
-  GList *modules = g_list_first(iop_list);
-  while(modules)
-  {
-    dt_iop_module_t *mod = (dt_iop_module_t *)(modules->data);
-
-    if(mod->multi_priority == 0 && mod->iop_order == DBL_MAX)
-    {
-      mod->iop_order = dt_ioppr_get_iop_order(iop_order_list, mod->op);
-      if(mod->iop_order == DBL_MAX)
-        fprintf(stderr, "[dt_ioppr_legacy_iop_order] can't find iop_order for module %s\n", mod->op);
-    }
-
-    modules = g_list_next(modules);
-  }
-  // we need to set the right order
-  iop_list = g_list_sort(iop_list, dt_sort_iop_by_order);
-
-  // and check for duplicates
-  dt_ioppr_check_duplicate_iop_order(&iop_list, history_list);
-
-  *_iop_list = iop_list;
-  *_iop_order_list = iop_order_list;
-}
-
 // check if all so modules on iop_list have a iop_order defined in iop_order_list
 int dt_ioppr_check_so_iop_order(GList *iop_list, GList *iop_order_list)
 {
   int iop_order_missing = 0;
 
   // check if all the modules have their iop_order assigned
-  GList *modules = g_list_first(iop_list);
-  while(modules)
+  for(const GList *modules = iop_list; modules; modules = g_list_next(modules))
   {
-    dt_iop_module_so_t *mod = (dt_iop_module_so_t *)(modules->data);
-
-    dt_iop_order_entry_t *entry = dt_ioppr_get_iop_order_entry(iop_order_list, mod->op);
-    if(entry == NULL)
+    const dt_iop_module_so_t *const restrict mod = (dt_iop_module_so_t *)(modules->data);
+    const dt_iop_order_entry_t *const restrict entry =
+      dt_ioppr_get_iop_order_entry(iop_order_list, mod->op, 0); // mod->multi_priority);
+    if(IS_NULL_PTR(entry) && !dt_deprecated(mod->op))
     {
       iop_order_missing = 1;
       fprintf(stderr, "[dt_ioppr_check_so_iop_order] missing iop_order for module %s\n", mod->op);
     }
-    modules = g_list_next(modules);
   }
 
   return iop_order_missing;
 }
 
+/**
+ * @brief Deep-copy callback for @ref dt_iop_order_entry_t.
+ *
+ * @param src Source entry.
+ * @param data Unused.
+ * @return Newly-allocated copy.
+ */
 static void *_dup_iop_order_entry(const void *src, gpointer data)
 {
-  dt_iop_order_entry_t *scr_entry = (dt_iop_order_entry_t *)src;
+  const dt_iop_order_entry_t *const restrict scr_entry = (dt_iop_order_entry_t *)src;
   dt_iop_order_entry_t *new_entry = malloc(sizeof(dt_iop_order_entry_t));
   memcpy(new_entry, scr_entry, sizeof(dt_iop_order_entry_t));
   return (void *)new_entry;
@@ -694,8 +1970,8 @@ GList *dt_ioppr_iop_order_copy_deep(GList *iop_order_list)
 // helper to sort a GList of dt_iop_module_t by iop_order
 gint dt_sort_iop_by_order(gconstpointer a, gconstpointer b)
 {
-  const dt_iop_module_t *am = (const dt_iop_module_t *)a;
-  const dt_iop_module_t *bm = (const dt_iop_module_t *)b;
+  const dt_iop_module_t *const restrict am = (const dt_iop_module_t *)a;
+  const dt_iop_module_t *const restrict bm = (const dt_iop_module_t *)b;
   if(am->iop_order > bm->iop_order) return 1;
   if(am->iop_order < bm->iop_order) return -1;
   return 0;
@@ -704,31 +1980,25 @@ gint dt_sort_iop_by_order(gconstpointer a, gconstpointer b)
 // if module can be placed before than module_next on the pipe
 // it returns the new iop_order
 // if it cannot be placed it returns -1.0
-// this assums that the order is always positive
-double dt_ioppr_get_iop_order_before_iop(GList *iop_list, dt_iop_module_t *module, dt_iop_module_t *module_next,
-                                  const int validate_order, const int log_error)
+// this assumes that the order is always positive
+gboolean dt_ioppr_check_can_move_before_iop(GList *iop_list, dt_iop_module_t *module, dt_iop_module_t *module_next)
 {
-  if((module->flags() & IOP_FLAGS_FENCE) && validate_order)
-  {
-    if(log_error)
-      fprintf(stderr, "[dt_ioppr_get_iop_order_before_iop] module %s(%f) is a fence, can't move it before %s %s(%f)\n",
-          module->op, module->iop_order, module_next->op, module_next->multi_name, module_next->iop_order);
-    return -1.0;
-  }
+  // we should't be here if the next module is using a raster mask and and our module is that raster mask source
+  if(module_next->raster_mask.sink.source == module)
+    return FALSE;
 
-  double iop_order = -1.0;
+  gboolean can_move = FALSE;
 
   // module is before on the pipe
   // move it up
   if(module->iop_order < module_next->iop_order)
   {
     // let's first search for module
-    GList *modules = g_list_first(iop_list);
-    while(modules)
+    GList *modules = iop_list;
+    for(; modules; modules = g_list_next(modules))
     {
-      dt_iop_module_t *mod = (dt_iop_module_t *)modules->data;
+      const dt_iop_module_t *const restrict mod = (dt_iop_module_t *)modules->data;
       if(mod == module) break;
-      modules = g_list_next(modules);
     }
 
     // we found the module
@@ -739,53 +2009,36 @@ double dt_ioppr_get_iop_order_before_iop(GList *iop_list, dt_iop_module_t *modul
 
       // now search for module_next and the one previous to that, so iop_order can be calculated
       // also check the rules
-      modules = g_list_next(modules);
-      while(modules)
+      for(modules = g_list_next(modules); modules; modules = g_list_next(modules))
       {
         dt_iop_module_t *mod = (dt_iop_module_t *)modules->data;
 
-        // if we reach module_next everithing is OK
+        // if we reach module_next everything is OK
         if(mod == module_next)
         {
           mod2 = mod;
           break;
         }
 
-        // check for rules
-        if(validate_order)
+        // moving a module that is the source for a raster mask ABOVE the module using it is forbidden
+        if(mod->raster_mask.sink.source == module)
+          break;
+
+        // is there a rule about swapping this two?
+        int rule_found = 0;
+        for(const GList *rules = darktable.iop_order_rules; rules; rules = g_list_next(rules))
         {
-          // check if module can be moved around this one
-          if(mod->flags() & IOP_FLAGS_FENCE)
+          const dt_iop_order_rule_t *const restrict rule = (dt_iop_order_rule_t *)rules->data;
+
+          if(strcmp(module->op, rule->op_prev) == 0 && strcmp(mod->op, rule->op_next) == 0)
           {
-            if(log_error)
-              fprintf(stderr, "[dt_ioppr_get_iop_order_before_iop] can't move %s %s(%f) pass %s %s(%f)\n",
-                  module->op, module->multi_name, module->iop_order, mod->op, mod->multi_name, mod->iop_order);
+            rule_found = 1;
             break;
           }
-
-          // is there a rule about swapping this two?
-          int rule_found = 0;
-          GList *rules = g_list_first(darktable.iop_order_rules);
-          while(rules)
-          {
-            dt_iop_order_rule_t *rule = (dt_iop_order_rule_t *)rules->data;
-
-            if(strcmp(module->op, rule->op_prev) == 0 && strcmp(mod->op, rule->op_next) == 0)
-            {
-              if(log_error)
-                fprintf(stderr, "[dt_ioppr_get_iop_order_before_iop] found rule %s %s while moving %s %s(%f) before %s %s(%f)\n",
-                        rule->op_prev, rule->op_next, module->op,  module->multi_name, module->iop_order, module_next->op,  module_next->multi_name, module_next->iop_order);
-              rule_found = 1;
-              break;
-            }
-
-            rules = g_list_next(rules);
-          }
-          if(rule_found) break;
         }
+        if(rule_found) break;
 
         mod1 = mod;
-        modules = g_list_next(modules);
       }
 
       // we reach the module_next module
@@ -794,21 +2047,16 @@ double dt_ioppr_get_iop_order_before_iop(GList *iop_list, dt_iop_module_t *modul
         // this is already the previous module!
         if(module == mod1)
         {
-          if(log_error)
-            fprintf(stderr, "[dt_ioppr_get_iop_order_before_iop] %s %s(%f) is already previous to %s %s(%f)\n",
-                module->op, module->multi_name, module->iop_order, module_next->op, module_next->multi_name, module_next->iop_order);
+          ;
         }
         else if(mod1->iop_order == mod2->iop_order)
         {
-          fprintf(stderr, "[dt_ioppr_get_iop_order_before_iop] %s %s(%f) and %s %s(%f) has the same iop_order\n",
+          fprintf(stderr, "[dt_ioppr_get_iop_order_before_iop] %s %s(%d) and %s %s(%d) have the same iop_order\n",
               mod1->op, mod1->multi_name, mod1->iop_order, mod2->op, mod2->multi_name, mod2->iop_order);
         }
         else
         {
-          // calculate new iop_order
-          iop_order = mod1->iop_order + (mod2->iop_order - mod1->iop_order) / 2.0;
-          /* fprintf(stderr, "[dt_ioppr_get_iop_order_before_iop] 2-calculated new iop_order=%f for %s(%f) between %s(%f) and %s(%f)\n",
-                 iop_order, module->op, module->iop_order, module_next->op, module_next->iop_order, mod->op, mod->iop_order); */
+          can_move = TRUE;
         }
       }
     }
@@ -821,11 +2069,10 @@ double dt_ioppr_get_iop_order_before_iop(GList *iop_list, dt_iop_module_t *modul
   {
     // let's first search for module
     GList *modules = g_list_last(iop_list);
-    while(modules)
+    for(; modules; modules = g_list_previous(modules))
     {
-      dt_iop_module_t *mod = (dt_iop_module_t *)modules->data;
+      const dt_iop_module_t *const restrict mod = (dt_iop_module_t *)modules->data;
       if(mod == module) break;
-      modules = g_list_previous(modules);
     }
 
     // we found the module
@@ -836,53 +2083,36 @@ double dt_ioppr_get_iop_order_before_iop(GList *iop_list, dt_iop_module_t *modul
 
       // now search for module_next and the one next to that, so iop_order can be calculated
       // also check the rules
-      modules = g_list_previous(modules);
-      while(modules)
+      for(modules = g_list_previous(modules); modules; modules = g_list_previous(modules))
       {
         dt_iop_module_t *mod = (dt_iop_module_t *)modules->data;
 
-        // we reach the module next to module_next, everithing is OK
-        if(mod2 != NULL)
+        // we reach the module next to module_next, everything is OK
+        if(!IS_NULL_PTR(mod2))
         {
           mod1 = mod;
           break;
         }
 
-        // check for rules
-        if(validate_order)
+        // moving a module using a raster mask BELOW its raster source module is forbidden
+        if(module->raster_mask.sink.source == mod)
+          break;
+
+        // is there a rule about swapping this two?
+        int rule_found = 0;
+        for(const GList *rules = darktable.iop_order_rules; rules; rules = g_list_next(rules))
         {
-          // check if module can be moved around this one
-          if(mod->flags() & IOP_FLAGS_FENCE)
+          const dt_iop_order_rule_t *const restrict rule = (dt_iop_order_rule_t *)rules->data;
+
+          if(strcmp(mod->op, rule->op_prev) == 0 && strcmp(module->op, rule->op_next) == 0)
           {
-            if(log_error)
-              fprintf(stderr, "[dt_ioppr_get_iop_order_before_iop] can't move %s %s(%f) pass %s %s(%f)\n",
-                  module->op, module->multi_name, module->iop_order, mod->op, mod->multi_name, mod->iop_order);
+            rule_found = 1;
             break;
           }
-
-          // is there a rule about swapping this two?
-          int rule_found = 0;
-          GList *rules = g_list_first(darktable.iop_order_rules);
-          while(rules)
-          {
-            dt_iop_order_rule_t *rule = (dt_iop_order_rule_t *)rules->data;
-
-            if(strcmp(mod->op, rule->op_prev) == 0 && strcmp(module->op, rule->op_next) == 0)
-            {
-              if(log_error)
-                fprintf(stderr, "[dt_ioppr_get_iop_order_before_iop] found rule %s %s while moving %s %s(%f) before %s %s(%f)\n",
-                        rule->op_prev, rule->op_next, module->op,  module->multi_name, module->iop_order, module_next->op,  module_next->multi_name, module_next->iop_order);
-              rule_found = 1;
-              break;
-            }
-
-            rules = g_list_next(rules);
-          }
-          if(rule_found) break;
         }
+        if(rule_found) break;
 
         if(mod == module_next) mod2 = mod;
-        modules = g_list_previous(modules);
       }
 
       // we reach the module_next module
@@ -891,21 +2121,16 @@ double dt_ioppr_get_iop_order_before_iop(GList *iop_list, dt_iop_module_t *modul
         // this is already the previous module!
         if(module == mod2)
         {
-          if(log_error)
-            fprintf(stderr, "[dt_ioppr_get_iop_order_before_iop] %s %s(%f) is already previous to %s %s(%f)\n",
-                module->op, module->multi_name, module->iop_order, module_next->op, module_next->multi_name, module_next->iop_order);
+          ;
         }
         else if(mod1->iop_order == mod2->iop_order)
         {
-          fprintf(stderr, "[dt_ioppr_get_iop_order_before_iop] %s %s(%f) and %s %s(%f) has the same iop_order\n",
+          fprintf(stderr, "[dt_ioppr_get_iop_order_before_iop] %s %s(%d) and %s %s(%d) have the same iop_order\n",
               mod1->op, mod1->multi_name, mod1->iop_order, mod2->op, mod2->multi_name, mod2->iop_order);
         }
         else
         {
-          // calculate new iop_order
-          iop_order = mod1->iop_order + (mod2->iop_order - mod1->iop_order) / 2.0;
-          /* fprintf(stderr, "[dt_ioppr_get_iop_order_before_iop] 2-calculated new iop_order=%f for %s(%f) between %s(%f) and %s(%f)\n",
-                 iop_order, module->op, module->iop_order, module_next->op, module_next->iop_order, mod->op, mod->iop_order); */
+          can_move = TRUE;
         }
       }
     }
@@ -914,364 +2139,209 @@ double dt_ioppr_get_iop_order_before_iop(GList *iop_list, dt_iop_module_t *modul
   }
   else
   {
-    fprintf(stderr, "[dt_ioppr_get_iop_order_before_iop] modules %s %s(%f) and %s %s(%f) has the same iop_order\n",
+    fprintf(stderr, "[dt_ioppr_get_iop_order_before_iop] modules %s %s(%d) and %s %s(%d) have the same iop_order\n",
         module->op, module->multi_name, module->iop_order, module_next->op, module_next->multi_name, module_next->iop_order);
   }
 
-  return iop_order;
+  return can_move;
 }
 
 // if module can be placed after than module_prev on the pipe
 // it returns the new iop_order
 // if it cannot be placed it returns -1.0
-// this assums that the order is always positive
-double dt_ioppr_get_iop_order_after_iop(GList *iop_list, dt_iop_module_t *module, dt_iop_module_t *module_prev,
-                                 const int validate_order, const int log_error)
+// this assumes that the order is always positive
+gboolean dt_ioppr_check_can_move_after_iop(GList *iop_list, dt_iop_module_t *module, dt_iop_module_t *module_prev)
 {
-  double iop_order = -1.0;
+  // we shouldn't be here if the previous module is the a raster mask's source and our module is using it
+  if(module->raster_mask.sink.source == module_prev)
+    return FALSE;
+
+  gboolean can_move = FALSE;
 
   // moving after module_prev is the same as moving before the very next one after module_prev
-  GList *modules = g_list_last(iop_list);
   dt_iop_module_t *module_next = NULL;
-  while(modules)
+
+  for(const GList *modules = g_list_last(iop_list); modules; modules = g_list_previous(modules))
   {
     dt_iop_module_t *mod = (dt_iop_module_t *)modules->data;
     if(mod == module_prev) break;
 
     module_next = mod;
-    modules = g_list_previous(modules);
   }
-  if(module_next == NULL)
+  if(IS_NULL_PTR(module_next))
   {
     fprintf(
         stderr,
-        "[dt_ioppr_get_iop_order_after_iop] can't find module previous to %s %s(%f) while moving %s %s(%f) after it\n",
+        "[dt_ioppr_get_iop_order_after_iop] can't find module previous to %s %s(%d) while moving %s %s(%d) after it\n",
         module_prev->op, module_prev->multi_name, module_prev->iop_order, module->op, module->multi_name,
         module->iop_order);
   }
   else
-    iop_order = dt_ioppr_get_iop_order_before_iop(iop_list, module, module_next, validate_order, log_error);
+    can_move = dt_ioppr_check_can_move_before_iop(iop_list, module, module_next);
 
-  return iop_order;
+  return can_move;
 }
 
 // changes the module->iop_order so it comes before in the pipe than module_next
 // sort dev->iop to reflect the changes
 // return 1 if iop_order is changed, 0 otherwise
-int dt_ioppr_move_iop_before(GList **_iop_list, dt_iop_module_t *module, dt_iop_module_t *module_next,
-                       const int validate_order, const int log_error)
+gboolean dt_ioppr_move_iop_before(struct dt_develop_t *dev, dt_iop_module_t *module, dt_iop_module_t *module_next)
 {
-  GList *iop_list = *_iop_list;
-  int moved = 0;
+  GList *next = dt_ioppr_get_iop_order_link(dev->iop_order_list, module_next->op, module_next->multi_priority);
+  GList *current = dt_ioppr_get_iop_order_link(dev->iop_order_list, module->op, module->multi_priority);
 
-  // dt_ioppr_check_iop_order(dev, "dt_ioppr_move_iop_before begin");
+  if(IS_NULL_PTR(next) || IS_NULL_PTR(current)) return FALSE;
 
-  const double iop_order = dt_ioppr_get_iop_order_before_iop(iop_list, module, module_next, validate_order, log_error);
+  dev->iop_order_list = g_list_remove_link(dev->iop_order_list, current);
+  dev->iop_order_list = g_list_insert_before(dev->iop_order_list, next, current->data);
 
-  if(iop_order >= 0.0)
-  {
-    module->iop_order = iop_order;
-    iop_list = g_list_sort(iop_list, dt_sort_iop_by_order);
-    moved = 1;
-  }
-  else if(log_error)
-    fprintf(stderr, "[dt_ioppr_move_iop_before] module %s is already before %s\n", module->op, module_next->op);
+  g_list_free(current);
+  current = NULL;
 
-  // dt_ioppr_check_iop_order(dev, "dt_ioppr_move_iop_before end");
+  dt_ioppr_resync_modules_order(dev);
 
-  *_iop_list = iop_list;
-
-  return moved;
+  return TRUE;
 }
 
 // changes the module->iop_order so it comes after in the pipe than module_prev
 // sort dev->iop to reflect the changes
 // return 1 if iop_order is changed, 0 otherwise
-int dt_ioppr_move_iop_after(GList **_iop_list, dt_iop_module_t *module, dt_iop_module_t *module_prev,
-                      const int validate_order, const int log_error)
+gboolean dt_ioppr_move_iop_after(struct dt_develop_t *dev, dt_iop_module_t *module, dt_iop_module_t *module_prev)
 {
-  GList *iop_list = *_iop_list;
-  int moved = 0;
+  GList *prev = dt_ioppr_get_iop_order_link(dev->iop_order_list, module_prev->op, module_prev->multi_priority);
+  GList *current = dt_ioppr_get_iop_order_link(dev->iop_order_list, module->op, module->multi_priority);
 
-  // dt_ioppr_check_iop_order(dev, "dt_ioppr_move_iop_after begin");
+  if(IS_NULL_PTR(prev) || IS_NULL_PTR(current)) return FALSE;
 
-  const double iop_order = dt_ioppr_get_iop_order_after_iop(iop_list, module, module_prev, validate_order, log_error);
-  if(iop_order >= 0.0)
-  {
-    module->iop_order = iop_order;
-    iop_list = g_list_sort(iop_list, dt_sort_iop_by_order);
-    moved = 1;
-  }
-  else if(log_error)
-    fprintf(stderr, "[dt_ioppr_move_iop_after] module %s is already after %s\n", module->op, module_prev->op);
+  dev->iop_order_list = g_list_remove_link(dev->iop_order_list, current);
 
-  // dt_ioppr_check_iop_order(dev, "dt_ioppr_move_iop_after end");
+  // we want insert after => so insert before the next item
+  GList *next = g_list_next(prev);
+  if(prev)
+    dev->iop_order_list = g_list_insert_before(dev->iop_order_list, next, current->data);
+  else
+    dev->iop_order_list = g_list_append(dev->iop_order_list, current->data);
 
-  *_iop_list = iop_list;
+  g_list_free(current);
+  current = NULL;
 
-  return moved;
+  dt_ioppr_resync_modules_order(dev);
+
+  return TRUE;
 }
 
-//--------------------------------------------------------------------
-// from here just for debug
-//--------------------------------------------------------------------
-int dt_ioppr_check_db_integrity()
+/**
+ * @brief Validate pipeline order against fence and rule constraints.
+ *
+ * Emits debug messages when violations are detected.
+ *
+ * @param iop_list Module list.
+ * @param imgid Image id (for diagnostics).
+ * @param msg Optional debug label.
+ */
+static void _ioppr_check_rules(GList *iop_list, const int32_t imgid, const char *msg)
 {
-  int ret = 0;
-  sqlite3_stmt *stmt;
-
-  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), "SELECT imgid, operation, module FROM main.history WHERE iop_order <= 0 OR iop_order IS NULL",
-                              -1, &stmt, NULL);
-  if(sqlite3_step(stmt) == SQLITE_ROW)
-  {
-    ret = 1;
-    fprintf(stderr, "\nThere are unassigned iop_order in the history!!!\n\n");
-
-    int count = 0;
-    do
-    {
-      const int imgid = sqlite3_column_int(stmt, 0);
-      const char *opname = (const char *)sqlite3_column_text(stmt, 1);
-      const int modversion = sqlite3_column_int(stmt, 2);
-
-      fprintf(stderr, "image: %i module: %s version: %i\n", imgid, (opname) ? opname: "module is NULL", modversion);
-    } while(sqlite3_step(stmt) == SQLITE_ROW && count++ < 20);
-  }
-
-  sqlite3_finalize(stmt);
-
-  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), "SELECT styleid, operation FROM data.style_items WHERE iop_order <= 0 OR iop_order IS NULL",
-                              -1, &stmt, NULL);
-  if(sqlite3_step(stmt) == SQLITE_ROW)
-  {
-    ret = 1;
-    fprintf(stderr, "\nThere are unassigned iop_order in the styles!!!\n\n");
-
-    int count = 0;
-    do
-    {
-      const int styleid = sqlite3_column_int(stmt, 0);
-      const char *opname = (const char *)sqlite3_column_text(stmt, 1);
-
-      fprintf(stderr, "style: %i module: %s\n", styleid, (opname) ? opname: "module is NULL");
-    } while(sqlite3_step(stmt) == SQLITE_ROW && count++ < 20);
-  }
-
-  sqlite3_finalize(stmt);
-
-  return ret;
-}
-
-void dt_ioppr_print_module_iop_order(GList *iop_list, const char *msg)
-{
-  GList *modules = g_list_first(iop_list);
-  while(modules)
-  {
-    dt_iop_module_t *mod = (dt_iop_module_t *)(modules->data);
-
-    fprintf(stderr, "[%s] module %s %s multi_priority=%i, iop_order=%f\n", msg, mod->op, mod->multi_name, mod->multi_priority, mod->iop_order);
-
-    modules = g_list_next(modules);
-  }
-}
-
-void dt_ioppr_print_history_iop_order(GList *history_list, const char *msg)
-{
-  GList *history = g_list_first(history_list);
-  while(history)
-  {
-    dt_dev_history_item_t *hist = (dt_dev_history_item_t *)(history->data);
-
-    fprintf(stderr, "[%s] module %s %s multi_priority=%i, iop_order=%f\n", msg, hist->op_name, hist->multi_name, hist->multi_priority, hist->iop_order);
-
-    history = g_list_next(history);
-  }
-}
-
-void dt_ioppr_print_iop_order(GList *iop_order_list, const char *msg)
-{
-  GList *iops_order = g_list_first(iop_order_list);
-  while(iops_order)
-  {
-    dt_iop_order_entry_t *order_entry = (dt_iop_order_entry_t *)(iops_order->data);
-
-    fprintf(stderr, "[%s] operation %s iop_order=%f\n", msg, order_entry->operation, order_entry->iop_order);
-
-    iops_order = g_list_next(iops_order);
-  }
-}
-
-static GList *_get_fence_modules_list(GList *iop_list)
-{
-  GList *fences = NULL;
-  GList *modules = g_list_first(iop_list);
-  while(modules)
-  {
-    dt_iop_module_t *mod = (dt_iop_module_t *)modules->data;
-
-    if(mod->flags() & IOP_FLAGS_FENCE)
-    {
-      fences = g_list_append(fences, mod);
-    }
-
-    modules = g_list_next(modules);
-  }
-  return fences;
-}
-
-static void _ioppr_check_rules(GList *iop_list, const int imgid, const char *msg)
-{
-  GList *modules = NULL;
-
-  // check for IOP_FLAGS_FENCE on each module
-  // create a list of fences modules
-  GList *fences = _get_fence_modules_list(iop_list);
-
-  // check if each module is between the fences
-  modules = g_list_first(iop_list);
-  while(modules)
-  {
-    dt_iop_module_t *mod = (dt_iop_module_t *)modules->data;
-    if(mod->iop_order == DBL_MAX)
-    {
-      modules = g_list_next(modules);
-      continue;
-    }
-
-    dt_iop_module_t *fence_prev = NULL;
-    dt_iop_module_t *fence_next = NULL;
-
-    GList *mod_fences = g_list_first(fences);
-    while(mod_fences)
-    {
-      dt_iop_module_t *mod_fence = (dt_iop_module_t *)mod_fences->data;
-
-      // mod should be before this fence
-      if(mod->iop_order < mod_fence->iop_order)
-      {
-        if(fence_next == NULL)
-          fence_next = mod_fence;
-        else if(mod_fence->iop_order < fence_next->iop_order)
-          fence_next = mod_fence;
-      }
-      // mod should be after this fence
-      else if(mod->iop_order > mod_fence->iop_order)
-      {
-        if(fence_prev == NULL)
-          fence_prev = mod_fence;
-        else if(mod_fence->iop_order > fence_prev->iop_order)
-          fence_prev = mod_fence;
-      }
-
-      mod_fences = g_list_next(mod_fences);
-    }
-
-    // now check if mod is between the fences
-    if(fence_next && mod->iop_order > fence_next->iop_order)
-    {
-      fprintf(stderr, "[_ioppr_check_rules] found fence %s %s module %s %s(%f) is after %s %s(%f) image %i (%s)\n",
-              fence_next->op, fence_next->multi_name, mod->op, mod->multi_name, mod->iop_order, fence_next->op,
-              fence_next->multi_name, fence_next->iop_order, imgid, msg);
-    }
-    if(fence_prev && mod->iop_order < fence_prev->iop_order)
-    {
-      fprintf(stderr, "[_ioppr_check_rules] found fence %s %s module %s %s(%f) is before %s %s(%f) image %i (%s)\n",
-              fence_prev->op, fence_prev->multi_name, mod->op, mod->multi_name, mod->iop_order, fence_prev->op,
-              fence_prev->multi_name, fence_prev->iop_order, imgid, msg);
-    }
-
-
-    modules = g_list_next(modules);
-  }
-
   // for each module check if it doesn't break a rule
-  modules = g_list_first(iop_list);
-  while(modules)
+  for(const GList *modules = iop_list; modules; modules = g_list_next(modules))
   {
-    dt_iop_module_t *mod = (dt_iop_module_t *)modules->data;
-    if(mod->iop_order == DBL_MAX)
+    const dt_iop_module_t *const restrict mod = (dt_iop_module_t *)modules->data;
+    if(mod->iop_order == INT_MAX)
     {
-      modules = g_list_next(modules);
       continue;
     }
 
     // we have a module, now check each rule
-    GList *rules = g_list_first(darktable.iop_order_rules);
-    while(rules)
+    for(const GList *rules = darktable.iop_order_rules; rules; rules = g_list_next(rules))
     {
-      dt_iop_order_rule_t *rule = (dt_iop_order_rule_t *)rules->data;
+      const dt_iop_order_rule_t *const restrict rule = (dt_iop_order_rule_t *)rules->data;
 
       // mod must be before rule->op_next
       if(strcmp(mod->op, rule->op_prev) == 0)
       {
         // check if there's a rule->op_next module before mod
-        GList *modules_prev = g_list_previous(modules);
-        while(modules_prev)
+        for(const GList *modules_prev = g_list_previous(modules);
+            modules_prev;
+            modules_prev = g_list_previous(modules_prev))
         {
-          dt_iop_module_t *mod_prev = (dt_iop_module_t *)modules_prev->data;
+          const dt_iop_module_t *const restrict mod_prev = (dt_iop_module_t *)modules_prev->data;
 
           if(strcmp(mod_prev->op, rule->op_next) == 0)
           {
-            fprintf(stderr, "[_ioppr_check_rules] found rule %s %s module %s %s(%f) is after %s %s(%f) image %i (%s)\n",
+            fprintf(stderr, "[_ioppr_check_rules] found rule %s %s module %s %s(%d) is after %s %s(%d) image %i (%s)\n",
                     rule->op_prev, rule->op_next, mod->op, mod->multi_name, mod->iop_order, mod_prev->op,
                     mod_prev->multi_name, mod_prev->iop_order, imgid, msg);
           }
-
-          modules_prev = g_list_previous(modules_prev);
         }
       }
       // mod must be after rule->op_prev
       else if(strcmp(mod->op, rule->op_next) == 0)
       {
         // check if there's a rule->op_prev module after mod
-        GList *modules_next = g_list_next(modules);
-        while(modules_next)
+        for(const GList *modules_next = g_list_next(modules); modules_next;  modules_next = g_list_next(modules_next))
         {
-          dt_iop_module_t *mod_next = (dt_iop_module_t *)modules_next->data;
+          const dt_iop_module_t *const restrict mod_next = (dt_iop_module_t *)modules_next->data;
 
           if(strcmp(mod_next->op, rule->op_prev) == 0)
           {
-            fprintf(stderr, "[_ioppr_check_rules] found rule %s %s module %s %s(%f) is before %s %s(%f) image %i (%s)\n",
+            fprintf(stderr, "[_ioppr_check_rules] found rule %s %s module %s %s(%d) is before %s %s(%d) image %i (%s)\n",
                     rule->op_prev, rule->op_next, mod->op, mod->multi_name, mod->iop_order, mod_next->op,
                     mod_next->multi_name, mod_next->iop_order, imgid, msg);
           }
-
-          modules_next = g_list_next(modules_next);
         }
       }
-
-      rules = g_list_next(rules);
     }
-
-    modules = g_list_next(modules);
   }
-
-  if(fences) g_list_free(fences);
 }
 
-int dt_ioppr_check_iop_order(dt_develop_t *dev, const int imgid, const char *msg)
+void dt_ioppr_insert_module_instance(struct dt_develop_t *dev, dt_iop_module_t *module)
+{
+  const char *operation = module->op;
+  const int32_t instance = module->multi_priority;
+
+  dt_iop_order_entry_t *entry = (dt_iop_order_entry_t *)malloc(sizeof(dt_iop_order_entry_t));
+
+  g_strlcpy(entry->operation, operation, sizeof(entry->operation));
+  entry->instance = instance;
+  entry->o.iop_order = 0;
+
+  GList *place = NULL;
+
+  int max_instance = -1;
+
+  for(GList *l = dev->iop_order_list; l; l = g_list_next(l))
+  {
+    const dt_iop_order_entry_t *const restrict e = (dt_iop_order_entry_t *)l->data;
+    if(!strcmp(e->operation, operation) && e->instance > max_instance)
+    {
+      place = l;
+      max_instance = e->instance;
+    }
+  }
+
+  dev->iop_order_list = g_list_insert_before(dev->iop_order_list, place, entry);
+}
+
+int dt_ioppr_check_iop_order(dt_develop_t *dev, const int32_t imgid, const char *msg)
 {
   int iop_order_ok = 1;
 
   // check if gamma is the last iop
   {
-    GList *modules = g_list_last(dev->iop);
-    while(modules)
+    GList *modules;
+    for(modules = g_list_last(dev->iop); modules; modules = g_list_previous(dev->iop))
     {
-      dt_iop_module_t *mod = (dt_iop_module_t *)modules->data;
-      if(mod->iop_order != DBL_MAX)
+      const dt_iop_module_t *const restrict mod = (dt_iop_module_t *)modules->data;
+      if(mod->iop_order != INT_MAX)
         break;
-
-      modules = g_list_previous(dev->iop);
     }
     if(modules)
     {
-      dt_iop_module_t *mod = (dt_iop_module_t *)modules->data;
+      const dt_iop_module_t *const restrict mod = (dt_iop_module_t *)modules->data;
 
       if(strcmp(mod->op, "gamma") != 0)
       {
         iop_order_ok = 0;
-        fprintf(stderr, "[dt_ioppr_check_iop_order] gamma is not the last iop, last is %s %s(%f) image %i (%s)\n",
+        fprintf(stderr, "[dt_ioppr_check_iop_order] gamma is not the last iop, last is %s %s(%d) image %i (%s)\n",
                 mod->op, mod->multi_name, mod->iop_order,imgid, msg);
       }
     }
@@ -1281,40 +2351,36 @@ int dt_ioppr_check_iop_order(dt_develop_t *dev, const int imgid, const char *msg
     }
   }
 
-  // some other chacks
+  // some other checks
   {
-    GList *modules = g_list_last(dev->iop);
-    while(modules)
+    for(const GList *modules = g_list_last(dev->iop); modules; modules = g_list_previous(dev->iop))
     {
-      dt_iop_module_t *mod = (dt_iop_module_t *)modules->data;
-      if(mod->iop_order == DBL_MAX)
+      const dt_iop_module_t *const restrict mod = (dt_iop_module_t *)modules->data;
+      if(!mod->default_enabled && mod->iop_order != INT_MAX)
       {
         if(mod->enabled)
         {
           iop_order_ok = 0;
-          fprintf(stderr, "[dt_ioppr_check_iop_order] module not used but enabled!! %s %s(%f) image %i (%s)\n",
+          fprintf(stderr, "[dt_ioppr_check_iop_order] module not used but enabled!! %s %s(%d) image %i (%s)\n",
                   mod->op, mod->multi_name, mod->iop_order,imgid, msg);
         }
         if(mod->multi_priority == 0)
         {
           iop_order_ok = 0;
-          fprintf(stderr, "[dt_ioppr_check_iop_order] base module set as not used %s %s(%f) image %i (%s)\n",
+          fprintf(stderr, "[dt_ioppr_check_iop_order] base module set as not used %s %s(%d) image %i (%s)\n",
                   mod->op, mod->multi_name, mod->iop_order,imgid, msg);
         }
       }
-
-      modules = g_list_previous(dev->iop);
     }
   }
 
   // check if there's duplicate or out-of-order iop_order
   {
     dt_iop_module_t *mod_prev = NULL;
-    GList *modules = g_list_first(dev->iop);
-    while(modules)
+    for(const GList *modules = g_list_first(dev->iop); modules; modules = g_list_next(modules))
     {
       dt_iop_module_t *mod = (dt_iop_module_t *)modules->data;
-      if(mod->iop_order != DBL_MAX)
+      if(mod->iop_order != INT_MAX)
       {
         if(mod_prev)
         {
@@ -1322,7 +2388,7 @@ int dt_ioppr_check_iop_order(dt_develop_t *dev, const int imgid, const char *msg
           {
             iop_order_ok = 0;
             fprintf(stderr,
-                    "[dt_ioppr_check_iop_order] module %s %s(%f) should be after %s %s(%f) image %i (%s)\n",
+                    "[dt_ioppr_check_iop_order] module %s %s(%d) should be after %s %s(%d) image %i (%s)\n",
                     mod->op, mod->multi_name, mod->iop_order, mod_prev->op, mod_prev->multi_name,
                     mod_prev->iop_order, imgid, msg);
           }
@@ -1331,1791 +2397,234 @@ int dt_ioppr_check_iop_order(dt_develop_t *dev, const int imgid, const char *msg
             iop_order_ok = 0;
             fprintf(
                 stderr,
-                "[dt_ioppr_check_iop_order] module %s %s(%i)(%f) and %s %s(%i)(%f) has the same order image %i (%s)\n",
+                "[dt_ioppr_check_iop_order] module %s %s(%i)(%d) and %s %s(%i)(%d) have the same order image %i (%s)\n",
                 mod->op, mod->multi_name, mod->multi_priority, mod->iop_order, mod_prev->op,
                 mod_prev->multi_name, mod_prev->multi_priority, mod_prev->iop_order, imgid, msg);
           }
         }
       }
       mod_prev = mod;
-      modules = g_list_next(modules);
     }
   }
 
   _ioppr_check_rules(dev->iop, imgid, msg);
 
-  GList *history = g_list_first(dev->history);
-  while(history)
+  for(const GList *history = dev->history; history; history = g_list_next(history))
   {
-    dt_dev_history_item_t *hist = (dt_dev_history_item_t *)(history->data);
+    const dt_dev_history_item_t *const restrict hist = (dt_dev_history_item_t *)(history->data);
 
-    if(hist->iop_order == DBL_MAX)
+    if(hist->iop_order == INT_MAX)
     {
       if(hist->enabled)
       {
         iop_order_ok = 0;
-        fprintf(stderr, "[dt_ioppr_check_iop_order] history module not used but enabled!! %s %s(%f) image %i (%s)\n",
-            hist->op_name, hist->multi_name, hist->iop_order,imgid, msg);
+        fprintf(stderr, "[dt_ioppr_check_iop_order] history module not used but enabled!! %s %s(%d) image %i (%s)\n",
+            hist->op_name, hist->multi_name, hist->iop_order, imgid, msg);
       }
       if(hist->multi_priority == 0)
       {
         iop_order_ok = 0;
-        fprintf(stderr, "[dt_ioppr_check_iop_order] history base module set as not used %s %s(%f) image %i (%s)\n",
-            hist->op_name, hist->multi_name, hist->iop_order,imgid, msg);
+        fprintf(stderr, "[dt_ioppr_check_iop_order] history base module set as not used %s %s(%d) image %i (%s)\n",
+            hist->op_name, hist->multi_name, hist->iop_order, imgid, msg);
       }
     }
-
-    history = g_list_next(history);
   }
+
+  dt_print(DT_DEBUG_PARAMS, "[dt_ioppr_check_iop_order] IOP order passed (called from %s)\n", msg);
 
   return iop_order_ok;
 }
 
-//---------------------------------------------------------
-// colorspace transforms
-//---------------------------------------------------------
-
-static void _transform_from_to_rgb_lab_lcms2(const float *const image_in, float *const image_out, const int width,
-                                             const int height, const dt_colorspaces_color_profile_type_t type,
-                                             const char *filename, const int intent, const int direction)
+void *dt_ioppr_serialize_iop_order_list(GList *iop_order_list, size_t *size)
 {
-  const int ch = 4;
-  cmsHTRANSFORM *xform = NULL;
-  cmsHPROFILE *rgb_profile = NULL;
-  cmsHPROFILE *lab_profile = NULL;
+  g_return_val_if_fail(!IS_NULL_PTR(iop_order_list), NULL);
+  g_return_val_if_fail(!IS_NULL_PTR(size), NULL);
+  // compute size of all modules
+  *size = 0;
 
-  if(type != DT_COLORSPACE_NONE)
+  for(const GList *l = iop_order_list; l; l = g_list_next(l))
   {
-    const dt_colorspaces_color_profile_t *profile = dt_colorspaces_get_profile(type, filename, DT_PROFILE_DIRECTION_WORK);
-    if(profile) rgb_profile = profile->profile;
-  }
-  else
-    rgb_profile = dt_colorspaces_get_profile(DT_COLORSPACE_LIN_REC2020, "", DT_PROFILE_DIRECTION_WORK)->profile;
-  if(rgb_profile)
-  {
-    cmsColorSpaceSignature rgb_color_space = cmsGetColorSpace(rgb_profile);
-    if(rgb_color_space != cmsSigRgbData)
-    {
-        fprintf(stderr, "working profile color space `%c%c%c%c' not supported\n",
-                (char)(rgb_color_space>>24),
-                (char)(rgb_color_space>>16),
-                (char)(rgb_color_space>>8),
-                (char)(rgb_color_space));
-        rgb_profile = NULL;
-    }
-  }
-  if(rgb_profile == NULL)
-  {
-    rgb_profile = dt_colorspaces_get_profile(DT_COLORSPACE_LIN_REC2020, "", DT_PROFILE_DIRECTION_WORK)->profile;
-    fprintf(stderr, _("unsupported working profile %s has been replaced by Rec2020 RGB!\n"), filename);
+    const dt_iop_order_entry_t *const restrict entry = (dt_iop_order_entry_t *)l->data;
+    *size += strlen(entry->operation) + sizeof(int32_t) * 2;
   }
 
-  lab_profile = dt_colorspaces_get_profile(DT_COLORSPACE_LAB, "", DT_PROFILE_DIRECTION_ANY)->profile;
+  if(*size == 0)
+    return NULL;
 
-  cmsHPROFILE *input_profile = NULL;
-  cmsHPROFILE *output_profile = NULL;
-  cmsUInt32Number input_format = TYPE_RGBA_FLT;
-  cmsUInt32Number output_format = TYPE_LabA_FLT;
+  // allocate the parameter buffer
+  char *params = (char *)malloc(*size);
 
-  if(direction == 1) // rgb --> lab
+  // set set preset iop-order version
+  int pos = 0;
+
+  for(const GList *l = iop_order_list; l; l = g_list_next(l))
   {
-    input_profile = rgb_profile;
-    input_format = TYPE_RGBA_FLT;
-    output_profile = lab_profile;
-    output_format = TYPE_LabA_FLT;
-  }
-  else // lab -->rgb
-  {
-    input_profile = lab_profile;
-    input_format = TYPE_LabA_FLT;
-    output_profile = rgb_profile;
-    output_format = TYPE_RGBA_FLT;
+    const dt_iop_order_entry_t *const restrict entry = (dt_iop_order_entry_t *)l->data;
+    // write the len of the module name
+    const int32_t len = strlen(entry->operation);
+    memcpy(params+pos, &len, sizeof(int32_t));
+    pos += sizeof(int32_t);
+
+    // write the module name
+    memcpy(params+pos, entry->operation, len);
+    pos += len;
+
+    // write the instance number
+    memcpy(params+pos, &(entry->instance), sizeof(int32_t));
+    pos += sizeof(int32_t);
   }
 
-  xform = cmsCreateTransform(input_profile, input_format, output_profile, output_format, intent, 0);
-  if(xform)
-  {
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-    dt_omp_firstprivate(image_in, image_out, width, height, ch) \
-    shared(xform) \
-    schedule(static)
-#endif
-    for(int y = 0; y < height; y++)
-    {
-      const float *const in = image_in + y * width * ch;
-      float *const out = image_out + y * width * ch;
-
-      cmsDoTransform(xform, in, out, width);
-    }
-  }
-  else
-    fprintf(stderr, "[_transform_from_to_rgb_lab_lcms2] cannot create transform\n");
-
-  if(xform) cmsDeleteTransform(xform);
+  return params;
 }
 
-static void _transform_rgb_to_rgb_lcms2(const float *const image_in, float *const image_out, const int width,
-                                        const int height, const dt_colorspaces_color_profile_type_t type_from,
-                                        const char *filename_from,
-                                        const dt_colorspaces_color_profile_type_t type_to, const char *filename_to,
-                                        const int intent)
+char *dt_ioppr_serialize_text_iop_order_list(GList *iop_order_list)
 {
-  const int ch = 4;
-  cmsHTRANSFORM *xform = NULL;
-  cmsHPROFILE *from_rgb_profile = NULL;
-  cmsHPROFILE *to_rgb_profile = NULL;
+  gchar *text = g_strdup("");
 
-  if(type_from == DT_COLORSPACE_DISPLAY || type_to == DT_COLORSPACE_DISPLAY || type_from == DT_COLORSPACE_DISPLAY2
-     || type_to == DT_COLORSPACE_DISPLAY2)
-    pthread_rwlock_rdlock(&darktable.color_profiles->xprofile_lock);
-
-  if(type_from != DT_COLORSPACE_NONE)
+  const GList *const last = g_list_last(iop_order_list);
+  for(const GList *l = iop_order_list; l; l = g_list_next(l))
   {
-    const dt_colorspaces_color_profile_t *profile_from
-        = dt_colorspaces_get_profile(type_from, filename_from, DT_PROFILE_DIRECTION_ANY);
-    if(profile_from) from_rgb_profile = profile_from->profile;
-  }
-  else
-  {
-    fprintf(stderr, "[_transform_rgb_to_rgb_lcms2] invalid from profile\n");
+    const dt_iop_order_entry_t *const restrict entry = (dt_iop_order_entry_t *)l->data;
+    gchar buf[64];
+    snprintf(buf, sizeof(buf), "%s,%d%s", entry->operation, entry->instance, (l == last) ? "" : ",");
+    text = g_strconcat(text, buf, NULL);
   }
 
-  if(type_to != DT_COLORSPACE_NONE)
-  {
-    const dt_colorspaces_color_profile_t *profile_to
-        = dt_colorspaces_get_profile(type_to, filename_to, DT_PROFILE_DIRECTION_ANY);
-    if(profile_to) to_rgb_profile = profile_to->profile;
-  }
-  else
-  {
-    fprintf(stderr, "[_transform_rgb_to_rgb_lcms2] invalid to profile\n");
-  }
-
-  if(from_rgb_profile)
-  {
-    cmsColorSpaceSignature rgb_color_space = cmsGetColorSpace(from_rgb_profile);
-    if(rgb_color_space != cmsSigRgbData)
-    {
-      fprintf(stderr, "[_transform_rgb_to_rgb_lcms2] profile color space `%c%c%c%c' not supported\n",
-              (char)(rgb_color_space >> 24), (char)(rgb_color_space >> 16), (char)(rgb_color_space >> 8),
-              (char)(rgb_color_space));
-      from_rgb_profile = NULL;
-    }
-  }
-  if(to_rgb_profile)
-  {
-    cmsColorSpaceSignature rgb_color_space = cmsGetColorSpace(to_rgb_profile);
-    if(rgb_color_space != cmsSigRgbData)
-    {
-      fprintf(stderr, "[_transform_rgb_to_rgb_lcms2] profile color space `%c%c%c%c' not supported\n",
-              (char)(rgb_color_space >> 24), (char)(rgb_color_space >> 16), (char)(rgb_color_space >> 8),
-              (char)(rgb_color_space));
-      to_rgb_profile = NULL;
-    }
-  }
-
-  cmsHPROFILE *input_profile = NULL;
-  cmsHPROFILE *output_profile = NULL;
-  cmsUInt32Number input_format = TYPE_RGBA_FLT;
-  cmsUInt32Number output_format = TYPE_RGBA_FLT;
-
-  input_profile = from_rgb_profile;
-  input_format = TYPE_RGBA_FLT;
-  output_profile = to_rgb_profile;
-  output_format = TYPE_RGBA_FLT;
-
-  if(input_profile && output_profile)
-    xform = cmsCreateTransform(input_profile, input_format, output_profile, output_format, intent, 0);
-
-  if(type_from == DT_COLORSPACE_DISPLAY || type_to == DT_COLORSPACE_DISPLAY || type_from == DT_COLORSPACE_DISPLAY2
-     || type_to == DT_COLORSPACE_DISPLAY2)
-    pthread_rwlock_unlock(&darktable.color_profiles->xprofile_lock);
-
-  if(xform)
-  {
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-    dt_omp_firstprivate(image_in, image_out, width, height, ch) \
-    shared(xform) \
-    schedule(static)
-#endif
-    for(int y = 0; y < height; y++)
-    {
-      const float *const in = image_in + y * width * ch;
-      float *const out = image_out + y * width * ch;
-
-      cmsDoTransform(xform, in, out, width);
-    }
-  }
-  else
-    fprintf(stderr, "[_transform_rgb_to_rgb_lcms2] cannot create transform\n");
-
-  if(xform) cmsDeleteTransform(xform);
+  return text;
 }
 
-static void _transform_lcms2(struct dt_iop_module_t *self, const float *const image_in, float *const image_out,
-                             const int width, const int height, const int cst_from, const int cst_to,
-                             int *converted_cst, const dt_iop_order_iccprofile_info_t *const profile_info)
-{
-  if(cst_from == cst_to)
-  {
-    *converted_cst = cst_to;
-    return;
-  }
+/* this sanity check routine is used to correct wrong iop-list that
+ * could have been stored while some bugs were present in
+ * dartkable. There was a window around Sep 2019 where such issue
+ * existed and some xmp may have been corrupt at this time making dt
+ * crash while reimporting using the xmp.
+ *
+ * One common case seems that the list does not end with gamma.
+*/
 
-  *converted_cst = cst_to;
-
-  if(cst_from == iop_cs_rgb && cst_to == iop_cs_Lab)
-  {
-    printf("[_transform_lcms2] transfoming from RGB to Lab (%s %s)\n", self->op, self->multi_name);
-    _transform_from_to_rgb_lab_lcms2(image_in, image_out, width, height, profile_info->type,
-                                     profile_info->filename, profile_info->intent, 1);
-  }
-  else if(cst_from == iop_cs_Lab && cst_to == iop_cs_rgb)
-  {
-    printf("[_transform_lcms2] transfoming from Lab to RGB (%s %s)\n", self->op, self->multi_name);
-    _transform_from_to_rgb_lab_lcms2(image_in, image_out, width, height, profile_info->type,
-                                     profile_info->filename, profile_info->intent, -1);
-  }
-  else
-  {
-    *converted_cst = cst_from;
-    fprintf(stderr, "[_transform_lcms2] invalid conversion from %i to %i\n", cst_from, cst_to);
-  }
-}
-
-static inline void _transform_lcms2_rgb(const float *const image_in, float *const image_out, const int width,
-                                        const int height,
-                                        const dt_iop_order_iccprofile_info_t *const profile_info_from,
-                                        const dt_iop_order_iccprofile_info_t *const profile_info_to)
-{
-  _transform_rgb_to_rgb_lcms2(image_in, image_out, width, height, profile_info_from->type,
-                              profile_info_from->filename, profile_info_to->type, profile_info_to->filename,
-                              profile_info_to->intent);
-}
-
-static float lerp_lut(const float *const lut, const float v, const int lutsize)
-{
-  // TODO: check if optimization is worthwhile!
-  const float ft = CLAMPS(v * (lutsize - 1), 0, lutsize - 1);
-  const int t = ft < lutsize - 2 ? ft : lutsize - 2;
-  const float f = ft - t;
-  const float l1 = lut[t];
-  const float l2 = lut[t + 1];
-  return l1 * (1.0f - f) + l2 * f;
-}
-
-static inline void _apply_trc_in(const float *const rgb_in, float *rgb_out, const dt_iop_order_iccprofile_info_t *const profile_info)
-{
-  for(int c = 0; c < 3; c++)
-  {
-    rgb_out[c] = (profile_info->lut_in[c][0] >= 0.0f) ? ((rgb_in[c] < 1.0f) ? lerp_lut(profile_info->lut_in[c], rgb_in[c], profile_info->lutsize)
-                                                        : dt_iop_eval_exp(profile_info->unbounded_coeffs_in[c], rgb_in[c]))
-                                                        : rgb_in[c];
-  }
-}
-
-static inline void _apply_trc_out(const float *const rgb_in, float *rgb_out, const dt_iop_order_iccprofile_info_t *const profile_info)
-{
-  for(int c = 0; c < 3; c++)
-  {
-    rgb_out[c] = (profile_info->lut_out[c][0] >= 0.0f) ? ((rgb_in[c] < 1.0f) ? lerp_lut(profile_info->lut_out[c], rgb_in[c], profile_info->lutsize)
-                                                        : dt_iop_eval_exp(profile_info->unbounded_coeffs_out[c], rgb_in[c]))
-                                                        : rgb_in[c];
-  }
-}
-
-static void _ioppr_linear_rgb_matrix_to_xyz(const float *const rgb, float *xyz, const dt_iop_order_iccprofile_info_t *const profile_info)
-{
-  for(int c = 0; c < 3; c++)
-  {
-    xyz[c] = 0.0f;
-    for(int i = 0; i < 3; i++)
-    {
-      xyz[c] += profile_info->matrix_in[3 * c + i] * rgb[i];
-    }
-  }
-}
-
-static void _ioppr_xyz_to_linear_rgb_matrix(const float *const xyz, float *rgb, const dt_iop_order_iccprofile_info_t *const profile_info)
-{
-  for(int c = 0; c < 3; c++)
-  {
-    rgb[c] = 0.0f;
-    for(int i = 0; i < 3; i++)
-    {
-      rgb[c] += profile_info->matrix_out[3 * c + i] * xyz[i];
-    }
-  }
-}
-
-static void _apply_tonecurves(const float *const image_in, float *const image_out, const int width,
-                              const int height, const float *const lutr, const float *const lutg,
-                              const float *const lutb, const float *const unbounded_coeffsr,
-                              const float *const unbounded_coeffsg, const float *const unbounded_coeffsb,
-                              const int lutsize)
-{
-  const int ch = 4;
-  const float *const lut[3] = { lutr, lutg, lutb };
-  const float *const unbounded_coeffs[3] = { unbounded_coeffsr, unbounded_coeffsg, unbounded_coeffsb };
-  const size_t stride = (size_t)ch * width * height;
-
-  // do we have any lut to apply, or is this a linear profile?
-  if((lut[0][0] >= 0.0f) && (lut[1][0] >= 0.0f) && (lut[2][0] >= 0.0f))
-  {
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-    dt_omp_firstprivate(stride, image_in, image_out, lut, lutsize, unbounded_coeffs, ch) \
-    schedule(static)
-#endif
-    for(size_t k = 0; k < stride; k += ch)
-    {
-      for(int c = 0; c < 3; c++)
-      {
-        image_out[k + c] = (image_in[k + c] < 1.0f) ? lerp_lut(lut[c], image_in[k + c], lutsize)
-                                                    : dt_iop_eval_exp(unbounded_coeffs[c], image_in[k + c]);
-      }
-    }
-  }
-  else if((lut[0][0] >= 0.0f) || (lut[1][0] >= 0.0f) || (lut[2][0] >= 0.0f))
-  {
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-    dt_omp_firstprivate(stride, image_in, image_out, lut, lutsize, unbounded_coeffs, ch) \
-    schedule(static)
-#endif
-    for(size_t k = 0; k < stride; k += ch)
-    {
-      for(int c = 0; c < 3; c++)
-      {
-        if(lut[c][0] >= 0.0f)
-        {
-          image_out[k + c] = (image_in[k + c] < 1.0f) ? lerp_lut(lut[c], image_in[k + c], lutsize)
-                                                      : dt_iop_eval_exp(unbounded_coeffs[c], image_in[k + c]);
-        }
-      }
-    }
-  }
-}
-
-static void _transform_rgb_to_lab_matrix(const float *const image_in, float *const image_out, const int width,
-                                         const int height,
-                                         const dt_iop_order_iccprofile_info_t *const profile_info)
-{
-  const int ch = 4;
-  const size_t stride = (size_t)(width * height);
-
-  if(profile_info->nonlinearlut)
-  {
-    _apply_tonecurves(image_in, image_out, width, height, profile_info->lut_in[0], profile_info->lut_in[1],
-                      profile_info->lut_in[2], profile_info->unbounded_coeffs_in[0],
-                      profile_info->unbounded_coeffs_in[1], profile_info->unbounded_coeffs_in[2],
-                      profile_info->lutsize);
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-    dt_omp_firstprivate(image_out, profile_info, stride, ch) \
-    schedule(static)
-#endif
-    for(size_t y = 0; y < stride; y++)
-    {
-      float *const in = image_out + y * ch;
-
-      float xyz[3] = { 0.0f, 0.0f, 0.0f };
-
-      _ioppr_linear_rgb_matrix_to_xyz(in, xyz, profile_info);
-      dt_XYZ_to_Lab(xyz, in);
-    }
-  }
-  else
-  {
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-    dt_omp_firstprivate(image_in, image_out, profile_info, stride, ch) \
-    schedule(static)
-#endif
-    for(size_t y = 0; y < stride; y++)
-    {
-      const float *const in = image_in + y * ch;
-      float *const out = image_out + y * ch;
-
-      float xyz[3] = { 0.0f, 0.0f, 0.0f };
-
-      _ioppr_linear_rgb_matrix_to_xyz(in, xyz, profile_info);
-      dt_XYZ_to_Lab(xyz, out);
-    }
-  }
-}
-
-static void _transform_lab_to_rgb_matrix(const float *const image_in, float *const image_out, const int width,
-                                         const int height,
-                                         const dt_iop_order_iccprofile_info_t *const profile_info)
-{
-  const int ch = 4;
-  const size_t stride = (size_t)width * height;
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(image_in, image_out, stride, profile_info, ch) \
-  schedule(static)
-#endif
-  for(size_t y = 0; y < stride; y++)
-  {
-    const float *const in = image_in + y * ch;
-    float *const out = image_out + y * ch;
-
-    float xyz[3] = { 0.0f, 0.0f, 0.0f };
-
-    dt_Lab_to_XYZ(in, xyz);
-    _ioppr_xyz_to_linear_rgb_matrix(xyz, out, profile_info);
-  }
-
-  _apply_tonecurves(image_out, image_out, width, height, profile_info->lut_out[0], profile_info->lut_out[1],
-                    profile_info->lut_out[2], profile_info->unbounded_coeffs_out[0],
-                    profile_info->unbounded_coeffs_out[1], profile_info->unbounded_coeffs_out[2],
-                    profile_info->lutsize);
-}
-
-static void _transform_matrix_rgb(const float *const image_in, float *const image_out, const int width,
-                                  const int height, const dt_iop_order_iccprofile_info_t *const profile_info_from,
-                                  const dt_iop_order_iccprofile_info_t *const profile_info_to)
-{
-  const int ch = 4;
-  const size_t stride = (size_t)(width * height);
-
-  if(profile_info_from->nonlinearlut)
-  {
-    _apply_tonecurves(image_in, image_out, width, height, profile_info_from->lut_in[0],
-                      profile_info_from->lut_in[1], profile_info_from->lut_in[2],
-                      profile_info_from->unbounded_coeffs_in[0], profile_info_from->unbounded_coeffs_in[1],
-                      profile_info_from->unbounded_coeffs_in[2], profile_info_from->lutsize);
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-    dt_omp_firstprivate(stride, image_out, profile_info_from, profile_info_to, ch) \
-    schedule(static)
-#endif
-    for(size_t y = 0; y < stride; y++)
-    {
-      float *const in = image_out + y * ch;
-
-      float xyz[3] = { 0.0f, 0.0f, 0.0f };
-
-      _ioppr_linear_rgb_matrix_to_xyz(in, xyz, profile_info_from);
-      _ioppr_xyz_to_linear_rgb_matrix(xyz, in, profile_info_to);
-    }
-  }
-  else
-  {
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-    dt_omp_firstprivate(stride, image_in, image_out, profile_info_from, profile_info_to, ch) \
-    schedule(static)
-#endif
-    for(size_t y = 0; y < stride; y++)
-    {
-      const float *const in = image_in + y * ch;
-      float *const out = image_out + y * ch;
-
-      float xyz[3] = { 0.0f, 0.0f, 0.0f };
-
-      _ioppr_linear_rgb_matrix_to_xyz(in, xyz, profile_info_from);
-      _ioppr_xyz_to_linear_rgb_matrix(xyz, out, profile_info_to);
-    }
-  }
-
-  _apply_tonecurves(image_out, image_out, width, height, profile_info_to->lut_out[0], profile_info_to->lut_out[1],
-                    profile_info_to->lut_out[2], profile_info_to->unbounded_coeffs_out[0],
-                    profile_info_to->unbounded_coeffs_out[1], profile_info_to->unbounded_coeffs_out[2],
-                    profile_info_to->lutsize);
-}
-
-static int _init_unbounded_coeffs(float *lutr, float *lutg, float *lutb,
-    float *unbounded_coeffsr, float *unbounded_coeffsg, float *unbounded_coeffsb, const int lutsize)
-{
-  int nonlinearlut = 0;
-  float *lut[3] = { lutr, lutg, lutb };
-  float *unbounded_coeffs[3] = { unbounded_coeffsr, unbounded_coeffsg, unbounded_coeffsb };
-
-  for(int k = 0; k < 3; k++)
-  {
-    // omit luts marked as linear (negative as marker)
-    if(lut[k][0] >= 0.0f)
-    {
-      const float x[4] = { 0.7f, 0.8f, 0.9f, 1.0f };
-      const float y[4] = { lerp_lut(lut[k], x[0], lutsize), lerp_lut(lut[k], x[1], lutsize), lerp_lut(lut[k], x[2], lutsize),
-                           lerp_lut(lut[k], x[3], lutsize) };
-      dt_iop_estimate_exp(x, y, 4, unbounded_coeffs[k]);
-
-      nonlinearlut++;
-    }
-    else
-      unbounded_coeffs[k][0] = -1.0f;
-  }
-
-  return nonlinearlut;
-}
-
-static void _transform_matrix(struct dt_iop_module_t *self, const float *const image_in, float *const image_out,
-                              const int width, const int height, const int cst_from, const int cst_to,
-                              int *converted_cst, const dt_iop_order_iccprofile_info_t *const profile_info)
-{
-  if(cst_from == cst_to)
-  {
-    *converted_cst = cst_to;
-    return;
-  }
-
-  *converted_cst = cst_to;
-
-  if(cst_from == iop_cs_rgb && cst_to == iop_cs_Lab)
-  {
-    _transform_rgb_to_lab_matrix(image_in, image_out, width, height, profile_info);
-  }
-  else if(cst_from == iop_cs_Lab && cst_to == iop_cs_rgb)
-  {
-    _transform_lab_to_rgb_matrix(image_in, image_out, width, height, profile_info);
-  }
-  else
-  {
-    *converted_cst = cst_from;
-    fprintf(stderr, "[_transform_matrix] invalid conversion from %i to %i\n", cst_from, cst_to);
-  }
-}
-
-#define DT_IOPPR_LUT_SAMPLES 0x10000
-
-void dt_ioppr_init_profile_info(dt_iop_order_iccprofile_info_t *profile_info, const int lutsize)
-{
-  profile_info->type = DT_COLORSPACE_NONE;
-  profile_info->filename[0] = '\0';
-  profile_info->intent = DT_INTENT_PERCEPTUAL;
-  profile_info->matrix_in[0] = NAN;
-  profile_info->matrix_out[0] = NAN;
-  profile_info->unbounded_coeffs_in[0][0] = profile_info->unbounded_coeffs_in[1][0] = profile_info->unbounded_coeffs_in[2][0] = -1.0f;
-  profile_info->unbounded_coeffs_out[0][0] = profile_info->unbounded_coeffs_out[1][0] = profile_info->unbounded_coeffs_out[2][0] = -1.0f;
-  profile_info->nonlinearlut = 0;
-  profile_info->grey = 0.f;
-  profile_info->lutsize = (lutsize > 0) ? lutsize: DT_IOPPR_LUT_SAMPLES;
-  for(int i = 0; i < 3; i++)
-  {
-    profile_info->lut_in[i] = malloc(profile_info->lutsize * sizeof(float));
-    profile_info->lut_in[i][0] = -1.0f;
-    profile_info->lut_out[i] = malloc(profile_info->lutsize * sizeof(float));
-    profile_info->lut_out[i][0] = -1.0f;
-  }
-}
-
-#undef DT_IOPPR_LUT_SAMPLES
-
-void dt_ioppr_cleanup_profile_info(dt_iop_order_iccprofile_info_t *profile_info)
-{
-  for(int i = 0; i < 3; i++)
-  {
-    if(profile_info->lut_in[i]) free(profile_info->lut_in[i]);
-    if(profile_info->lut_out[i]) free(profile_info->lut_out[i]);
-  }
-}
-
-/** generate the info for the profile (type, filename) if matrix can be retrieved from lcms2
- * it can be called multiple time between init and cleanup
- * return 0 if OK, non zero otherwise
+/**
+ * @brief Basic sanity check for an order list.
+ *
+ * Ensures all entries are valid and ordering values are non-zero.
+ *
+ * @param list Order list.
+ * @return TRUE if list looks sane, FALSE otherwise.
  */
-static int dt_ioppr_generate_profile_info(dt_iop_order_iccprofile_info_t *profile_info, const int type, const char *filename, const int intent)
+static gboolean _ioppr_sanity_check_iop_order(GList *list)
 {
-  int err_code = 0;
-  cmsHPROFILE *rgb_profile = NULL;
+  gboolean ok = TRUE;
 
-  profile_info->matrix_in[0] = NAN;
-  profile_info->matrix_out[0] = NAN;
-  for(int i = 0; i < 3; i++)
-  {
-    profile_info->lut_in[i][0] = -1.0f;
-    profile_info->lut_out[i][0] = -1.0f;
-  }
+  // First check that first module is rawprepare (even for a jpeg, we
+  // are speaking of the module ordering not the activated modules.
 
-  profile_info->nonlinearlut = 0;
-  profile_info->grey = 0.1842f;
+  GList *first = g_list_first(list);
+  dt_iop_order_entry_t *entry_first = (dt_iop_order_entry_t *)first->data;
 
-  profile_info->type = type;
-  g_strlcpy(profile_info->filename, filename, sizeof(profile_info->filename));
-  profile_info->intent = intent;
+  ok = ok && (g_strcmp0(entry_first->operation, "rawprepare") == 0);
 
-  if(type == DT_COLORSPACE_DISPLAY || type == DT_COLORSPACE_DISPLAY2)
-    pthread_rwlock_rdlock(&darktable.color_profiles->xprofile_lock);
+  // Then check that last module is gamma
 
-  const dt_colorspaces_color_profile_t *profile
-      = dt_colorspaces_get_profile(type, filename, DT_PROFILE_DIRECTION_ANY);
-  if(profile) rgb_profile = profile->profile;
+  GList *last = g_list_last(list);
+  dt_iop_order_entry_t *entry_last = (dt_iop_order_entry_t *)last->data;
 
-  if(type == DT_COLORSPACE_DISPLAY || type == DT_COLORSPACE_DISPLAY2)
-    pthread_rwlock_unlock(&darktable.color_profiles->xprofile_lock);
+  ok = ok && (g_strcmp0(entry_last->operation, "gamma") == 0);
 
-  // we only allow rgb profiles
-  if(rgb_profile)
-  {
-    cmsColorSpaceSignature rgb_color_space = cmsGetColorSpace(rgb_profile);
-    if(rgb_color_space != cmsSigRgbData)
-    {
-      fprintf(stderr, "working profile color space `%c%c%c%c' not supported\n",
-              (char)(rgb_color_space>>24),
-              (char)(rgb_color_space>>16),
-              (char)(rgb_color_space>>8),
-              (char)(rgb_color_space));
-      rgb_profile = NULL;
-    }
-  }
-
-  // get the matrix
-  if(rgb_profile)
-  {
-    if(dt_colorspaces_get_matrix_from_input_profile(rgb_profile, profile_info->matrix_in,
-        profile_info->lut_in[0], profile_info->lut_in[1], profile_info->lut_in[2],
-        profile_info->lutsize, profile_info->intent) ||
-        dt_colorspaces_get_matrix_from_output_profile(rgb_profile, profile_info->matrix_out,
-            profile_info->lut_out[0], profile_info->lut_out[1], profile_info->lut_out[2],
-            profile_info->lutsize, profile_info->intent))
-    {
-      profile_info->matrix_in[0] = NAN;
-      profile_info->matrix_out[0] = NAN;
-      for(int i = 0; i < 3; i++)
-      {
-        profile_info->lut_in[i][0] = -1.0f;
-        profile_info->lut_out[i][0] = -1.0f;
-      }
-    }
-    else if(isnan(profile_info->matrix_in[0]) || isnan(profile_info->matrix_out[0]))
-    {
-      profile_info->matrix_in[0] = NAN;
-      profile_info->matrix_out[0] = NAN;
-      for(int i = 0; i < 3; i++)
-      {
-        profile_info->lut_in[i][0] = -1.0f;
-        profile_info->lut_out[i][0] = -1.0f;
-      }
-    }
-  }
-
-  // now try to initialize unbounded mode:
-  // we do extrapolation for input values above 1.0f.
-  // unfortunately we can only do this if we got the computation
-  // in our hands, i.e. for the fast builtin-dt-matrix-profile path.
-  if(!isnan(profile_info->matrix_in[0]) && !isnan(profile_info->matrix_out[0]))
-  {
-    profile_info->nonlinearlut = _init_unbounded_coeffs(profile_info->lut_in[0], profile_info->lut_in[1], profile_info->lut_in[2],
-        profile_info->unbounded_coeffs_in[0], profile_info->unbounded_coeffs_in[1], profile_info->unbounded_coeffs_in[2], profile_info->lutsize);
-    _init_unbounded_coeffs(profile_info->lut_out[0], profile_info->lut_out[1], profile_info->lut_out[2],
-        profile_info->unbounded_coeffs_out[0], profile_info->unbounded_coeffs_out[1], profile_info->unbounded_coeffs_out[2], profile_info->lutsize);
-  }
-
-  if(!isnan(profile_info->matrix_in[0]) && !isnan(profile_info->matrix_out[0]) && profile_info->nonlinearlut)
-  {
-    float rgb[3] = { 0.1842f, 0.1842f, 0.1842f };
-    profile_info->grey = dt_ioppr_get_rgb_matrix_luminance(rgb, profile_info);
-  }
-
-  return err_code;
+  return ok;
 }
 
-dt_iop_order_iccprofile_info_t *dt_ioppr_get_profile_info_from_list(struct dt_develop_t *dev, const int profile_type, const char *profile_filename)
+GList *dt_ioppr_deserialize_text_iop_order_list(const char *buf)
 {
-  dt_iop_order_iccprofile_info_t *profile_info = NULL;
+  GList *iop_order_list = NULL;
 
-  GList *profiles = g_list_first(dev->allprofile_info);
-  while(profiles)
+  GList *list = dt_util_str_to_glist(",", buf);
+  for(GList *l = list; l; l = g_list_next(l))
   {
-    dt_iop_order_iccprofile_info_t *prof = (dt_iop_order_iccprofile_info_t *)(profiles->data);
-    if(prof->type == profile_type && strcmp(prof->filename, profile_filename) == 0)
-    {
-      profile_info = prof;
-      break;
-    }
-    profiles = g_list_next(profiles);
-  }
+    dt_iop_order_entry_t *entry = (dt_iop_order_entry_t *)malloc(sizeof(dt_iop_order_entry_t));
+    entry->o.iop_order = 0;
 
-  return profile_info;
+    // first operation name
+
+    g_strlcpy(entry->operation, (char *)l->data, sizeof(entry->operation));
+
+    // then operation instance
+
+    l = g_list_next(l);
+    if(IS_NULL_PTR(l)) goto error;
+
+    const char *data = (char *)l->data;
+    int inst = 0;
+    sscanf(data, "%d", &inst);
+    entry->instance = inst;
+
+    // append to the list
+
+    iop_order_list = g_list_prepend(iop_order_list, entry);
+  }
+  iop_order_list = g_list_reverse(iop_order_list);  // list was built in reverse order, so un-reverse it
+
+  g_list_free_full(list, dt_free_gpointer);
+  list = NULL;
+
+  _ioppr_reset_iop_order(iop_order_list);
+
+  if(!_ioppr_sanity_check_iop_order(iop_order_list)) goto error;
+
+  return iop_order_list;
+
+ error:
+  g_list_free_full(iop_order_list, dt_free_gpointer);
+  iop_order_list = NULL;
+  return NULL;
 }
 
-dt_iop_order_iccprofile_info_t *dt_ioppr_add_profile_info_to_list(struct dt_develop_t *dev, const int profile_type, const char *profile_filename, const int intent)
+GList *dt_ioppr_deserialize_iop_order_list(const char *buf, size_t size)
 {
-  dt_iop_order_iccprofile_info_t *profile_info = dt_ioppr_get_profile_info_from_list(dev, profile_type, profile_filename);
-  if(profile_info == NULL)
+  GList *iop_order_list = NULL;
+
+  // parse all modules
+  while(size)
   {
-    profile_info = malloc(sizeof(dt_iop_order_iccprofile_info_t));
-    dt_ioppr_init_profile_info(profile_info, 0);
-    const int err = dt_ioppr_generate_profile_info(profile_info, profile_type, profile_filename, intent);
-    if(err == 0)
-    {
-      dev->allprofile_info = g_list_append(dev->allprofile_info, profile_info);
-    }
-    else
-    {
-      free(profile_info);
-      profile_info = NULL;
-    }
+    dt_iop_order_entry_t *entry = (dt_iop_order_entry_t *)malloc(sizeof(dt_iop_order_entry_t));
+
+    entry->o.iop_order = 0;
+
+    // get length of module name
+    const int32_t len = *(int32_t *)buf;
+    buf += sizeof(int32_t);
+
+    if(len < 0 || len > 20) { dt_free(entry); goto error; }
+
+    // set module name
+    memcpy(entry->operation, buf, len);
+    *(entry->operation + len) = '\0';
+    buf += len;
+
+    // get the instance number
+    entry->instance = *(int32_t *)buf;
+    buf += sizeof(int32_t);
+
+    if(entry->instance < 0 || entry->instance > 1000) { dt_free(entry); goto error; }
+
+    // append to the list
+    iop_order_list = g_list_prepend(iop_order_list, entry);
+
+    size -= (2 * sizeof(int32_t) + len);
   }
-  return profile_info;
+  iop_order_list = g_list_reverse(iop_order_list);  // list was built in reverse order, so un-reverse it
+
+  _ioppr_reset_iop_order(iop_order_list);
+
+  return iop_order_list;
+
+ error:
+  g_list_free_full(iop_order_list, dt_free_gpointer);
+  iop_order_list = NULL;
+  return NULL;
 }
 
-dt_iop_order_iccprofile_info_t *dt_ioppr_get_iop_work_profile_info(struct dt_iop_module_t *module, GList *iop_list)
-{
-  dt_iop_order_iccprofile_info_t *profile = NULL;
-
-  // first check if the module is between colorin and colorout
-  gboolean in_between = FALSE;
-
-  GList *modules = g_list_first(iop_list);
-  while(modules)
-  {
-    dt_iop_module_t *mod = (dt_iop_module_t *)(modules->data);
-
-    // we reach the module, that's it
-    if(strcmp(mod->op, module->op) == 0) break;
-
-    // if we reach colorout means that the module is after it
-    if(strcmp(mod->op, "colorout") == 0)
-    {
-      in_between = FALSE;
-      break;
-    }
-
-    // we reach colorin, so far we're good
-    if(strcmp(mod->op, "colorin") == 0)
-    {
-      in_between = TRUE;
-      break;
-    }
-
-    modules = g_list_next(modules);
-  }
-
-  if(in_between)
-  {
-    dt_colorspaces_color_profile_type_t type = DT_COLORSPACE_NONE;
-    char *filename = NULL;
-    dt_develop_t *dev = module->dev;
-
-    dt_ioppr_get_work_profile_type(dev, &type, &filename);
-    if(filename) profile = dt_ioppr_add_profile_info_to_list(dev, type, filename, DT_INTENT_PERCEPTUAL);
-  }
-
-  return profile;
-}
-
-dt_iop_order_iccprofile_info_t *dt_ioppr_set_pipe_work_profile_info(struct dt_develop_t *dev, struct dt_dev_pixelpipe_t *pipe,
-    const int type, const char *filename, const int intent)
-{
-  dt_iop_order_iccprofile_info_t *profile_info = dt_ioppr_add_profile_info_to_list(dev, type, filename, intent);
-
-  if(profile_info == NULL || isnan(profile_info->matrix_in[0]) || isnan(profile_info->matrix_out[0]))
-  {
-    fprintf(stderr, "[dt_ioppr_set_pipe_work_profile_info] unsupported working profile %i %s, it will be replaced with linear rec2020\n", type, filename);
-    profile_info = dt_ioppr_add_profile_info_to_list(dev, DT_COLORSPACE_LIN_REC2020, "", intent);
-  }
-  pipe->dsc.work_profile_info = profile_info;
-
-  return profile_info;
-}
-
-dt_iop_order_iccprofile_info_t *dt_ioppr_get_histogram_profile_info(struct dt_develop_t *dev)
-{
-  dt_colorspaces_color_profile_type_t histogram_profile_type;
-  char *histogram_profile_filename;
-  dt_ioppr_get_histogram_profile_type(&histogram_profile_type, &histogram_profile_filename);
-  return dt_ioppr_add_profile_info_to_list(dev, histogram_profile_type, histogram_profile_filename,
-                                           DT_INTENT_PERCEPTUAL);
-}
-
-dt_iop_order_iccprofile_info_t *dt_ioppr_get_pipe_work_profile_info(struct dt_dev_pixelpipe_t *pipe)
-{
-  return pipe->dsc.work_profile_info;
-}
-
-// returns a pointer to the filename of the work profile instead of the actual string data
-// pointer must not be stored
-void dt_ioppr_get_work_profile_type(struct dt_develop_t *dev, int *profile_type, char **profile_filename)
-{
-  *profile_type = DT_COLORSPACE_NONE;
-  *profile_filename = NULL;
-
-  // use introspection to get the params values
-  dt_iop_module_so_t *colorin_so = NULL;
-  dt_iop_module_t *colorin = NULL;
-  GList *modules = g_list_first(darktable.iop);
-  while(modules)
-  {
-    dt_iop_module_so_t *module_so = (dt_iop_module_so_t *)(modules->data);
-    if(!strcmp(module_so->op, "colorin"))
-    {
-      colorin_so = module_so;
-      break;
-    }
-    modules = g_list_next(modules);
-  }
-  if(colorin_so && colorin_so->get_p)
-  {
-    modules = g_list_first(dev->iop);
-    while(modules)
-    {
-      dt_iop_module_t *module = (dt_iop_module_t *)(modules->data);
-      if(!strcmp(module->op, "colorin"))
-      {
-        colorin = module;
-        break;
-      }
-      modules = g_list_next(modules);
-    }
-  }
-  if(colorin)
-  {
-    dt_colorspaces_color_profile_type_t *_type = colorin_so->get_p(colorin->params, "type_work");
-    char *_filename = colorin_so->get_p(colorin->params, "filename_work");
-    if(_type && _filename)
-    {
-      *profile_type = *_type;
-      *profile_filename = _filename;
-    }
-    else
-      fprintf(stderr, "[dt_ioppr_get_work_profile_type] can't get colorin parameters\n");
-  }
-  else
-    fprintf(stderr, "[dt_ioppr_get_work_profile_type] can't find colorin iop\n");
-}
-
-void dt_ioppr_get_export_profile_type(struct dt_develop_t *dev, int *profile_type, char **profile_filename)
-{
-  *profile_type = DT_COLORSPACE_NONE;
-  *profile_filename = NULL;
-
-  // use introspection to get the params values
-  dt_iop_module_so_t *colorout_so = NULL;
-  dt_iop_module_t *colorout = NULL;
-  GList *modules = g_list_last(darktable.iop);
-  while(modules)
-  {
-    dt_iop_module_so_t *module_so = (dt_iop_module_so_t *)(modules->data);
-    if(!strcmp(module_so->op, "colorout"))
-    {
-      colorout_so = module_so;
-      break;
-    }
-    modules = g_list_previous(modules);
-  }
-  if(colorout_so && colorout_so->get_p)
-  {
-    modules = g_list_last(dev->iop);
-    while(modules)
-    {
-      dt_iop_module_t *module = (dt_iop_module_t *)(modules->data);
-      if(!strcmp(module->op, "colorout"))
-      {
-        colorout = module;
-        break;
-      }
-      modules = g_list_previous(modules);
-    }
-  }
-  if(colorout)
-  {
-    dt_colorspaces_color_profile_type_t *_type = colorout_so->get_p(colorout->params, "type");
-    char *_filename = colorout_so->get_p(colorout->params, "filename");
-    if(_type && _filename)
-    {
-      *profile_type = *_type;
-      *profile_filename = _filename;
-    }
-    else
-      fprintf(stderr, "[dt_ioppr_get_export_profile_type] can't get colorout parameters\n");
-  }
-  else
-    fprintf(stderr, "[dt_ioppr_get_export_profile_type] can't find colorout iop\n");
-}
-
-void dt_ioppr_get_histogram_profile_type(int *profile_type, char **profile_filename)
-{
-  const dt_colorspaces_color_mode_t mode = darktable.color_profiles->mode;
-
-  // if in gamut check use soft proof
-  if(mode != DT_PROFILE_NORMAL || darktable.color_profiles->histogram_type == DT_COLORSPACE_SOFTPROOF)
-  {
-    *profile_type = darktable.color_profiles->softproof_type;
-    *profile_filename = darktable.color_profiles->softproof_filename;
-  }
-  else if(darktable.color_profiles->histogram_type == DT_COLORSPACE_WORK)
-  {
-    dt_ioppr_get_work_profile_type(darktable.develop, profile_type, profile_filename);
-  }
-  else if(darktable.color_profiles->histogram_type == DT_COLORSPACE_EXPORT)
-  {
-    dt_ioppr_get_export_profile_type(darktable.develop, profile_type, profile_filename);
-  }
-  else
-  {
-    *profile_type = darktable.color_profiles->histogram_type;
-    *profile_filename = darktable.color_profiles->histogram_filename;
-  }
-}
-
-float dt_ioppr_get_rgb_matrix_luminance(const float *const rgb, const dt_iop_order_iccprofile_info_t *const profile_info)
-{
-  float luminance = 0.f;
-
-  if(profile_info->nonlinearlut)
-  {
-    float linear_rgb[3] = { 0.f };
-
-    _apply_trc_in(rgb, linear_rgb, profile_info);
-    luminance = profile_info->matrix_in[3] * linear_rgb[0] + profile_info->matrix_in[4] * linear_rgb[1] + profile_info->matrix_in[5] * linear_rgb[2];
-  }
-  else
-    luminance = profile_info->matrix_in[3] * rgb[0] + profile_info->matrix_in[4] * rgb[1] + profile_info->matrix_in[5] * rgb[2];
-
-  return luminance;
-}
-
-void dt_ioppr_rgb_matrix_to_xyz(const float *const rgb, float *xyz, const dt_iop_order_iccprofile_info_t *const profile_info)
-{
-  if(profile_info->nonlinearlut)
-  {
-    float linear_rgb[3];
-    _apply_trc_in(rgb, linear_rgb, profile_info);
-    _ioppr_linear_rgb_matrix_to_xyz(linear_rgb, xyz, profile_info);
-  }
-  else
-    _ioppr_linear_rgb_matrix_to_xyz(rgb, xyz, profile_info);
-}
-
-void dt_ioppr_lab_to_rgb_matrix(const float *const lab, float *rgb, const dt_iop_order_iccprofile_info_t *const profile_info)
-{
-  float xyz[3] = { 0.0f, 0.0f, 0.0f };
-
-  dt_Lab_to_XYZ(lab, xyz);
-
-  _ioppr_xyz_to_linear_rgb_matrix(xyz, rgb, profile_info);
-
-  if(profile_info->nonlinearlut) _apply_trc_out(rgb, rgb, profile_info);
-}
-
-void dt_ioppr_rgb_matrix_to_lab(const float *const rgb, float *lab, const dt_iop_order_iccprofile_info_t *const profile_info)
-{
-  float xyz[3] = { 0.0f, 0.0f, 0.0f };
-
-  dt_ioppr_rgb_matrix_to_xyz(rgb, xyz, profile_info);
-
-  dt_XYZ_to_Lab(xyz, lab);
-}
-
-float dt_ioppr_get_profile_info_middle_grey(const dt_iop_order_iccprofile_info_t *const profile_info)
-{
-  return profile_info->grey;
-}
-
-float dt_ioppr_compensate_middle_grey(const float x, const dt_iop_order_iccprofile_info_t *const profile_info)
-{
-  // we transform the curve nodes from the image colorspace to lab
-  float lab[3] = { 0 };
-  float rgb[3] = { 0 };
-
-  rgb[0] = rgb[1] = rgb[2] = x;
-  dt_ioppr_rgb_matrix_to_lab(rgb, lab, profile_info);
-  return lab[0] * .01f;
-}
-
-float dt_ioppr_uncompensate_middle_grey(const float x, const dt_iop_order_iccprofile_info_t *const profile_info)
-{
-  // we transform the curve nodes from lab to the image colorspace
-  float lab[3] = { 0 };
-  float rgb[3] = { 0 };
-
-  lab[0] = x * 100.f;
-  dt_ioppr_lab_to_rgb_matrix(lab, rgb, profile_info);
-  return rgb[0];
-}
-
-#if defined(__SSE2__x) // FIXME: this is slower than the C version
-static __m128 _ioppr_linear_rgb_matrix_to_xyz_sse(const __m128 rgb, const dt_iop_order_iccprofile_info_t *const profile_info)
-{
-/*  for(int c = 0; c < 3; c++)
-  {
-    xyz[c] = 0.0f;
-    for(int i = 0; i < 3; i++)
-    {
-      xyz[c] += profile_info->matrix_in[3 * c + i] * rgb[i];
-    }
-  }*/
-  const __m128 m0 = _mm_set_ps(0.0f, profile_info->matrix_in[6], profile_info->matrix_in[3], profile_info->matrix_in[0]);
-  const __m128 m1 = _mm_set_ps(0.0f, profile_info->matrix_in[7], profile_info->matrix_in[4], profile_info->matrix_in[1]);
-  const __m128 m2 = _mm_set_ps(0.0f, profile_info->matrix_in[8], profile_info->matrix_in[5], profile_info->matrix_in[2]);
-
-  __m128 xyz
-      = _mm_add_ps(_mm_mul_ps(m0, _mm_shuffle_ps(rgb, rgb, _MM_SHUFFLE(0, 0, 0, 0))),
-                   _mm_add_ps(_mm_mul_ps(m1, _mm_shuffle_ps(rgb, rgb, _MM_SHUFFLE(1, 1, 1, 1))),
-                              _mm_mul_ps(m2, _mm_shuffle_ps(rgb, rgb, _MM_SHUFFLE(2, 2, 2, 2)))));
-  return xyz;
-}
-
-static __m128 _ioppr_xyz_to_linear_rgb_matrix_sse(const __m128 xyz, const dt_iop_order_iccprofile_info_t *const profile_info)
-{
-/*  for(int c = 0; c < 3; c++)
-  {
-    rgb[c] = 0.0f;
-    for(int i = 0; i < 3; i++)
-    {
-      rgb[c] += profile_info->matrix_out[3 * c + i] * xyz[i];
-    }
-  }*/
-  const __m128 m0 = _mm_set_ps(0.0f, profile_info->matrix_out[6], profile_info->matrix_out[3], profile_info->matrix_out[0]);
-  const __m128 m1 = _mm_set_ps(0.0f, profile_info->matrix_out[7], profile_info->matrix_out[4], profile_info->matrix_out[1]);
-  const __m128 m2 = _mm_set_ps(0.0f, profile_info->matrix_out[8], profile_info->matrix_out[5], profile_info->matrix_out[2]);
-
-  __m128 rgb
-      = _mm_add_ps(_mm_mul_ps(m0, _mm_shuffle_ps(xyz, xyz, _MM_SHUFFLE(0, 0, 0, 0))),
-                   _mm_add_ps(_mm_mul_ps(m1, _mm_shuffle_ps(xyz, xyz, _MM_SHUFFLE(1, 1, 1, 1))),
-                              _mm_mul_ps(m2, _mm_shuffle_ps(xyz, xyz, _MM_SHUFFLE(2, 2, 2, 2)))));
-  return rgb;
-}
-
-static void _transform_rgb_to_lab_matrix_sse(float *const image, const int width, const int height, const dt_iop_order_iccprofile_info_t *const profile_info)
-{
-  const int ch = 4;
-  const size_t stride = (size_t)(width * height);
-
-  _apply_tonecurves(image, width, height, profile_info->lut_in[0], profile_info->lut_in[1], profile_info->lut_in[2],
-      profile_info->unbounded_coeffs_in[0], profile_info->unbounded_coeffs_in[1], profile_info->unbounded_coeffs_in[2], profile_info->lutsize);
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) schedule(static)
-#endif
-  for(size_t y = 0; y < stride; y++)
-  {
-    float *const in = image + y * ch;
-
-    __m128 xyz = { 0.0f };
-    __m128 rgb = _mm_load_ps(in);
-
-    xyz = _ioppr_linear_rgb_matrix_to_xyz_sse(rgb, profile_info);
-
-    rgb = dt_XYZ_to_Lab_sse2(xyz);
-    const float a = in[3];
-    _mm_stream_ps(in, rgb);
-    in[3] = a;
-  }
-}
-
-static void _transform_lab_to_rgb_matrix_sse(float *const image, const int width, const int height, const dt_iop_order_iccprofile_info_t *const profile_info)
-{
-  const int ch = 4;
-  const size_t stride = (size_t)width * height;
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) schedule(static)
-#endif
-  for(size_t y = 0; y < stride; y++)
-  {
-    float *const in = image + y * ch;
-
-    __m128 xyz = { 0.0f };
-    __m128 lab = _mm_load_ps(in);
-
-    xyz = dt_Lab_to_XYZ_sse2(lab);
-    lab = _ioppr_xyz_to_linear_rgb_matrix_sse(xyz, profile_info);
-    const float a = in[3];
-    _mm_stream_ps(in, lab);
-    in[3] = a;
-  }
-
-  _apply_tonecurves(image, width, height, profile_info->lut_out[0], profile_info->lut_out[1], profile_info->lut_out[2],
-      profile_info->unbounded_coeffs_out[0], profile_info->unbounded_coeffs_out[1], profile_info->unbounded_coeffs_out[2], profile_info->lutsize);
-}
-
-// FIXME: this is slower than the C version
-static void _transform_matrix_sse(struct dt_iop_module_t *self, float *const image, const int width, const int height,
-    const int cst_from, const int cst_to, int *converted_cst, const dt_iop_order_iccprofile_info_t *const profile_info)
-{
-  if(cst_from == cst_to)
-  {
-    *converted_cst = cst_to;
-    return;
-  }
-
-  *converted_cst = cst_to;
-
-  if(cst_from == iop_cs_rgb && cst_to == iop_cs_Lab)
-  {
-    _transform_rgb_to_lab_matrix_sse(image, width, height, profile_info);
-  }
-  else if(cst_from == iop_cs_Lab && cst_to == iop_cs_rgb)
-  {
-    _transform_lab_to_rgb_matrix_sse(image, width, height, profile_info);
-  }
-  else
-  {
-    *converted_cst = cst_from;
-    fprintf(stderr, "[_transform_matrix_sse] invalid conversion from %i to %i\n", cst_from, cst_to);
-  }
-}
-
-static void _transform_matrix_rgb_sse(float *const image, const int width, const int height,
-                                      const dt_iop_order_iccprofile_info_t *const profile_info_from,
-                                      const dt_iop_order_iccprofile_info_t *const profile_info_to)
-{
-  const int ch = 4;
-  const size_t stride = (size_t)(width * height);
-
-  _apply_tonecurves(image, width, height, profile_info_from->lut_in[0], profile_info_from->lut_in[1],
-                    profile_info_from->lut_in[2], profile_info_from->unbounded_coeffs_in[0],
-                    profile_info_from->unbounded_coeffs_in[1], profile_info_from->unbounded_coeffs_in[2],
-                    profile_info_from->lutsize);
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) schedule(static)
-#endif
-  for(size_t y = 0; y < stride; y++)
-  {
-    float *const in = image + y * ch;
-
-    __m128 xyz = { 0.0f };
-    __m128 rgb = _mm_load_ps(in);
-
-    xyz = _ioppr_linear_rgb_matrix_to_xyz_sse(rgb, profile_info_from);
-    rgb = _ioppr_xyz_to_linear_rgb_matrix_sse(xyz, profile_info_to);
-
-    const float a = in[3];
-    _mm_stream_ps(in, rgb);
-    in[3] = a;
-  }
-
-  _apply_tonecurves(image, width, height, profile_info_to->lut_out[0], profile_info_to->lut_out[1],
-                    profile_info_to->lut_out[2], profile_info_to->unbounded_coeffs_out[0],
-                    profile_info_to->unbounded_coeffs_out[1], profile_info_to->unbounded_coeffs_out[2],
-                    profile_info_to->lutsize);
-}
-#endif
-
-void dt_ioppr_transform_image_colorspace(struct dt_iop_module_t *self, const float *const image_in,
-                                         float *const image_out, const int width, const int height,
-                                         const int cst_from, const int cst_to, int *converted_cst,
-                                         const dt_iop_order_iccprofile_info_t *const profile_info)
-{
-  if(cst_from == cst_to)
-  {
-    *converted_cst = cst_to;
-    return;
-  }
-  if(profile_info == NULL)
-  {
-    fprintf(stderr, "[dt_ioppr_transform_image_colorspace] module %s must be between input color profile and output color profile\n", self->op);
-    *converted_cst = cst_from;
-    return;
-  }
-  if(profile_info->type == DT_COLORSPACE_NONE)
-  {
-    *converted_cst = cst_from;
-    return;
-  }
-
-  dt_times_t start_time = { 0 }, end_time = { 0 };
-  if(darktable.unmuted & DT_DEBUG_PERF) dt_get_times(&start_time);
-
-  // matrix should be never NAN, this is only to test it against lcms2!
-  if(!isnan(profile_info->matrix_in[0]) && !isnan(profile_info->matrix_out[0]))
-  {
-    // FIXME: sse is slower than the C version
-    // if(darktable.codepath.OPENMP_SIMD)
-    _transform_matrix(self, image_in, image_out, width, height, cst_from, cst_to, converted_cst, profile_info);
-    /*
-    #if defined(__SSE2__)
-        else if(darktable.codepath.SSE2)
-          _transform_matrix_sse(self, image, width, height, cst_from, cst_to, converted_cst, profile_info);
-    #endif
-        else
-          dt_unreachable_codepath();
-    */
-    if(darktable.unmuted & DT_DEBUG_PERF)
-    {
-      dt_get_times(&end_time);
-      fprintf(stderr, "image colorspace transform %s-->%s took %.3f secs (%.3f CPU) [%s %s]\n",
-          (cst_from == iop_cs_rgb) ? "RGB": "Lab", (cst_to == iop_cs_rgb) ? "RGB": "Lab",
-          end_time.clock - start_time.clock, end_time.user - start_time.user, self->op, self->multi_name);
-    }
-  }
-  else
-  {
-    _transform_lcms2(self, image_in, image_out, width, height, cst_from, cst_to, converted_cst, profile_info);
-
-    if(darktable.unmuted & DT_DEBUG_PERF)
-    {
-      dt_get_times(&end_time);
-      fprintf(stderr, "image colorspace transform %s-->%s took %.3f secs (%.3f lcms2) [%s %s]\n",
-          (cst_from == iop_cs_rgb) ? "RGB": "Lab", (cst_to == iop_cs_rgb) ? "RGB": "Lab",
-          end_time.clock - start_time.clock, end_time.user - start_time.user, self->op, self->multi_name);
-    }
-  }
-
-  if(*converted_cst == cst_from)
-    fprintf(stderr, "[dt_ioppr_transform_image_colorspace] invalid conversion from %i to %i\n", cst_from, cst_to);
-}
-
-void dt_ioppr_transform_image_colorspace_rgb(const float *const image_in, float *const image_out, const int width,
-                                             const int height,
-                                             const dt_iop_order_iccprofile_info_t *const profile_info_from,
-                                             const dt_iop_order_iccprofile_info_t *const profile_info_to,
-                                             const char *message)
-{
-  if(profile_info_from->type == DT_COLORSPACE_NONE || profile_info_to->type == DT_COLORSPACE_NONE)
-  {
-    return;
-  }
-  if(profile_info_from->type == profile_info_to->type
-     && strcmp(profile_info_from->filename, profile_info_to->filename) == 0)
-  {
-    if(image_in != image_out)
-      memcpy(image_out, image_in, width * height * 4 * sizeof(float));
-
-    return;
-  }
-
-  dt_times_t start_time = { 0 }, end_time = { 0 };
-  if(darktable.unmuted & DT_DEBUG_PERF) dt_get_times(&start_time);
-
-  if(!isnan(profile_info_from->matrix_in[0]) && !isnan(profile_info_from->matrix_out[0])
-     && !isnan(profile_info_to->matrix_in[0]) && !isnan(profile_info_to->matrix_out[0]))
-  {
-    // FIXME: sse is slower than the C version
-    // if(darktable.codepath.OPENMP_SIMD)
-    _transform_matrix_rgb(image_in, image_out, width, height, profile_info_from, profile_info_to);
-    /*
-    #if defined(__SSE2__)
-        else if(darktable.codepath.SSE2)
-          _transform_matrix_rgb_sse(self, image, width, height, profile_info_from, profile_info_to);
-    #endif
-        else
-          dt_unreachable_codepath();
-    */
-    if(darktable.unmuted & DT_DEBUG_PERF)
-    {
-      dt_get_times(&end_time);
-      fprintf(stderr, "image colorspace transform RGB-->RGB took %.3f secs (%.3f CPU) [%s]\n",
-              end_time.clock - start_time.clock, end_time.user - start_time.user, (message) ? message : "");
-    }
-  }
-  else
-  {
-    _transform_lcms2_rgb(image_in, image_out, width, height, profile_info_from, profile_info_to);
-
-    if(darktable.unmuted & DT_DEBUG_PERF)
-    {
-      dt_get_times(&end_time);
-      fprintf(stderr, "image colorspace transform RGB-->RGB took %.3f secs (%.3f lcms2) [%s]\n",
-              end_time.clock - start_time.clock, end_time.user - start_time.user, (message) ? message : "");
-    }
-  }
-}
-
-#ifdef HAVE_OPENCL
-dt_colorspaces_cl_global_t *dt_colorspaces_init_cl_global()
-{
-  dt_colorspaces_cl_global_t *g = (dt_colorspaces_cl_global_t *)malloc(sizeof(dt_colorspaces_cl_global_t));
-
-  const int program = 23; // colorspaces.cl, from programs.conf
-  g->kernel_colorspaces_transform_lab_to_rgb_matrix = dt_opencl_create_kernel(program, "colorspaces_transform_lab_to_rgb_matrix");
-  g->kernel_colorspaces_transform_rgb_matrix_to_lab = dt_opencl_create_kernel(program, "colorspaces_transform_rgb_matrix_to_lab");
-  g->kernel_colorspaces_transform_rgb_matrix_to_rgb
-      = dt_opencl_create_kernel(program, "colorspaces_transform_rgb_matrix_to_rgb");
-  return g;
-}
-
-void dt_colorspaces_free_cl_global(dt_colorspaces_cl_global_t *g)
-{
-  if(!g) return;
-
-  // destroy kernels
-  dt_opencl_free_kernel(g->kernel_colorspaces_transform_lab_to_rgb_matrix);
-  dt_opencl_free_kernel(g->kernel_colorspaces_transform_rgb_matrix_to_lab);
-  dt_opencl_free_kernel(g->kernel_colorspaces_transform_rgb_matrix_to_rgb);
-
-  free(g);
-}
-
-void dt_ioppr_get_profile_info_cl(const dt_iop_order_iccprofile_info_t *const profile_info, dt_colorspaces_iccprofile_info_cl_t *profile_info_cl)
-{
-  for(int i = 0; i < 9; i++)
-  {
-    profile_info_cl->matrix_in[i] = profile_info->matrix_in[i];
-    profile_info_cl->matrix_out[i] = profile_info->matrix_out[i];
-  }
-  profile_info_cl->lutsize = profile_info->lutsize;
-  for(int i = 0; i < 3; i++)
-  {
-    for(int j = 0; j < 3; j++)
-    {
-      profile_info_cl->unbounded_coeffs_in[i][j] = profile_info->unbounded_coeffs_in[i][j];
-      profile_info_cl->unbounded_coeffs_out[i][j] = profile_info->unbounded_coeffs_out[i][j];
-    }
-  }
-  profile_info_cl->nonlinearlut = profile_info->nonlinearlut;
-  profile_info_cl->grey = profile_info->grey;
-}
-
-cl_float *dt_ioppr_get_trc_cl(const dt_iop_order_iccprofile_info_t *const profile_info)
-{
-  cl_float *trc = malloc(profile_info->lutsize * 6 * sizeof(cl_float));
-  if(trc)
-  {
-    int x = 0;
-    for(int c = 0; c < 3; c++)
-      for(int y = 0; y < profile_info->lutsize; y++, x++)
-        trc[x] = profile_info->lut_in[c][y];
-    for(int c = 0; c < 3; c++)
-      for(int y = 0; y < profile_info->lutsize; y++, x++)
-        trc[x] = profile_info->lut_out[c][y];
-  }
-  return trc;
-}
-
-cl_int dt_ioppr_build_iccprofile_params_cl(const dt_iop_order_iccprofile_info_t *const profile_info,
-                                           const int devid, dt_colorspaces_iccprofile_info_cl_t **_profile_info_cl,
-                                           cl_float **_profile_lut_cl, cl_mem *_dev_profile_info,
-                                           cl_mem *_dev_profile_lut)
-{
-  cl_int err = CL_SUCCESS;
-
-  dt_colorspaces_iccprofile_info_cl_t *profile_info_cl = calloc(1, sizeof(dt_colorspaces_iccprofile_info_cl_t));
-  cl_float *profile_lut_cl = NULL;
-  cl_mem dev_profile_info = NULL;
-  cl_mem dev_profile_lut = NULL;
-
-  if(profile_info)
-  {
-    dt_ioppr_get_profile_info_cl(profile_info, profile_info_cl);
-    profile_lut_cl = dt_ioppr_get_trc_cl(profile_info);
-
-    dev_profile_info = dt_opencl_copy_host_to_device_constant(devid, sizeof(*profile_info_cl), profile_info_cl);
-    if(dev_profile_info == NULL)
-    {
-      fprintf(stderr, "[dt_ioppr_build_iccprofile_params_cl] error allocating memory 5\n");
-      err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-      goto cleanup;
-    }
-
-    dev_profile_lut = dt_opencl_copy_host_to_device(devid, profile_lut_cl, 256, 256 * 6, sizeof(float));
-    if(dev_profile_lut == NULL)
-    {
-      fprintf(stderr, "[dt_ioppr_build_iccprofile_params_cl] error allocating memory 6\n");
-      err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-      goto cleanup;
-    }
-  }
-  else
-  {
-    profile_lut_cl = malloc(1 * 6 * sizeof(cl_float));
-
-    dev_profile_lut = dt_opencl_copy_host_to_device(devid, profile_lut_cl, 1, 1 * 6, sizeof(float));
-    if(dev_profile_lut == NULL)
-    {
-      fprintf(stderr, "[dt_ioppr_build_iccprofile_params_cl] error allocating memory 6\n");
-      err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-      goto cleanup;
-    }
-  }
-
-cleanup:
-  *_profile_info_cl = profile_info_cl;
-  *_profile_lut_cl = profile_lut_cl;
-  *_dev_profile_info = dev_profile_info;
-  *_dev_profile_lut = dev_profile_lut;
-
-  return err;
-}
-
-void dt_ioppr_free_iccprofile_params_cl(dt_colorspaces_iccprofile_info_cl_t **_profile_info_cl,
-                                        cl_float **_profile_lut_cl, cl_mem *_dev_profile_info,
-                                        cl_mem *_dev_profile_lut)
-{
-  dt_colorspaces_iccprofile_info_cl_t *profile_info_cl = *_profile_info_cl;
-  cl_float *profile_lut_cl = *_profile_lut_cl;
-  cl_mem dev_profile_info = *_dev_profile_info;
-  cl_mem dev_profile_lut = *_dev_profile_lut;
-
-  if(profile_info_cl) free(profile_info_cl);
-  if(dev_profile_info) dt_opencl_release_mem_object(dev_profile_info);
-  if(dev_profile_lut) dt_opencl_release_mem_object(dev_profile_lut);
-  if(profile_lut_cl) free(profile_lut_cl);
-
-  *_profile_info_cl = NULL;
-  *_profile_lut_cl = NULL;
-  *_dev_profile_info = NULL;
-  *_dev_profile_lut = NULL;
-}
-
-int dt_ioppr_transform_image_colorspace_cl(struct dt_iop_module_t *self, const int devid, cl_mem dev_img_in,
-                                           cl_mem dev_img_out, const int width, const int height,
-                                           const int cst_from, const int cst_to, int *converted_cst,
-                                           const dt_iop_order_iccprofile_info_t *const profile_info)
-{
-  cl_int err = CL_SUCCESS;
-
-  if(cst_from == cst_to)
-  {
-    *converted_cst = cst_to;
-    return TRUE;
-  }
-  if(profile_info == NULL)
-  {
-    fprintf(stderr, "[dt_ioppr_transform_image_colorspace_cl] module %s must be between input color profile and output color profile\n", self->op);
-    *converted_cst = cst_from;
-    return FALSE;
-  }
-  if(profile_info->type == DT_COLORSPACE_NONE)
-  {
-    *converted_cst = cst_from;
-    return FALSE;
-  }
-
-  const int ch = 4;
-  float *src_buffer = NULL;
-  int in_place = (dev_img_in == dev_img_out);
-
-  int kernel_transform = 0;
-  cl_mem dev_tmp = NULL;
-  cl_mem dev_profile_info = NULL;
-  cl_mem dev_lut = NULL;
-  dt_colorspaces_iccprofile_info_cl_t profile_info_cl;
-  cl_float *lut_cl = NULL;
-
-  *converted_cst = cst_from;
-
-  // if we have a matrix use opencl
-  if(!isnan(profile_info->matrix_in[0]) && !isnan(profile_info->matrix_out[0]))
-  {
-    dt_times_t start_time = { 0 }, end_time = { 0 };
-    if(darktable.unmuted & DT_DEBUG_PERF) dt_get_times(&start_time);
-
-    size_t origin[] = { 0, 0, 0 };
-    size_t region[] = { width, height, 1 };
-
-    if(cst_from == iop_cs_rgb && cst_to == iop_cs_Lab)
-    {
-      kernel_transform = darktable.opencl->colorspaces->kernel_colorspaces_transform_rgb_matrix_to_lab;
-    }
-    else if(cst_from == iop_cs_Lab && cst_to == iop_cs_rgb)
-    {
-      kernel_transform = darktable.opencl->colorspaces->kernel_colorspaces_transform_lab_to_rgb_matrix;
-    }
-    else
-    {
-      err = CL_INVALID_KERNEL;
-      *converted_cst = cst_from;
-      fprintf(stderr, "[dt_ioppr_transform_image_colorspace_cl] invalid conversion from %i to %i\n", cst_from, cst_to);
-      goto cleanup;
-    }
-
-    dt_ioppr_get_profile_info_cl(profile_info, &profile_info_cl);
-    lut_cl = dt_ioppr_get_trc_cl(profile_info);
-
-    if(in_place)
-    {
-      dev_tmp = dt_opencl_alloc_device(devid, width, height, 4 * sizeof(float));
-      if(dev_tmp == NULL)
-      {
-        fprintf(stderr,
-                "[dt_ioppr_transform_image_colorspace_cl] error allocating memory for color transformation 4\n");
-        err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-        goto cleanup;
-      }
-
-      err = dt_opencl_enqueue_copy_image(devid, dev_img_in, dev_tmp, origin, origin, region);
-      if(err != CL_SUCCESS)
-      {
-        fprintf(stderr, "[dt_ioppr_transform_image_colorspace_cl] error on copy image for color transformation\n");
-        goto cleanup;
-      }
-    }
-    else
-    {
-      dev_tmp = dev_img_in;
-    }
-
-    dev_profile_info = dt_opencl_copy_host_to_device_constant(devid, sizeof(profile_info_cl), &profile_info_cl);
-    if(dev_profile_info == NULL)
-    {
-      fprintf(stderr, "[dt_ioppr_transform_image_colorspace_cl] error allocating memory for color transformation 5\n");
-      err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-      goto cleanup;
-    }
-    dev_lut = dt_opencl_copy_host_to_device(devid, lut_cl, 256, 256 * 6, sizeof(float));
-    if(dev_lut == NULL)
-    {
-      fprintf(stderr, "[dt_ioppr_transform_image_colorspace_cl] error allocating memory for color transformation 6\n");
-      err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-      goto cleanup;
-    }
-
-    size_t sizes[] = { ROUNDUPWD(width), ROUNDUPHT(height), 1 };
-
-    dt_opencl_set_kernel_arg(devid, kernel_transform, 0, sizeof(cl_mem), (void *)&dev_tmp);
-    dt_opencl_set_kernel_arg(devid, kernel_transform, 1, sizeof(cl_mem), (void *)&dev_img_out);
-    dt_opencl_set_kernel_arg(devid, kernel_transform, 2, sizeof(int), (void *)&width);
-    dt_opencl_set_kernel_arg(devid, kernel_transform, 3, sizeof(int), (void *)&height);
-    dt_opencl_set_kernel_arg(devid, kernel_transform, 4, sizeof(cl_mem), (void *)&dev_profile_info);
-    dt_opencl_set_kernel_arg(devid, kernel_transform, 5, sizeof(cl_mem), (void *)&dev_lut);
-    err = dt_opencl_enqueue_kernel_2d(devid, kernel_transform, sizes);
-    if(err != CL_SUCCESS)
-    {
-      fprintf(stderr, "[dt_ioppr_transform_image_colorspace_cl] error %i enqueue kernel for color transformation\n", err);
-      goto cleanup;
-    }
-
-    *converted_cst = cst_to;
-
-    if(darktable.unmuted & DT_DEBUG_PERF)
-    {
-      dt_get_times(&end_time);
-      fprintf(stderr, "image colorspace transform %s-->%s took %.3f secs (%.3f GPU) [%s %s]\n",
-          (cst_from == iop_cs_rgb) ? "RGB": "Lab", (cst_to == iop_cs_rgb) ? "RGB": "Lab",
-          end_time.clock - start_time.clock, end_time.user - start_time.user, self->op, self->multi_name);
-    }
-  }
-  else
-  {
-    // no matrix, call lcms2
-    src_buffer = dt_alloc_align(64, width * height * ch * sizeof(float));
-    if(src_buffer == NULL)
-    {
-      fprintf(stderr, "[dt_ioppr_transform_image_colorspace_cl] error allocating memory for color transformation 1\n");
-      err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-      goto cleanup;
-    }
-
-    err = dt_opencl_copy_device_to_host(devid, src_buffer, dev_img_in, width, height, ch * sizeof(float));
-    if(err != CL_SUCCESS)
-    {
-      fprintf(stderr, "[dt_ioppr_transform_image_colorspace_cl] error allocating memory for color transformation 2\n");
-      goto cleanup;
-    }
-
-    // just call the CPU version for now
-    dt_ioppr_transform_image_colorspace(self, src_buffer, src_buffer, width, height, cst_from, cst_to,
-                                        converted_cst, profile_info);
-
-    err = dt_opencl_write_host_to_device(devid, src_buffer, dev_img_out, width, height, ch * sizeof(float));
-    if(err != CL_SUCCESS)
-    {
-      fprintf(stderr, "[dt_ioppr_transform_image_colorspace_cl] error allocating memory for color transformation 3\n");
-      goto cleanup;
-    }
-  }
-
-cleanup:
-  if(src_buffer) dt_free_align(src_buffer);
-  if(dev_tmp && in_place) dt_opencl_release_mem_object(dev_tmp);
-  if(dev_profile_info) dt_opencl_release_mem_object(dev_profile_info);
-  if(dev_lut) dt_opencl_release_mem_object(dev_lut);
-  if(lut_cl) free(lut_cl);
-
-  return (err == CL_SUCCESS) ? TRUE : FALSE;
-}
-
-int dt_ioppr_transform_image_colorspace_rgb_cl(const int devid, cl_mem dev_img_in, cl_mem dev_img_out,
-                                               const int width, const int height,
-                                               const dt_iop_order_iccprofile_info_t *const profile_info_from,
-                                               const dt_iop_order_iccprofile_info_t *const profile_info_to,
-                                               const char *message)
-{
-  cl_int err = CL_SUCCESS;
-
-  if(profile_info_from->type == DT_COLORSPACE_NONE || profile_info_to->type == DT_COLORSPACE_NONE)
-  {
-    return FALSE;
-  }
-  if(profile_info_from->type == profile_info_to->type
-     && strcmp(profile_info_from->filename, profile_info_to->filename) == 0)
-  {
-    if(dev_img_in != dev_img_out)
-    {
-      size_t origin[] = { 0, 0, 0 };
-      size_t region[] = { width, height, 1 };
-
-      err = dt_opencl_enqueue_copy_image(devid, dev_img_in, dev_img_out, origin, origin, region);
-      if(err != CL_SUCCESS)
-      {
-        fprintf(stderr,
-                "[dt_ioppr_transform_image_colorspace_rgb_cl] error on copy image for color transformation\n");
-        return FALSE;
-      }
-    }
-
-    return TRUE;
-  }
-
-  const int ch = 4;
-  float *src_buffer = NULL;
-  int in_place = (dev_img_in == dev_img_out);
-
-  int kernel_transform = 0;
-  cl_mem dev_tmp = NULL;
-
-  cl_mem dev_profile_info_from = NULL;
-  cl_mem dev_lut_from = NULL;
-  dt_colorspaces_iccprofile_info_cl_t profile_info_from_cl;
-  cl_float *lut_from_cl = NULL;
-
-  cl_mem dev_profile_info_to = NULL;
-  cl_mem dev_lut_to = NULL;
-  dt_colorspaces_iccprofile_info_cl_t profile_info_to_cl;
-  cl_float *lut_to_cl = NULL;
-
-  // if we have a matrix use opencl
-  if(!isnan(profile_info_from->matrix_in[0]) && !isnan(profile_info_from->matrix_out[0])
-     && !isnan(profile_info_to->matrix_in[0]) && !isnan(profile_info_to->matrix_out[0]))
-  {
-    dt_times_t start_time = { 0 }, end_time = { 0 };
-    if(darktable.unmuted & DT_DEBUG_PERF) dt_get_times(&start_time);
-
-    size_t origin[] = { 0, 0, 0 };
-    size_t region[] = { width, height, 1 };
-
-    kernel_transform = darktable.opencl->colorspaces->kernel_colorspaces_transform_rgb_matrix_to_rgb;
-
-    dt_ioppr_get_profile_info_cl(profile_info_from, &profile_info_from_cl);
-    lut_from_cl = dt_ioppr_get_trc_cl(profile_info_from);
-
-    dt_ioppr_get_profile_info_cl(profile_info_to, &profile_info_to_cl);
-    lut_to_cl = dt_ioppr_get_trc_cl(profile_info_to);
-
-    if(in_place)
-    {
-      dev_tmp = dt_opencl_alloc_device(devid, width, height, 4 * sizeof(float));
-      if(dev_tmp == NULL)
-      {
-        fprintf(
-            stderr,
-            "[dt_ioppr_transform_image_colorspace_rgb_cl] error allocating memory for color transformation 4\n");
-        err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-        goto cleanup;
-      }
-
-      err = dt_opencl_enqueue_copy_image(devid, dev_img_in, dev_tmp, origin, origin, region);
-      if(err != CL_SUCCESS)
-      {
-        fprintf(stderr,
-                "[dt_ioppr_transform_image_colorspace_rgb_cl] error on copy image for color transformation\n");
-        goto cleanup;
-      }
-    }
-    else
-    {
-      dev_tmp = dev_img_in;
-    }
-
-    dev_profile_info_from
-        = dt_opencl_copy_host_to_device_constant(devid, sizeof(profile_info_from_cl), &profile_info_from_cl);
-    if(dev_profile_info_from == NULL)
-    {
-      fprintf(stderr,
-              "[dt_ioppr_transform_image_colorspace_rgb_cl] error allocating memory for color transformation 5\n");
-      err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-      goto cleanup;
-    }
-    dev_lut_from = dt_opencl_copy_host_to_device(devid, lut_from_cl, 256, 256 * 6, sizeof(float));
-    if(dev_lut_from == NULL)
-    {
-      fprintf(stderr,
-              "[dt_ioppr_transform_image_colorspace_rgb_cl] error allocating memory for color transformation 6\n");
-      err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-      goto cleanup;
-    }
-
-    dev_profile_info_to
-        = dt_opencl_copy_host_to_device_constant(devid, sizeof(profile_info_to_cl), &profile_info_to_cl);
-    if(dev_profile_info_to == NULL)
-    {
-      fprintf(stderr,
-              "[dt_ioppr_transform_image_colorspace_rgb_cl] error allocating memory for color transformation 7\n");
-      err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-      goto cleanup;
-    }
-    dev_lut_to = dt_opencl_copy_host_to_device(devid, lut_to_cl, 256, 256 * 6, sizeof(float));
-    if(dev_lut_to == NULL)
-    {
-      fprintf(stderr,
-              "[dt_ioppr_transform_image_colorspace_rgb_cl] error allocating memory for color transformation 8\n");
-      err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-      goto cleanup;
-    }
-
-    size_t sizes[] = { ROUNDUPWD(width), ROUNDUPHT(height), 1 };
-
-    dt_opencl_set_kernel_arg(devid, kernel_transform, 0, sizeof(cl_mem), (void *)&dev_tmp);
-    dt_opencl_set_kernel_arg(devid, kernel_transform, 1, sizeof(cl_mem), (void *)&dev_img_out);
-    dt_opencl_set_kernel_arg(devid, kernel_transform, 2, sizeof(int), (void *)&width);
-    dt_opencl_set_kernel_arg(devid, kernel_transform, 3, sizeof(int), (void *)&height);
-    dt_opencl_set_kernel_arg(devid, kernel_transform, 4, sizeof(cl_mem), (void *)&dev_profile_info_from);
-    dt_opencl_set_kernel_arg(devid, kernel_transform, 5, sizeof(cl_mem), (void *)&dev_lut_from);
-    dt_opencl_set_kernel_arg(devid, kernel_transform, 6, sizeof(cl_mem), (void *)&dev_profile_info_to);
-    dt_opencl_set_kernel_arg(devid, kernel_transform, 7, sizeof(cl_mem), (void *)&dev_lut_to);
-    err = dt_opencl_enqueue_kernel_2d(devid, kernel_transform, sizes);
-    if(err != CL_SUCCESS)
-    {
-      fprintf(stderr,
-              "[dt_ioppr_transform_image_colorspace_rgb_cl] error %i enqueue kernel for color transformation\n",
-              err);
-      goto cleanup;
-    }
-
-    if(darktable.unmuted & DT_DEBUG_PERF)
-    {
-      dt_get_times(&end_time);
-      fprintf(stderr, "image colorspace transform RGB-->RGB took %.3f secs (%.3f GPU) [%s]\n",
-              end_time.clock - start_time.clock, end_time.user - start_time.user, (message) ? message : "");
-    }
-  }
-  else
-  {
-    // no matrix, call lcms2
-    src_buffer = dt_alloc_align(64, width * height * ch * sizeof(float));
-    if(src_buffer == NULL)
-    {
-      fprintf(stderr,
-              "[dt_ioppr_transform_image_colorspace_rgb_cl] error allocating memory for color transformation 1\n");
-      err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-      goto cleanup;
-    }
-
-    err = dt_opencl_copy_device_to_host(devid, src_buffer, dev_img_in, width, height, ch * sizeof(float));
-    if(err != CL_SUCCESS)
-    {
-      fprintf(stderr,
-              "[dt_ioppr_transform_image_colorspace_rgb_cl] error allocating memory for color transformation 2\n");
-      goto cleanup;
-    }
-
-    // just call the CPU version for now
-    dt_ioppr_transform_image_colorspace_rgb(src_buffer, src_buffer, width, height, profile_info_from,
-                                            profile_info_to, message);
-
-    err = dt_opencl_write_host_to_device(devid, src_buffer, dev_img_out, width, height, ch * sizeof(float));
-    if(err != CL_SUCCESS)
-    {
-      fprintf(stderr,
-              "[dt_ioppr_transform_image_colorspace_rgb_cl] error allocating memory for color transformation 3\n");
-      goto cleanup;
-    }
-  }
-
-cleanup:
-  if(src_buffer) dt_free_align(src_buffer);
-  if(dev_tmp && in_place) dt_opencl_release_mem_object(dev_tmp);
-
-  if(dev_profile_info_from) dt_opencl_release_mem_object(dev_profile_info_from);
-  if(dev_lut_from) dt_opencl_release_mem_object(dev_lut_from);
-  if(lut_from_cl) free(lut_from_cl);
-
-  if(dev_profile_info_to) dt_opencl_release_mem_object(dev_profile_info_to);
-  if(dev_lut_to) dt_opencl_release_mem_object(dev_lut_to);
-  if(lut_to_cl) free(lut_to_cl);
-
-  return (err == CL_SUCCESS) ? TRUE : FALSE;
-}
-#endif
+#undef DT_IOP_ORDER_INFO
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
+// vim: shiftwidth=2 expandtab tabstop=2 cindent
+// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

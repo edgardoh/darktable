@@ -1,134 +1,259 @@
 /*
     This file is part of darktable,
-
+    Copyright (C) 2018, 2020 rawfiner.
+    Copyright (C) 2020-2021 Aldric Renaudin.
+    Copyright (C) 2020-2021 Pascal Obry.
+    Copyright (C) 2021 Chris Elston.
+    Copyright (C) 2021 Hubert Kowalski.
+    Copyright (C) 2021 Jim Robinson.
+    Copyright (C) 2022-2023 Aurélien PIERRE.
+    Copyright (C) 2022 Diederik Ter Rahe.
+    Copyright (C) 2022 Martin Bařinka.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
 #include "common/usermanual_url.h"
+#include "common/darktable.h"
+#include "common/l10n.h"
+
+
+// The base_url is: ansel.photos/
+// The full format for the documentation pages is:
+//    <base-url>/<lang>/doc[/path/to/page]
+// Where:
+//   <lang> = en / fr ...              (default = en)
+
+const char *base_url = "https://ansel.photos/";
+const char *doc_url = "doc/";
+
+
+const char *get_lang()
+{
+  char *lang = "en";
+
+  // array of languages the usermanual supports.
+  // NULL MUST remain the last element of the array
+  const char *supported_languages[] =
+    { "en", "fr", NULL };
+
+  int lang_index = 0;
+  gboolean is_language_supported = FALSE;
+
+  if(!IS_NULL_PTR(darktable.l10n))
+  {
+    dt_l10n_language_t *language = NULL;
+
+    if(darktable.l10n->selected != -1)
+        language = (dt_l10n_language_t *)g_list_nth(darktable.l10n->languages, darktable.l10n->selected)->data;
+
+    if (!IS_NULL_PTR(language))
+      lang = language->code;
+
+    while(supported_languages[lang_index])
+    {
+      gchar *nlang = g_strdup(lang);
+      is_language_supported = !g_ascii_strcasecmp(nlang, supported_languages[lang_index]);
+
+      if(!is_language_supported)
+      {
+        // keep only first part up to _
+        for(gchar *p = nlang; *p; p++)
+          if(*p == '_') *p = '\0';
+
+        if(!g_ascii_strcasecmp(nlang, supported_languages[lang_index]))
+        {
+          is_language_supported = TRUE;
+        }
+      }
+
+      dt_free(nlang);
+      if(is_language_supported) break;
+
+      lang_index++;
+    }
+  }
+
+  // language not found, default to EN
+  if(!is_language_supported) lang_index = 0;
+
+  return supported_languages[lang_index];
+}
+
+typedef struct _help_url
+{
+  char *name;
+  char *url;
+} dt_help_url;
+
+dt_help_url urls_db[] =
+{
+  {"ratings",                    "views/lighttable/digital-asset-management/star-color/#star-ratings"},
+  {"layout_filemanager",         "views/lighttable/lighttable-modes/filemanager/"},
+  {"layout_zoomable",            "views/lighttable/lighttable-modes/zoomable-lighttable/"},
+  {"layout_preview",             "views/lighttable/lighttable-modes/full-preview/"},
+  {"filter",                     NULL},
+  {"colorlabels",                "views/lighttable/digital-asset-management/star-color/#color-labels"},
+  {"import",                     "modules/utility-modules/lighttable/import/"},
+  {"select",                     "modules/utility-modules/lighttable/select/"},
+  {"image",                      "modules/utility-modules/lighttable/selected-image/"},
+  {"copy_history",               "modules/utility-modules/lighttable/history-stack/"},
+  {"styles",                     "modules/utility-modules/lighttable/styles/#module-controls"},
+  {"metadata",                   "modules/utility-modules/shared/metadata-editor/"},
+  {"tagging",                    "modules/utility-modules/shared/tagging/"},
+  {"geotagging",                 "modules/utility-modules/shared/geotagging/"},
+  {"collect",                    "modules/utility-modules/shared/collections/"},
+  {"recentcollect",              "modules/utility-modules/shared/recent-collections/"},
+  {"metadata_view",              "modules/utility-modules/shared/image-information/"},
+  {"export",                     "modules/utility-modules/shared/export/"},
+  {"histogram",                  "modules/utility-modules/shared/histogram/"},
+  {"navigation",                 "modules/utility-modules/darkroom/navigation/"},
+  {"snapshots",                  "modules/utility-modules/darkroom/snapshots/"},
+  {"modulegroups",               "modules/utility-modules/darkroom/manage-module-layouts/"},
+  {"history",                    "modules/utility-modules/darkroom/history-stack/"},
+  {"colorpicker",                "modules/utility-modules/darkroom/global-color-picker/"},
+  {"masks",                      "modules/utility-modules/darkroom/mask-manager/"},
+  {"masks_drawn",                "views/darkroom/masking-and-blending/masks/drawn/"},
+  {"masks_parametric",           "views/darkroom/masking-and-blending/masks/parametric/"},
+  {"masks_raster",               "views/darkroom/masking-and-blending/masks/raster/"},
+  {"masks_blending_op",          "views/darkroom/masking-and-blending/masks/drawn-and-parametric/"},
+  {"masks_blending",             "views/darkroom/masking-and-blending/overview/"},
+  {"masks_combined",             "views/darkroom/masking-and-blending/masks/drawn-and-parametric/"},
+  {"masks_refinement",           "views/darkroom/masking-and-blending/masks/refinement-controls/"},
+  {"duplicate",                  "modules/utility-modules/darkroom/duplicate-manager/"},
+  {"location",                   "modules/utility-modules/map/find-location/"},
+  {"map_settings",               "modules/utility-modules/map/map-settings/"},
+  {"print_settings",             "modules/utility-modules/print/print-settings/"},
+  {"print_settings_printer"      "modules/utility-modules/print/print-settings/#printer"},
+  {"print_settings_page"         "modules/utility-modules/print/print-settings/#page"},
+  {"print_settings_button"       "modules/utility-modules/print/print-settings/#print-button"},
+  {"print_overview",             "print/overview/"},
+  {"camera",                     "modules/utility-modules/tethering/camera-settings/"},
+  {"import_camera",              "overview/workflow/import-rate-tag/"},
+  {"import_fr",                  "overview/workflow/import-rate-tag/"},
+  {"global_toolbox",             "overview/user-interface/top-panel/#on-the-right-hand-side"},
+  {"views/lighttable_mode",            "views/lighttable/overview/"},
+  {"views/lighttable_filemanager",     "views/lighttable/lighttable-modes/filemanager/"},
+  {"views/lighttable_zoomable",        "views/lighttable/lighttable-modes/zoomable-lighttable/"},
+  {"views/darkroom_bottom_panel",      "views/darkroom/darkroom-view-layout/#bottom-panel"},
+  {"module_header",              "views/darkroom/processing-modules/module-header/"},
+  {"session",                    "modules/utility-modules/tethering/session/"},
+  {"live_view",                  "modules/utility-modules/tethering/live-view/"},
+  {"module_toolbox",             NULL},
+  {"view_toolbox",               NULL},
+  {"backgroundjobs",             NULL},
+  {"hinter",                     NULL},
+  {"filter",                     NULL},
+  {"filmstrip",                  "overview/user-interface/filmstrip/"},
+  {"viewswitcher",               "overview/user-interface/views/"},
+  {"favorite_presets",           "views/darkroom/darkroom-view-layout/#bottom-panel"},
+  {"bottom_panel_styles",        "views/darkroom/darkroom-view-layout/#bottom-panel"},
+  {"rawoverexposed",             "modules/utility-modules/darkroom/raw-overexposed/"},
+  {"overexposed",                "modules/utility-modules/darkroom/clipping/"},
+  {"softproof",                  "modules/utility-modules/darkroom/soft-proof/"},
+  {"gamut",                      "modules/utility-modules/darkroom/gamut/"},
+  {"focuspeaking",               "modules/utility-modules/shared/focus-peaking/"},
+
+  // iop links
+  {"ashift",                     "modules/processing-modules/rotate-perspective/"},
+  {"atrous",                     "modules/processing-modules/contrast-equalizer/"},
+  {"basecurve",                  "modules/processing-modules/base-curve/"},
+  {"bilateral",                  "modules/processing-modules/surface-blur/"},
+  {"bilat",                      "modules/processing-modules/local-contrast/"},
+  {"bloom",                      "modules/processing-modules/bloom/"},
+  {"borders",                    "modules/processing-modules/framing/"},
+  {"cacorrect",                  "modules/processing-modules/raw-chromatic-aberrations/"},
+  {"cacorrectrgb",               "modules/processing-modules/chromatic-aberrations/"},
+  {"censorize",                  "modules/processing-modules/censorize/"},
+  {"channelmixer",               "modules/processing-modules/channel-mixer/"},
+  {"channelmixerrgb",            "modules/processing-modules/color-calibration/"},
+  {"clipping",                   "modules/processing-modules/crop-rotate/"},
+  {"colisa",                     "modules/processing-modules/contrast-brightness-saturation/"},
+  {"colorbalance",               "modules/processing-modules/color-balance/"},
+  {"colorbalancergb",            "modules/processing-modules/color-balance-rgb/"},
+  {"colorchecker",               "modules/processing-modules/color-look-up-table/"},
+  {"colorcontrast",              "modules/processing-modules/color-contrast/"},
+  {"colorcorrection",            "modules/processing-modules/color-correction/"},
+  {"colorin",                    "modules/processing-modules/input-color-profile/"},
+  {"colorize",                   "modules/processing-modules/colorize/"},
+  {"colormapping",               "modules/processing-modules/color-mapping/"},
+  {"colorout",                   "modules/processing-modules/output-color-profile/"},
+  {"colorreconstruct",           "modules/processing-modules/color-reconstruction/"},
+  {"colorzones",                 "modules/processing-modules/color-zones/"},
+  {"crop",                       "modules/processing-modules/crop/"},
+  {"defringe",                   "modules/processing-modules/defringe/"},
+  {"demosaic",                   "modules/processing-modules/demosaic/"},
+  {"denoiseprofile",             "modules/processing-modules/denoise-profiled/"},
+  {"dither",                     "modules/processing-modules/dithering/"},
+  {"exposure",                   "modules/processing-modules/exposure/"},
+  {"filmic",                     "modules/processing-modules/filmic-rgb/"},
+  {"filmicrgb",                  "modules/processing-modules/filmic-rgb/"},
+  {"flip",                       "modules/processing-modules/orientation/"},
+  {"globaltonemap",              "modules/processing-modules/global-tonemap/"},
+  {"graduatednd",                "modules/processing-modules/graduated-density/"},
+  {"grain",                      "modules/processing-modules/grain/"},
+  {"hazeremoval",                "modules/processing-modules/haze-removal/"},
+  {"highlights",                 "modules/processing-modules/highlight-reconstruction/"},
+  {"highpass",                   "modules/processing-modules/highpass/"},
+  {"hotpixels",                  "modules/processing-modules/hot-pixels/"},
+  {"invert",                     "modules/processing-modules/invert/"},
+  {"lens",                       "modules/processing-modules/lens-correction/"},
+  {"levels",                     "modules/processing-modules/levels/"},
+  {"liquify",                    "modules/processing-modules/liquify/"},
+  {"lowlight",                   "modules/processing-modules/lowlight-vision/"},
+  {"lowpass",                    "modules/processing-modules/lowpass/"},
+  {"lut3d",                      "modules/processing-modules/lut-3d/"},
+  {"monochrome",                 "modules/processing-modules/monochrome/"},
+  {"negadoctor",                 "modules/processing-modules/negadoctor/"},
+  {"nlmeans",                    "modules/processing-modules/astrophoto-denoise/"},
+  {"profile_gamma",              "modules/processing-modules/unbreak-input-profile/"},
+  {"rawdenoise",                 "modules/processing-modules/raw-denoise/"},
+  {"rawprepare",                 "modules/processing-modules/raw-black-white-point/"},
+  {"relight",                    "modules/processing-modules/fill-light/"},
+  {"retouch",                    "modules/processing-modules/retouch/"},
+  {"rgbcurve",                   "modules/processing-modules/rgb-curve/"},
+  {"rgblevels",                  "modules/processing-modules/rgb-levels/"},
+  {"rotatepixels",               "modules/processing-modules/rotate-pixels/"},
+  {"scalepixels",                "modules/processing-modules/scale-pixels/"},
+  {"shadhi",                     "modules/processing-modules/shadows-and-highlights/"},
+  {"sharpen",                    "modules/processing-modules/sharpen/"},
+  {"soften",                     "modules/processing-modules/soften/"},
+  {"splittoning",                "modules/processing-modules/split-toning/"},
+  {"spots",                      "modules/processing-modules/spot-removal/"},
+  {"temperature",                "modules/processing-modules/white-balance/"},
+  {"tonecurve",                  "modules/processing-modules/tone-curve/"},
+  {"toneequal",                  "modules/processing-modules/tone-equalizer/"},
+  {"tonemap",                    "modules/processing-modules/tone-mapping/"},
+  {"velvia",                     "modules/processing-modules/velvia/"},
+  {"vibrance",                   "modules/processing-modules/vibrance/"},
+  {"vignette",                   "modules/processing-modules/vignetting/"},
+  {"watermark",                  "modules/processing-modules/watermark/"},
+  {"zonesystem",                 "modules/processing-modules/zone-system/"},
+};
 
 char *dt_get_help_url(char *name)
 {
-  if(name==NULL) return NULL;
-  if(!strcmp(name, "ratings")) return "star_ratings_and_color_labels.html#star_ratings_and_color_labels";
-  if(!strcmp(name, "filter")) return "filtering_and_sort_order.html#filtering_and_sort_order";
-  if(!strcmp(name, "colorlabels")) return "star_ratings_and_color_labels.html#star_ratings_and_color_labels";
-  if(!strcmp(name, "import")) return "lighttable_panels.html#import";
-  if(!strcmp(name, "select")) return "select.html#select";
-  if(!strcmp(name, "image")) return "selected_images.html#selected_images";
-  if(!strcmp(name, "copy_history")) return "history_stack.html#history_stack";
-  if(!strcmp(name, "styles")) return "styles.html#styles";
-  if(!strcmp(name, "metadata")) return "metadata_editor.html#metadata_editor";
-  if(!strcmp(name, "tagging")) return "tagging.html#tagging";
-  if(!strcmp(name, "geotagging")) return "geotagging.html#geotagging";
-  if(!strcmp(name, "collect")) return "collect_images.html#collect_images";
-  if(!strcmp(name, "recentcollect")) return "recently_used_collections.html#recently_used_collections";
-  if(!strcmp(name, "metadata_view")) return "image_information.html#image_information";
-  if(!strcmp(name, "export")) return "export_selected.html#export_selected";
-  if(!strcmp(name, "histogram")) return "histogram.html#histogram";
-  if(!strcmp(name, "navigation")) return "darkroom_panels.html#navigation";
-  if(!strcmp(name, "snapshots")) return "snapshots.html#snapshots";
-  if(!strcmp(name, "modulegroups")) return "module_groups.html#module_groups";
-  if(!strcmp(name, "history")) return "history.html#history";
-  if(!strcmp(name, "colorpicker")) return "global_color_picker.html#global_color_picker";
-  if(!strcmp(name, "masks")) return "mask_manager.html#mask_manager";
-  if(!strcmp(name, "duplicate")) return "duplicate.html#duplicate";
-  if(!strcmp(name, "modulelist")) return "more_modules.html#more_modules";
-  if(!strcmp(name, "location")) return "find_location.html#find_location";
-  if(!strcmp(name, "map_settings")) return "map_settings.html#map_settings";
-  if(!strcmp(name, "print_settings")) return "print_settings.html#print_settings";
-  if(!strcmp(name, "global_toolbox")) return NULL;
-  if(!strcmp(name, "global_toolbox_preferences")) return "preferences.html#preferences";
-  if(!strcmp(name, "global_toolbox_help")) return "contextual_help.html#contextual_help";
-  if(!strcmp(name, "lighttable_mode")) return "lighttable_chapter.html#lighttable_overview";
-  if(!strcmp(name, "module_toolbox")) return NULL;
-  if(!strcmp(name, "view_toolbox")) return NULL;
-  if(!strcmp(name, "backgroundjobs")) return NULL;
-  if(!strcmp(name, "hinter")) return NULL;
-  if(!strcmp(name, "filter")) return NULL;
-  if(!strcmp(name, "filmstrip")) return "filmstrip_overview.html#filmstrip_overview";
-  if(!strcmp(name, "viewswitcher")) return "user_interface.html#views";
-  if(!strcmp(name, "favorite_presets")) return "darkroom_bottom_panel.html#favorite_presets";
-  if(!strcmp(name, "bottom_panel_styles")) return "darkroom_bottom_panel.html#darkroom_bottom_panel_styles";
-  if(!strcmp(name, "rawoverexposed")) return "darkroom_bottom_panel.html#rawoverexposed";
-  if(!strcmp(name, "overexposed")) return "darkroom_bottom_panel.html#overexposed";
-  if(!strcmp(name, "softproof")) return "darkroom_bottom_panel.html#softproof";
-  if(!strcmp(name, "gamut")) return "darkroom_bottom_panel.html#gamutcheck";
-  if(!strcmp(name, "dither")) return "correction_group.html#dithering";
-  if(!strcmp(name, "watermark")) return "effect_group.html#watermark";
-  if(!strcmp(name, "borders")) return "effect_group.html#framing";
-  if(!strcmp(name, "clahe")) return "tone_group.html#local_contrast";
-  if(!strcmp(name, "velvia")) return "color_group.html#velvia";
-  if(!strcmp(name, "splittoning")) return "effect_group.html#splittoning";
-  if(!strcmp(name, "vignette")) return "effect_group.html#vignetting";
-  if(!strcmp(name, "soften")) return "effect_group.html#soften";
-  if(!strcmp(name, "channelmixer")) return "color_group.html#channel_mixer";
-  if(!strcmp(name, "colorout")) return "color_group.html#output_color_profile";
-  if(!strcmp(name, "colorcontrast")) return "color_group.html#color_contrast";
-  if(!strcmp(name, "grain")) return "effect_group.html#grain";
-  if(!strcmp(name, "highpass")) return "effect_group.html#highpass";
-  if(!strcmp(name, "lowpass")) return "effect_group.html#lowpass";
-  if(!strcmp(name, "sharpen")) return "correction_group.html#sharpen";
-  if(!strcmp(name, "colorcorrection")) return "color_group.html#color_correction";
-  if(!strcmp(name, "relight")) return "tone_group.html#fill_light";
-  if(!strcmp(name, "levels")) return "tone_group.html#levels";
-  if(!strcmp(name, "tonecurve")) return "tone_group.html#tone_curve";
-  if(!strcmp(name, "zonesystem")) return "tone_group.html#zone_system";
-  if(!strcmp(name, "colisa")) return "modules.html#contrast_brightness_saturation";
-  if(!strcmp(name, "monochrome")) return "color_group.html#monochrome";
-  if(!strcmp(name, "lowlight")) return "effect_group.html#low_light";
-  if(!strcmp(name, "colorzones")) return "color_group.html#color_zones";
-  if(!strcmp(name, "bilat")) return "tone_group.html#local_contrast";
-  if(!strcmp(name, "atrous")) return "correction_group.html#equalizer";
-  if(!strcmp(name, "shadhi")) return "modules.html#shadows_and_highlights";
-  if(!strcmp(name, "globaltonemap")) return "tone_group.html#global_tonemap";
-  if(!strcmp(name, "nlmeans")) return "correction_group.html#denoise_non_local_means";
-  if(!strcmp(name, "bloom")) return "effect_group.html#bloom";
-  if(!strcmp(name, "colormapping")) return "effect_group.html#color_mapping";
-  if(!strcmp(name, "colortransfer")) return NULL;
-  if(!strcmp(name, "colorize")) return "effect_group.html#colorize";
-  if(!strcmp(name, "clipping")) return "modules.html#crop_and_rotate";
-  if(!strcmp(name, "colorbalance")) return "color_group.html#color_balance";
-  if(!strcmp(name, "vibrance")) return "color_group.html#vibrance";
-  if(!strcmp(name, "equalizer")) return "correction_group.html#equalizer";
-  if(!strcmp(name, "defringe")) return "correction_group.html#defringe";
-  if(!strcmp(name, "colorchecker")) return "color_group.html#color_look_up_table";
-  if(!strcmp(name, "colorreconstruct")) return "modules.html#color_reconstruction";
-  if(!strcmp(name, "colorin")) return "color_group.html#input_color_profile";
-  if(!strcmp(name, "hazeremoval")) return "correction_group.html#haze_removal";
-  if(!strcmp(name, "profile_gamma")) return "color_group.html#unbreak_input_profile";
-  if(!strcmp(name, "bilateral")) return "correction_group.html#denoise_bilateral";
-  if(!strcmp(name, "basecurve")) return "modules.html#base_curve";
-  if(!strcmp(name, "graduatednd")) return "effect_group.html#graduated_density";
-  if(!strcmp(name, "flip")) return "modules.html#orientation";
-  if(!strcmp(name, "scalepixels")) return "correction_group.html#scale_pixels";
-  if(!strcmp(name, "rotatepixels")) return "correction_group.html#rotate_pixels";
-  if(!strcmp(name, "liquify")) return "correction_group.html#liquify";
-  if(!strcmp(name, "ashift")) return "correction_group.html#perspective_correction";
-  if(!strcmp(name, "lens")) return "correction_group.html#lens_correction";
-  if(!strcmp(name, "retouch")) return "correction_group.html#retouch";
-  if(!strcmp(name, "spots")) return "correction_group.html#spot_removal";
-  if(!strcmp(name, "exposure")) return "modules.html#exposure";
-  if(!strcmp(name, "tonemap")) return "tone_group.html#tonemapping";
-  if(!strcmp(name, "denoiseprofile")) return "correction_group.html#denoise_profiled";
-  if(!strcmp(name, "demosaic")) return "modules.html#demosaic";
-  if(!strcmp(name, "rawdenoise")) return "correction_group.html#raw_denoise";
-  if(!strcmp(name, "hotpixels")) return "correction_group.html#hotpixels";
-  if(!strcmp(name, "cacorrect")) return "correction_group.html#chromatic_aberrations";
-  if(!strcmp(name, "highlights")) return "modules.html#highlight_reconstruction";
-  if(!strcmp(name, "temperature")) return "modules.html#whitebalance";
-  if(!strcmp(name, "invert")) return "modules.html#invert";
-  if(!strcmp(name, "rawprepare")) return "modules.html#raw_black_white_point";
-  if(!strcmp(name, "filmic")) return "tone_group.html#filmic";
+  if(IS_NULL_PTR(name)) return NULL;
+
+  for(int k=0; k< sizeof(urls_db)/2/sizeof(char *); k++)
+    if(!strcmp(urls_db[k].name, name))
+        return g_build_path("/", base_url, get_lang(), doc_url, urls_db[k].url, NULL);
+
   return NULL;
 }
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
+// vim: shiftwidth=2 expandtab tabstop=2 cindent
+// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

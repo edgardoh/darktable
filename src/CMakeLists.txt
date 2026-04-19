@@ -3,40 +3,91 @@ add_subdirectory(external)
 include(CheckCCompilerFlag)
 include(CheckCXXCompilerFlag)
 include(CheckCSourceCompiles)
+include(CheckCXXSymbolExists)
+
+add_custom_command(
+  OUTPUT ${ANSEL_AUTHORS_FILE}
+  COMMAND ${CMAKE_COMMAND}
+    -DANSEL_SOURCE_DIR=${CMAKE_SOURCE_DIR}
+    -DANSEL_AUTHORS_FILE=${ANSEL_AUTHORS_FILE}
+    -DANSEL_SH_EXECUTABLE=${ANSEL_SH_EXECUTABLE}
+    -DANSEL_BASE=release-3.9.0
+    -DANSEL_HEAD=HEAD
+    -P ${CMAKE_SOURCE_DIR}/tools/generate-authors.cmake
+  DEPENDS ${CMAKE_SOURCE_DIR}/tools/release/generate-authors.sh
+          ${CMAKE_SOURCE_DIR}/tools/generate-authors.cmake
+  COMMENT "Generating AUTHORS file for releases."
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+)
+
+add_custom_target(
+  generate_authors_file ALL
+  DEPENDS ${ANSEL_AUTHORS_FILE}
+)
+
+add_custom_command(
+  DEPENDS ${CMAKE_SOURCE_DIR}/tools/authors_h.sh ${ANSEL_AUTHORS_FILE}
+  OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/tools/darktable_authors.h
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/tools/
+  COMMAND bash ${CMAKE_SOURCE_DIR}/tools/authors_h.sh ${ANSEL_AUTHORS_FILE} ${CMAKE_CURRENT_BINARY_DIR}/tools/darktable_authors.h
+  COMMENT "Generating authors.h for about dialog."
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+)
+
+add_custom_target(
+  generate_authors_h ALL
+  DEPENDS ${CMAKE_SOURCE_DIR}/tools/authors_h.sh ${ANSEL_AUTHORS_FILE} ${CMAKE_CURRENT_BINARY_DIR}/tools/darktable_authors.h
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+)
+add_dependencies(generate_authors_h generate_authors_file)
 
 #
-# Add files for libdarktable
+# Add files for libansel
 #
 FILE(GLOB SOURCE_FILES
   "bauhaus/bauhaus.c"
+  "common/act_on.c"
+  "common/atomic.c"
   "common/bilateral.c"
   "common/bilateralcl.c"
+  "common/box_filters.c"
   "common/cache.c"
   "common/calculator.c"
   "common/collection.c"
   "common/color_picker.c"
+  "common/color_vocabulary.c"
   "common/colorlabels.c"
+  "common/colorequal_shared.c"
   "common/colorspaces.c"
   "common/curve_tools.c"
+  "common/splines.cpp"
   "common/curl_tools.c"
   "common/cpuid.c"
   "common/darktable.c"
   "common/database.c"
+  "common/datetime.c"
   "common/dbus.c"
   "common/dtpthread.c"
+  "common/eaw.c"
+  "common/memory_arena.c"
   "common/exif.cc"
   "common/film.c"
   "common/file_location.c"
-  "common/fswatch.c"
+  "common/focus_peaking.c"
+  "common/fp_mode.c"
   "common/gaussian.c"
   "common/grouping.c"
   "common/guided_filter.c"
   "common/history.c"
+  "common/history_actions.c"
+  "common/history_merge.c"
+  "common/history_merge_gui.c"
   "common/history_snapshot.c"
+  "common/topological_sort.c"
   "common/gpx.c"
   "common/image.c"
   "common/image_cache.c"
-  "common/image_compression.c"
+  "common/imagebuf.c"
   "common/imageio.c"
   "common/imageio_jpeg.c"
   "common/imageio_png.c"
@@ -45,23 +96,30 @@ FILE(GLOB SOURCE_FILES
   "common/imageio_pnm.c"
   "common/imageio_rgbe.c"
   "common/imageio_tiff.c"
+  "common/imageio_im.c"
   "common/imageio_gm.c"
-  "common/imageio_rawspeed.cc"
   "common/import_session.c"
+  "common/import.c"
   "common/interpolation.c"
   "common/locallaplacian.c"
   "common/locallaplaciancl.c"
   "common/l10n.c"
+  "common/lut3d.c"
+  "common/lut_viewer.c"
+  "common/matrices.c"
   "common/metadata.c"
+  "common/metadata_export.c"
   "common/mipmap_cache.c"
   "common/module.c"
   "common/noiseprofiles.c"
+  "common/nlmeans_core.c"
   "common/pdf.c"
   "common/presets.c"
   "common/styles.c"
   "common/selection.c"
   "common/system_signal_handling.c"
   "common/tags.c"
+  "common/map_locations.c"
   "common/utility.c"
   "common/variables.c"
   "common/pwstorage/backend_kwallet.c"
@@ -76,6 +134,8 @@ FILE(GLOB SOURCE_FILES
   "common/usermanual_url.c"
   "common/iop_group.c"
   "common/iop_order.c"
+  "common/iop_profile.c"
+  "common/dng_opcode.c"
   "control/conf.c"
   "control/control.c"
   "control/crawler.c"
@@ -84,47 +144,84 @@ FILE(GLOB SOURCE_FILES
   "control/jobs/develop_jobs.c"
   "control/jobs/film_jobs.c"
   "control/jobs/image_jobs.c"
+  "control/jobs/import_jobs.c"
   "control/progress.c"
   "control/signal.c"
   "develop/develop.c"
+  "develop/dev_history.c"
+  "develop/dev_pixelpipe.c"
   "develop/imageop.c"
   "develop/imageop_math.c"
+  "develop/imageop_gui.c"
   "develop/lightroom.c"
   "develop/pixelpipe.c"
+  "develop/pixelpipe_cache.c"
+  "develop/pixelpipe_cpu.c"
+  "develop/pixelpipe_gpu.c"
   "develop/blend.c"
   "develop/blend_gui.c"
+  "develop/blends/blendif_lab.c"
+  "develop/blends/blendif_raw.c"
+  "develop/blends/blendif_rgb_hsl.c"
+  "develop/blends/blendif_rgb_jzczhz.c"
   "develop/tiling.c"
   "common/dwt.c"
   "common/heal.c"
+  "develop/masks/brush.c"
+  "develop/masks/circle.c"
+  "develop/masks/group.c"
+  "develop/masks/ellipse.c"
+  "develop/masks/gradient.c"
   "develop/masks/masks.c"
+  "develop/masks/masks_gui.c"
+  "develop/masks/polygon.c"
   "develop/format.c"
   "dtgtk/button.c"
+  "dtgtk/culling.c"
   "dtgtk/drawingarea.c"
   "dtgtk/expander.c"
   "dtgtk/gradientslider.c"
   "dtgtk/icon.c"
+  "dtgtk/icon_cell_renderer.c"
   "dtgtk/paint.c"
+  "dtgtk/preview_window.c"
   "dtgtk/resetlabel.c"
   "dtgtk/sidepanel.c"
+  "dtgtk/thumbnail.c"
+  "dtgtk/thumbtable_info.c"
+  "dtgtk/thumbnail_btn.c"
+  "dtgtk/thumbtable.c"
   "dtgtk/togglebutton.c"
   "gui/accelerators.c"
   "gui/gtkentry.c"
   "gui/guides.c"
   "gui/gtk.c"
+  "gui/gui_throttle.c"
+  "gui/splash.c"
   "gui/hist_dialog.c"
   "gui/preferences.c"
   "gui/presets.c"
   "gui/styles_dialog.c"
   "gui/color_picker_proxy.c"
+  "gui/import_metadata.c"
+  "gui/window_manager.c"
+  "gui/actions/*.c"
   "libs/lib.c"
   "views/view.c"
   )
-FILE(GLOB HEADER_FILES "*.h" "common/*.h" "external/CL/*.h" "control/*.h" "iop/*.h" "libs/*.h" "views/*.h")
+FILE(GLOB HEADER_FILES "*.h" "common/*.h" "external/OpenCL/CL/*.h" "control/*.h" "iop/*.h" "libs/*.h" "views/*.h")
+
 
 if(APPLE)
   list(APPEND SOURCE_FILES "osx/osx.mm")
   list(APPEND HEADER_FILES "osx/osx.h")
-  set_source_files_properties(osx/osx.mm PROPERTIES LANGUAGE CXX)
+  include(CheckLanguage)
+  check_language(OBJCXX)
+  if(CMAKE_OBJCXX_COMPILER)
+    enable_language(OBJCXX)
+  else()
+    set_source_files_properties(osx/osx.mm PROPERTIES LANGUAGE CXX)
+  endif()
 endif(APPLE)
 
 if(WIN32)
@@ -145,8 +242,11 @@ if(WIN32)
   list(APPEND SOURCE_FILES "win/dtwin.c")
   list(APPEND HEADER_FILES "win/dtwin.h")
 
+  list(APPEND SOURCE_FILES "win/filepath.c")
+  list(APPEND HEADER_FILES "win/filepath.h")
+
   # Use mingw's sprintf instead of windows's
-  ADD_DEFINITIONS( -D__USE_MINGW_ANSI_STDIO=1 )
+  ADD_DEFINITIONS(-D__USE_MINGW_ANSI_STDIO=1)
 
   # add it to have proper time.h functions available
   ADD_DEFINITIONS(-D_POSIX_THREAD_SAFE_FUNCTIONS)
@@ -157,8 +257,8 @@ if(WIN32)
   # add icon, version, ... resources for Windows executable
   configure_file("${CMAKE_SOURCE_DIR}/data/pixmaps/dt_logo_128x128.ico" "${CMAKE_BINARY_DIR}/data/pixmaps/dt_logo_128x128.ico" COPYONLY)
   SET(CMAKE_RC_COMPILE_OBJECT "<CMAKE_RC_COMPILER> -O coff <DEFINES> -i <SOURCE> -o <OBJECT>")
-  set(RESOURCE_OBJECT "${CMAKE_CURRENT_BINARY_DIR}/win/darktable.rc")
-  configure_file("${CMAKE_CURRENT_SOURCE_DIR}/win/darktable.rc.in" "${CMAKE_CURRENT_BINARY_DIR}/win/darktable.rc")
+  set(RESOURCE_OBJECT "${CMAKE_CURRENT_BINARY_DIR}/win/ansel.rc")
+  configure_file("${CMAKE_CURRENT_SOURCE_DIR}/win/ansel.rc.in" "${CMAKE_CURRENT_BINARY_DIR}/win/ansel.rc")
 endif(WIN32)
 
 set(SOURCES ${SOURCE_FILES} ${HEADER_FILES})
@@ -168,42 +268,20 @@ if(CMAKE_SYSTEM_PROCESSOR STREQUAL "ppc64le")
 endif()
 
 include_directories(${CMAKE_CURRENT_SOURCE_DIR})
+include_directories(${CMAKE_CURRENT_BINARY_DIR})
 include_directories(SYSTEM ${CMAKE_CURRENT_SOURCE_DIR}/external)
+include_directories(SYSTEM ${CMAKE_CURRENT_SOURCE_DIR}/external/OpenCL)
 
 # initial compiler flags
-add_definitions("-DHAVE_CONFIG_H")
+add_definitions(-DHAVE_CONFIG_H=1)
 
-CHECK_C_COMPILER_FLAG("-std=c99" COMPILER_SUPPORTS_C99)
-if(NOT COMPILER_SUPPORTS_C99)
-        message(FATAL_ERROR "The compiler ${CMAKE_C_COMPILER} has no C99 support. Please use a different C compiler.")
-endif()
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
 
-CHECK_C_COMPILER_FLAG("-std=c11" COMPILER_SUPPORTS_C11)
-if(NOT COMPILER_SUPPORTS_C11)
-  message(FATAL_ERROR "The compiler ${CMAKE_C_COMPILER} has no C11 support. Please use a different C compiler.")
-endif()
-
-# yes, need to keep both the CMAKE_CXX_FLAGS and CMAKE_CXX_STANDARD.
-# with just the CMAKE_CXX_STANDARD, try_compile() breaks:
-#   https://gitlab.kitware.com/cmake/cmake/issues/16456
-# with just the CMAKE_CXX_FLAGS, 'bundled' pugixml breaks tests
-#   https://github.com/darktable-org/rawspeed/issues/112#issuecomment-321517003
-
-message(STATUS "Checking for -std=c++14 support")
-CHECK_CXX_COMPILER_FLAG("-std=c++14" COMPILER_SUPPORTS_CXX14)
-if(NOT COMPILER_SUPPORTS_CXX14)
-  message(FATAL_ERROR "The compiler ${CMAKE_CXX_COMPILER} has no C++14 support. Please use a different C++ compiler.")
-else()
-  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++14")
-  message(STATUS "Checking for -std=c++14 support - works")
-endif()
-
-set(CMAKE_CXX_STANDARD 14)
+set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -std=c99")
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++11")
 
 if(APPLE AND (CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang" OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang"))
         set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -stdlib=libc++")
@@ -216,18 +294,7 @@ if(APPLE AND (CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang" OR CMAKE_CXX_COMPILER_
         list(REMOVE_ITEM CMAKE_CXX_IMPLICIT_LINK_LIBRARIES to_library)
 endif()
 
-# Check for base threading library
-set(CMAKE_THREAD_PREFER_PTHREAD TRUE)
-find_package(Threads REQUIRED)
-# Fail if returned library is not pthread
-if(NOT CMAKE_USE_PTHREADS_INIT)
-  message(FATAL_ERROR "POSIX threads: not found")
-endif()
-# Append thread flags/libraries to LIBS
-list(APPEND LIBS "${CMAKE_THREAD_LIBS_INIT}")
-
-# Need to explicitly link against math library.
-list(APPEND LIBS "-lm")
+add_library(ansel_deps INTERFACE)
 
 if(USE_OPENMP)
   if(OpenMP_C_FLAGS)
@@ -238,237 +305,283 @@ if(USE_OPENMP)
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenMP_CXX_FLAGS}")
   endif()
 
-  list(APPEND LIBS ${OpenMP_C_LIBRARIES} ${OpenMP_CXX_LIBRARIES})
-
-  if(WIN32)
-    list(APPEND LIBS gomp)
-  endif(WIN32)
+  message(STATUS "OpenMP found: ${OpenMP_FOUND}")
+  message(STATUS "OpenMP_C_FOUND: ${OpenMP_C_FOUND}")
+  message(STATUS "OpenMP_CXX_FOUND: ${OpenMP_CXX_FOUND}")
 endif(USE_OPENMP)
 
 if(USE_DARKTABLE_PROFILING)
-  add_definitions(-DUSE_DARKTABLE_PROFILING)
-  set(SOURCES ${SOURCES} "common/profiling.c")
+	add_definitions(-DUSE_DARKTABLE_PROFILING)
+	set(SOURCES ${SOURCES} "common/profiling.c")
 endif()
 
-#
+##
 # Find all other required libraries for building
-#
-# GTK3 does pull glib, but this allows us to check for the version
-find_package(Glib 2.40 REQUIRED)
-add_definitions("-DGLIB_VERSION_MIN_REQUIRED=GLIB_VERSION_2_40")
+##
+
+# For GTK3, we grab the PkgConfig definition directly.
+# Don't reinvent a worse wheel.
+find_package(PkgConfig)
+pkg_check_modules(GTK3 REQUIRED IMPORTED_TARGET gtk+-3.0>=3.24)
+pkg_check_modules(RSVG2 REQUIRED IMPORTED_TARGET librsvg-2.0)
+pkg_check_modules(JSONGLIB REQUIRED IMPORTED_TARGET json-glib-1.0)
+pkg_check_modules(LIBXML2 REQUIRED IMPORTED_TARGET libxml-2.0)
+find_package(LCMS2 REQUIRED)
+find_package(JPEG REQUIRED)
+find_package(PNG REQUIRED)
+find_package(TIFF REQUIRED)
+
+target_include_directories(ansel_deps INTERFACE
+  LCMS2::LCMS2
+  PNG::PNG
+  JPEG::JPEG
+  TIFF::TIFF
+)
+target_link_libraries(ansel_deps INTERFACE
+  PkgConfig::GTK3
+  PkgConfig::RSVG2
+  PkgConfig::JSONGLIB
+  PkgConfig::LIBXML2
+  LCMS2::LCMS2
+  PNG::PNG
+  JPEG::JPEG
+  TIFF::TIFF
+)
+
+add_definitions("-DGLIB_VERSION_MIN_REQUIRED=GLIB_VERSION_2_64")
 add_definitions("-DGLIB_VERSION_MAX_ALLOWED=GLIB_VERSION_MIN_REQUIRED")
-include_directories(SYSTEM ${Glib_INCLUDE_DIRS})
-list(APPEND LIBS ${Glib_LIBRARIES})
-
-# GTK3 pulls in ATK, GDK, GDK-PIXBUF, CAIRO, GLIB, PANGO
-find_package(GTK3 3.22 REQUIRED)
-add_definitions("-DGDK_VERSION_MIN_REQUIRED=GDK_VERSION_3_22")
+add_definitions("-DGDK_VERSION_MIN_REQUIRED=GDK_VERSION_3_24")
 #add_definitions("-DGDK_VERSION_MAX_ALLOWED=GDK_VERSION_MIN_REQUIRED")
-include_directories(SYSTEM ${GTK3_INCLUDE_DIRS})
-list(APPEND LIBS ${GTK3_LIBRARIES})
 
-# Check for libxml2 / broken cmake module can't be included in the foreach() below
-find_package(LibXml2 2.6 REQUIRED)
-include_directories(SYSTEM ${LIBXML2_INCLUDE_DIR})
-list(APPEND LIBS ${LIBXML2_LIBRARIES})
-add_definitions(${LIBXML2_DEFINITIONS})
+option(WITH_LIBSOUP2 "Use libsoup2 instead of libsoup3" OFF)
+option(WITH_LIBSOUP3 "Force libsoup3 (ignore libsoup2)" OFF)
 
-# used to launch a tiny http server, used by facebook exporter
-find_package(LibSoup2)
-if(LIBSOUP2_FOUND)
-  include_directories(SYSTEM ${LIBSOUP2_INCLUDE_DIRS})
-  list(APPEND LIBS ${LIBSOUP2_LIBRARIES})
-  add_definitions(${LIBSOUP2_DEFINITIONS})
-  add_definitions("-DHAVE_HTTP_SERVER")
+if(WITH_LIBSOUP2)
+  set(LIBSOUP_FORCE_VERSION 2 CACHE INTERNAL "")
+elseif(WITH_LIBSOUP3)
+  set(LIBSOUP_FORCE_VERSION 3 CACHE INTERNAL "")
+endif()
+
+# used to launch a tiny http server, which could be used by OAuth services (libsoup2/3)
+find_package(LibSoup)
+if(LibSoup_FOUND)
+  target_link_libraries(ansel_deps INTERFACE LibSoup::LibSoup)
+  add_definitions(-DHAVE_HTTP_SERVER=1 -DLIBSOUP_VERSION_MAJOR=${LIBSOUP_VERSION_MAJOR})
   list(APPEND SOURCES "common/http_server.c")
-endif(LIBSOUP2_FOUND)
+  message(STATUS "HTTP server enabled with LibSoup ${LibSoup_VERSION}")
+else()
+  message(STATUS "HTTP server DISABLED (no libsoup)")
+endif()
 
-if(USE_CAMERA_SUPPORT)
-  find_package(Gphoto2)
-  include_directories(SYSTEM ${Gphoto2_INCLUDE_DIRS})
-  list(APPEND LIBS ${Gphoto2_LIBRARIES})
-  add_definitions(${Gphoto2_DEFINITIONS})
-endif(USE_CAMERA_SUPPORT)
 
 if(USE_OPENEXR)
-  find_package(OpenEXR)
-  if(OPENEXR_FOUND)
-    include_directories(SYSTEM ${OpenEXR_INCLUDE_DIRS})
-    list(APPEND LIBS ${OpenEXR_LIBRARIES})
+  find_package(OpenEXR CONFIG)
+  if(TARGET OpenEXR::OpenEXR)
+    set(OpenEXR_LIBRARIES OpenEXR::OpenEXR)
+  else()
+    find_package(OpenEXR)
+  endif()
+  if(OpenEXR_FOUND)
+    target_link_libraries(ansel_deps INTERFACE OpenEXR::OpenEXR)
     add_definitions(${OpenEXR_DEFINITIONS})
+    add_definitions(-DHAVE_OPENEXR=1)
     list(APPEND SOURCES "common/imageio_exr.cc")
-  endif(OPENEXR_FOUND)
+    set(DT_SUPPORTED_EXTENSIONS ${DT_SUPPORTED_EXTENSIONS} exr CACHE INTERNAL "")
+  endif(OpenEXR_FOUND)
 endif(USE_OPENEXR)
 
 if(USE_WEBP)
-   find_package(WebP 0.3.0)
-  if(WEBP_FOUND)
-    include_directories(SYSTEM ${WebP_INCLUDE_DIRS})
-    list(APPEND LIBS ${WebP_LIBRARIES})
+  find_package(WebP 0.3.0)
+  if(WebP_FOUND)
+    target_link_libraries(ansel_deps INTERFACE WebP::WebP)
     add_definitions(${WebP_DEFINITIONS})
-  endif(WEBP_FOUND)
-  else(USE_WEBP)
+    add_definitions(-DHAVE_WEBP=1)
+    list(APPEND SOURCES "common/imageio_webp.c")
+    set(DT_SUPPORTED_EXTENSIONS ${DT_SUPPORTED_EXTENSIONS} webp CACHE INTERNAL "")
+  endif(WebP_FOUND)
 endif(USE_WEBP)
+
+if(USE_AVIF)
+  # libavif released stable version and we support it since 0.8.2, but its
+  # `config-version.cmake` requires exact match of major version, so we have to
+  # check the version manually.
+  find_package(libavif CONFIG)
+  if(libavif_FOUND AND libavif_VERSION VERSION_GREATER_EQUAL 0.8.2)
+    list(APPEND LIBS avif)
+    add_definitions(-DHAVE_LIBAVIF=1)
+    list(APPEND SOURCES "common/imageio_avif.c")
+    set(DT_SUPPORTED_EXTENSIONS ${DT_SUPPORTED_EXTENSIONS} avif CACHE INTERNAL "")
+  else()
+    # Version mismatched.
+    set(libavif_FOUND NOTFOUND)
+  endif()
+endif()
+
+if(USE_HEIF)
+  # libheif's `config-version.cmake` requires exact match of all version, so we
+  # have to check the version manually.
+  find_package(libheif CONFIG)
+  if(NOT libheif_FOUND)
+    find_package(libheif 1.13.0 MODULE)
+  endif()
+  if(libheif_FOUND AND libheif_VERSION VERSION_GREATER_EQUAL 1.13.0)
+    list(APPEND LIBS heif)
+    add_definitions(-DHAVE_LIBHEIF=1)
+    list(APPEND SOURCES "common/imageio_heif.c")
+    set(DT_SUPPORTED_EXTENSIONS ${DT_SUPPORTED_EXTENSIONS} heif heic hif CACHE INTERNAL "")
+    if(NOT libavif_FOUND)
+      # libheif can handle avif, too.
+      set(DT_SUPPORTED_EXTENSIONS ${DT_SUPPORTED_EXTENSIONS} avif CACHE INTERNAL "")
+    endif()
+  else()
+    # Version mismatched.
+    set(libheif_FOUND NOTFOUND)
+  endif()
+endif()
 
 if(USE_LENSFUN)
   find_package(LensFun)
-  if(LENSFUN_FOUND)
-    include_directories(SYSTEM ${LensFun_INCLUDE_DIRS})
-    list(APPEND LIBS ${LensFun_LIBRARIES})
+  if(LensFun_FOUND)
+    target_link_libraries(ansel_deps INTERFACE LensFun::LensFun)
+    add_definitions(-DHAVE_LENSFUN=1)
     add_definitions(${LensFun_DEFINITIONS})
   endif()
 endif()
 
-foreach(lib ${OUR_LIBS} GIO GThread GModule PangoCairo Rsvg2 LibXml2 Sqlite3 CURL PNG JPEG TIFF LCMS2 JsonGlib)
-  find_package(${lib} REQUIRED)
-  include_directories(SYSTEM ${${lib}_INCLUDE_DIRS})
-  list(APPEND LIBS ${${lib}_LIBRARIES})
-  add_definitions(${${lib}_DEFINITIONS})
-endforeach(lib)
+find_package(Sqlite3 3.24 REQUIRED)
+target_link_libraries(ansel_deps INTERFACE Sqlite3::Sqlite3)
 
-# Require exiv2 >= 0.24 to make sure everything we need is available
-find_package(Exiv2 0.24 REQUIRED)
-include_directories(SYSTEM ${Exiv2_INCLUDE_DIRS})
-list(APPEND LIBS ${Exiv2_LIBRARIES})
-add_definitions(${Exiv2_DEFINITIONS})
+# CMake provides a `FindCURL.cmake` module, which will set `CURL_LIBRARIES`,
+# however if cURL is built with CMake, it will generate a `CURLConfig.cmake`
+# config, which will not set `CURL_LIBRARIES`.
+#
+# MSYS2 currently build cURL with CMake, and if we do `find_package(CURL)`
+# directly, config will be used, so we need to keep compatibility。
+#
+# See <https://cmake.org/cmake/help/latest/module/FindCURL.html#curl-cmake>.
+# See <https://github.com/msys2/MINGW-packages/issues/21028>.
+find_package(CURL REQUIRED)
+target_link_libraries(ansel_deps INTERFACE CURL::libcurl)
 
-if(USE_FLICKR)
-  find_package(FLICKCURL)
-  if(FLICKCURL_FOUND)
-    include_directories(SYSTEM ${FLICKCURL_INCLUDE_DIRS})
-    list(APPEND LIBS ${FLICKCURL_LIBRARIES})
-    add_definitions(${FLICKCURL_DEFINITIONS})
-  endif(FLICKCURL_FOUND)
-endif(USE_FLICKR)
+# Require exiv2 >= 0.27 to make sure everything we need is available
+find_package(Exiv2 0.27.4 REQUIRED)
+target_link_libraries(ansel_deps INTERFACE Exiv2::Exiv2)
+
+find_package(Pugixml 1.2 REQUIRED)
+target_link_libraries(ansel_deps INTERFACE Pugixml::Pugixml)
+
+# Optionally enable ISOBMFF support in Exiv2
+if(USE_ISOBMFF)
+  # exiv2 >= 0.27.4 provides optional support for ISOBMFF files.
+  # This must be manually enabled during exiv2 build and can be checked with
+  # the EXV_ENABLE_BMFF symbol.
+  check_symbol_exists(EXV_ENABLE_BMFF
+    "${Exiv2_INCLUDE_DIRS}/exiv2/exv_conf.h"
+    HAVE_EXV_ENABLE_BMFF)
+  if(HAVE_EXV_ENABLE_BMFF)
+    add_definitions(-DHAVE_LIBEXIV2_WITH_ISOBMFF=1)
+    set(DT_SUPPORTED_EXTENSIONS ${DT_SUPPORTED_EXTENSIONS} cr3 CACHE INTERNAL "")
+    message(STATUS "Found Exiv2 ${Exiv2_VERSION} with ISOBMFF support (CR3, AVIF, HEIF)")
+  else()
+    message(STATUS "Found Exiv2 ${Exiv2_VERSION}, but was not compiled with ISOBMFF support (CR3, AVIF, HEIF)")
+  endif()
+endif()
 
 if(USE_OPENJPEG)
   find_package(OpenJPEG)
   if(OpenJPEG_FOUND)
-    add_definitions("-DHAVE_OPENJPEG")
+    target_link_libraries(ansel_deps INTERFACE OpenJPEG::OpenJPEG)
+    add_definitions(-DHAVE_OPENJPEG=1)
     list(APPEND SOURCES "common/imageio_j2k.c")
-
-    include_directories(SYSTEM ${OpenJPEG_INCLUDE_DIRS})
-    list(APPEND LIBS ${OpenJPEG_LIBRARIES})
+    set(DT_SUPPORTED_EXTENSIONS ${DT_SUPPORTED_EXTENSIONS} j2c j2k jp2 jpc CACHE INTERNAL "")
   endif(OpenJPEG_FOUND)
 endif(USE_OPENJPEG)
 
 find_package(IsoCodes 3.66)
-if(ISO_CODES_FOUND)
-  add_definitions("-DHAVE_ISO_CODES")
-else(ISO_CODES_FOUND)
+if(IsoCodes_FOUND)
+  add_definitions(-DHAVE_ISO_CODES=1)
+else(IsoCodes_FOUND)
   message(STATUS "no suitable iso-codes, there will be no language names in the preferences")
-endif(ISO_CODES_FOUND)
+endif(IsoCodes_FOUND)
 
 #
 # Detect compile of optional pwstorage backends
 #
 if(USE_LIBSECRET AND JsonGlib_FOUND)
   find_package(Libsecret)
-  if(LIBSECRET_FOUND)
-    if(LIBSECRET_VERSION VERSION_LESS "0.16")
-      message(STATUS "Found libsecret version ${LIBSECRET_VERSION}. You need at least libsecret 0.16 or newer.")
-      set(LIBSECRET_FOUND FALSE)
+  if(Libsecret_FOUND)
+    if(Libsecret_VERSION VERSION_LESS "0.18")
+      message(STATUS "Found libsecret unsupported version ${Libsecret_VERSION}. Please upgrade to version 0.18 or newer.")
+      set(Libsecret_FOUND FALSE)
     else()
-      if(LIBSECRET_VERSION VERSION_LESS "0.18")
-        message(STATUS "Found libsecret version ${LIBSECRET_VERSION}. Enable unstable API. Please upgrade to version 0.18 or newer.")
-        add_definitions("-DSECRET_API_SUBJECT_TO_CHANGE")
-      endif()
+      target_link_libraries(ansel_deps INTERFACE Libsecret::Libsecret)
       set(SOURCES ${SOURCES} "common/pwstorage/backend_libsecret.c")
-      include_directories(SYSTEM ${LIBSECRET_INCLUDE_DIRS})
-      list(APPEND LIBS ${LIBSECRET_LIBRARIES})
-      add_definitions("-DHAVE_LIBSECRET")
+      add_definitions(-DHAVE_LIBSECRET=1)
     endif()
-  endif(LIBSECRET_FOUND)
+  endif(Libsecret_FOUND)
 endif(USE_LIBSECRET AND JsonGlib_FOUND)
 
 if(USE_KWALLET)
-  add_definitions("-DHAVE_KWALLET")
+  add_definitions(-DHAVE_KWALLET=1)
 endif(USE_KWALLET)
 
 if(USE_MAC_INTEGRATION)
   find_package(MacIntegration)
-  if(MACINTEGRATION_FOUND)
+  if(MacIntegration_FOUND)
     include_directories(SYSTEM ${MacIntegration_INCLUDE_DIRS})
     list(APPEND LIBS ${MacIntegration_LIBRARIES})
     add_definitions("-DMAC_INTEGRATION")
-  endif(MACINTEGRATION_FOUND)
+  endif(MacIntegration_FOUND)
 endif(USE_MAC_INTEGRATION)
-
-if(USE_UNITY)
-  find_package(Unity)
-  if(UNITY_FOUND)
-    add_definitions(-DHAVE_UNITY)
-    include_directories(SYSTEM ${UNITY_INCLUDE_DIRS})
-    list(APPEND LIBS ${UNITY_LIBRARIES})
-  endif(UNITY_FOUND)
-endif(USE_UNITY)
 
 if(USE_GRAPHICSMAGICK)
   find_package(GraphicsMagick)
   if(GraphicsMagick_FOUND)
-    add_definitions(-DHAVE_GRAPHICSMAGICK)
-    set(DT_SUPPORTED_EXTENSIONS ${DT_SUPPORTED_EXTENSIONS} gif jpc jp2 bmp dcm jng miff mng pbm pnm ppm pgm CACHE INTERNAL "")
+    add_definitions(-DHAVE_GRAPHICSMAGICK=1)
+    set(DT_SUPPORTED_EXTENSIONS ${DT_SUPPORTED_EXTENSIONS} gif jpc jp2 bmp dcm jng miff mng pbm pnm ppm pgm webp CACHE INTERNAL "")
     include_directories(SYSTEM ${GraphicsMagick_INCLUDE_DIRS})
     list(APPEND LIBS ${GraphicsMagick_LIBRARIES})
   endif(GraphicsMagick_FOUND)
 endif(USE_GRAPHICSMAGICK)
 
-#
-# Add HAVE_xxx defines used by darktable
-#
+if(USE_IMAGEMAGICK AND NOT GraphicsMagick_FOUND)
+  # Do not use find_package(): module is not providing needed CFLAGS
+  find_package(PkgConfig)
+  pkg_check_modules(ImageMagick MagickWand>=7)
+  if(ImageMagick_FOUND)
+    add_definitions(-DHAVE_IMAGEMAGICK=1 ${ImageMagick_CFLAGS_OTHER})
+    include_directories(SYSTEM ${ImageMagick_INCLUDE_DIRS})
+    foreach(lib ${ImageMagick_LIBRARIES})
+      find_library(ImageMagick_LIBRARY NAMES ${lib} HINTS ${ImageMagick_LIBRARY_DIRS})
+      list(APPEND LIBS ${ImageMagick_LIBRARY})
+      unset(ImageMagick_LIBRARY CACHE)
+    endforeach()
+    set(DT_SUPPORTED_EXTENSIONS ${DT_SUPPORTED_EXTENSIONS} gif jpc jp2 bmp dcm jng miff mng pam webp CACHE INTERNAL "")
+  endif(ImageMagick_FOUND)
+endif(USE_IMAGEMAGICK AND NOT GraphicsMagick_FOUND)
 
-if(LENSFUN_FOUND)
-  add_definitions("-DHAVE_LENSFUN")
-endif(LENSFUN_FOUND)
+if(USE_GMIC)
+  find_package(GMIC)
+  if(GMIC_FOUND)
+    add_definitions(-DHAVE_GMIC=1)
+    include_directories(SYSTEM ${GMIC_INCLUDE_DIRS})
+    list(APPEND LIBS ${GMIC_LIBRARIES})
+  endif(GMIC_FOUND)
+endif(USE_GMIC)
 
-if(OPENEXR_FOUND)
-  add_definitions("-DHAVE_OPENEXR")
-  set(DT_SUPPORTED_EXTENSIONS ${DT_SUPPORTED_EXTENSIONS} j2c j2k jp2 jpc CACHE INTERNAL "")
-endif(OPENEXR_FOUND)
+if(USE_ICU)
+  find_package(ICU)
+  if(ICU_FOUND)
+    add_definitions(-DHAVE_ICU=1 -DSQLITE_CORE -DSQLITE_ENABLE_ICU)
+    include_directories(SYSTEM ${ICU_INCLUDE_DIRS})
+    list(APPEND LIBS ${ICU_LIBRARIES})
+    set(SOURCES ${SOURCES} "common/sqliteicu.c")
+  endif(ICU_FOUND)
+endif(USE_ICU)
 
 if(USE_OPENCL)
-  add_definitions("-DHAVE_OPENCL")
+  add_definitions(-DHAVE_OPENCL=1)
 endif(USE_OPENCL)
-
-
-if(GPHOTO2_FOUND)
-  set(SOURCES ${SOURCES} "common/camera_control.c" "control/jobs/camera_jobs.c" "gui/camera_import_dialog.c" )
-  add_definitions("-DHAVE_GPHOTO2")
-
-  # Gphoto 2.5 changed the prototype of a set of callback functions.
-  # The interface change makes it necessary to detect the version here,
-  # as it's not possible to do in code. Argh.
-  # Diff: http://sourceforge.net/p/gphoto/code/12735/
-  #
-  # This workaround may be removed when darktable no longer needs
-  # to support gphoto2 < 2.5.0.
-  #
-  if(${GPHOTO2_VERSION_STRING} VERSION_LESS "2.5")
-  else()
-    add_definitions("-DHAVE_GPHOTO_25_OR_NEWER")
-  endif()
-
-  # CPack ignores variables you define in your CMakeLists.txt file,
-  # and only variables ${CPACK_*} are correctly used.
-  # so this needs to be saved by adding another variable with a name beginning with CPACK
-  set( CPACK_NSIS_GPHOTO2_VERSION ${GPHOTO2_VERSION_STRING} CACHE STRING "GPHOTO2 version string")
-  set( CPACK_NSIS_GRAPHICSMAGICK_VERSION ${GraphicsMagick_PKGCONF_VERSION} CACHE STRING "GM version string")
-endif(GPHOTO2_FOUND)
-
-# Check for __builtin_cpu_supports here due to a bug in clang/llvm. LLVM uses
-# libgcc to provide the symbols, so if clang wasn't compiled with libgcc, the
-# compiler will say it's available; however the linker cannot find the symbols.
-# So do a quick test compile to see if it's actually available.
-# See https://llvm.org/bugs/show_bug.cgi?id=25510
-check_c_source_compiles("#include <stdio.h>
-int main() {
-  __builtin_cpu_init();
-  printf(\"%d\", __builtin_cpu_supports(\"sse3\"));
-}" HAVE_BUILTIN_CPU_SUPPORTS)
-if(HAVE_BUILTIN_CPU_SUPPORTS)
-  add_definitions("-DHAVE_BUILTIN_CPU_SUPPORTS")
-endif(HAVE_BUILTIN_CPU_SUPPORTS)
-MESSAGE(STATUS "Does the compiler support __builtin_cpu_supports(): ${HAVE_BUILTIN_CPU_SUPPORTS}")
 
 check_c_source_compiles("
 static __thread int tls;
@@ -493,56 +606,106 @@ if(WIN32)
   list(APPEND LIBS exchndl) # Needed for exception handling and backtrace()
 endif(WIN32)
 
+## Override default CMake build flags
+# Release flags
+set(CMAKE_C_FLAGS_RELEASE "-O3 -DNDEBUG" CACHE STRING "" FORCE)
+set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG" CACHE STRING "" FORCE)
+
+# RelWithDebInfo flags
+set(CMAKE_C_FLAGS_RELWITHDEBINFO "-O3 -g3 -ggdb3 -DNDEBUG" CACHE STRING "" FORCE)
+set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "-O3 -g3 -ggdb3 -DNDEBUG" CACHE STRING "" FORCE)
+
+# Debug flags
+set(CMAKE_C_FLAGS_DEBUG "-O0 -g3 -ggdb3 -D_DEBUG -fno-omit-frame-pointer -Werror -Wuninitialized" CACHE STRING "" FORCE)
+set(CMAKE_CXX_FLAGS_DEBUG "-O0 -g3 -ggdb3 -D_DEBUG -fno-omit-frame-pointer -Werror -Wuninitialized" CACHE STRING "" FORCE)
+
 if(NOT CUSTOM_CFLAGS)
-  if(BUILD_SSE2_CODEPATHS)
-    #we MUST always specify our required instruction set, native might not detect it
-    set(DT_REQ_INSTRUCTIONS "-msse2")
-  endif()
 
   include(march-mtune)
 
-  #if(NOT BUILD_SSE2_CODEPATHS)
-  #  set(MARCH "${MARCH} -mno-sse2 -D__DISABLE_SSE2__ -U__SSE2__ -D__DISABLE_SSE__ -U__SSE__")
-  #endif()
+  # -------------------------------------------------------------------------
+  # Base flags (shared across all build types)
+  # -------------------------------------------------------------------------
+  # The code uses NAN as a special value meaning "undefined"
+  # in several places. There is no reason to do so, just use binary flags. 
+  # TODO: remove the use of NAN in code as a special "undefined" flag for float values
+  # TODO: no looping over pixels in place, aka input ptr = output ptr
+  set(DT_BASE_C_FLAGS "${MARCH} -Wfatal-errors -std=c11 -Wall -funroll-loops -ftree-vectorize -fno-strict-aliasing")
+  set(DT_BASE_CXX_FLAGS "${MARCH} -Wfatal-errors -Wall -funroll-loops -ftree-vectorize -fno-strict-aliasing")
 
-  #-g MUST be set for ALL builds, or there will be no support for them when bugs happen
+  # -------------------------------------------------------------------------
+  # Build-type-specific flags
+  # -------------------------------------------------------------------------
 
-  # TODO: check if these flags bring some good :
-  # -ftree-loop-distribution -fivopts -fipa-matrix-reorg -ftracer -fvect-cost-model -fvariable-expansion-in-unroller
-  # -fprefetch-loop-arrays -ftree-vect-loop-version -freorder-blocks-and-partition -fmodulo-sched-allow-regmoves
-  # -ftree-loop-im -ftree-loop-ivcanon -fsplit-ivs-in-unroller -funroll-loops
-  # also, in IOPs, in-loops branches could be forced to be compiled as different loops variants
-  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${MARCH} ${DT_REQ_INSTRUCTIONS} -g")
-  set(CMAKE_C_FLAGS_RELWITHDEBINFO "${CMAKE_C_FLAGS_RELWITHDEBINFO} -O2")
-  set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O3")
-  if(CMAKE_COMPILER_IS_GNUCC)
-    if(BUILD_SSE2_CODEPATHS)
-      set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -mfpmath=sse")
-    endif()
+  # Release
+  set(DT_RELEASE_FLAGS "-ffast-math -ffp-contract=fast -fno-finite-math-only")
 
-    set(CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG} -O0 -g3 -ggdb3")
-    set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -fexpensive-optimizations")
-  else()
-    set(CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG} -O0")
+  # RelWithDebInfo (same perf as release, but no dangerous float arithmetics)
+  set(DT_RELWITHDEBINFO_FLAGS "-ffast-math -ffp-contract=fast -fno-finite-math-only")
+
+  # Debug
+  set(DT_DEBUG_FLAGS "")
+
+  if(NOT WIN32)
+    # This enables LTO (`-flto`): https://gcc.gnu.org/onlinedocs/gccint/LTO-Overview.html
+    # It fails on Windows for exr.cc because std:string objects are defined twice,
+    # once from OpenEXR and one from darktable.h, and there is no way to selectively
+    # disable it there because it's global by nature.
+    # LTO allows to look across DLL boundaries to merge symbols,
+    # possibly allowing to inline functions across libraries for better 
+    # parallel loops. But Linux/MacOS don't import libraries the way Windows does,
+    # they use shared libraries.
+    # Also Ansel inherits from Darktable a messy architecture that pretends to be 
+    # modular, while in fact all libraries are shared globally, so using `-fvisibility=hidden`
+    # breaks the whole project.
+    # So I haven't found a way to fix that and it sucks that one lib is making us drop 
+    # this feature for the whole project.
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO TRUE)
   endif()
 
-  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${MARCH} ${DT_REQ_INSTRUCTIONS} -g")
-  set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "${CMAKE_CXX_FLAGS_RELWITHDEBINFO} -O2")
-  set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3")
-  if(CMAKE_COMPILER_IS_GNUCXX)
-    if(BUILD_SSE2_CODEPATHS)
-      set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -mfpmath=sse")
-    endif()
-
-    set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -O0 -g3 -ggdb3")
-    set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -fexpensive-optimizations")
-  else()
-    set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -O0")
+  # -------------------------------------------------------------------------
+  # Compiler-specific tuning
+  # -------------------------------------------------------------------------
+  if(CMAKE_C_COMPILER_ID MATCHES "GNU")
+    set(DT_BASE_C_FLAGS "${DT_BASE_C_FLAGS} -Wmaybe-uninitialized -Wno-undef -Wimplicit-function-declaration -Winfinite-recursion -fno-semantic-interposition -fno-signaling-nans -floop-nest-optimize -ftree-loop-im -fvariable-expansion-in-unroller -ftree-loop-im -fira-loop-pressure")
+  elseif(CMAKE_C_COMPILER_ID MATCHES "Clang")
+    set(DT_BASE_C_FLAGS "${DT_BASE_C_FLAGS} -fvectorize -fslp-vectorize -ftree-slp-vectorize")
   endif()
+
+  # -------------------------------------------------------------------------
+  # Apply to C flags
+  # -------------------------------------------------------------------------
+  set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} ${DT_RELEASE_FLAGS}")
+  set(CMAKE_C_FLAGS_RELWITHDEBINFO "${CMAKE_C_FLAGS_RELWITHDEBINFO} ${DT_RELWITHDEBINFO_FLAGS}")
+  set(CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG} ${DT_DEBUG_FLAGS}")
+  set(CMAKE_C_FLAGS "${DT_BASE_C_FLAGS} ${CMAKE_C_FLAGS}")
+  
+  # -------------------------------------------------------------------------
+  # Again to C++ flags
+  # -------------------------------------------------------------------------
+  set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} ${DT_RELEASE_FLAGS}")
+  set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "${CMAKE_CXX_FLAGS_RELWITHDEBINFO} ${DT_RELWITHDEBINFO_FLAGS}")
+  set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} ${DT_DEBUG_FLAGS}")
+  set(CMAKE_CXX_FLAGS "${DT_BASE_CXX_FLAGS} ${CMAKE_CXX_FLAGS}")
+
 endif(NOT CUSTOM_CFLAGS)
 
-set(CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG} -D_DEBUG")
-set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -D_DEBUG")
+# ---------------------------------------------------------------------------
+# Final aggregation 
+# ---------------------------------------------------------------------------
+string(TOUPPER "${CMAKE_BUILD_TYPE}" DT_BUILD_TYPE_UPPER)
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${CMAKE_C_FLAGS_${DT_BUILD_TYPE_UPPER}}")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${DT_BUILD_TYPE_UPPER}}")
+
+message(STATUS "CMAKE_C_FLAGS = ${CMAKE_C_FLAGS}")
+message(STATUS "CMAKE_CXX_FLAGS = ${CMAKE_CXX_FLAGS}")
+
+if(BINARY_PACKAGE_BUILD)
+  set(DT_BUILD_CPU_MODE "generic package")
+else()
+  set(DT_BUILD_CPU_MODE "native/local")
+endif()
 
 #
 # Generate config.h
@@ -550,120 +713,84 @@ set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -D_DEBUG")
 string(REPLACE ";" "\", \"" DT_SUPPORTED_EXTENSIONS_STRING "${DT_SUPPORTED_EXTENSIONS}")
 configure_file("${CMAKE_CURRENT_SOURCE_DIR}/config.cmake.h" "${CMAKE_CURRENT_BINARY_DIR}/config.h" @ONLY)
 
-include_directories("${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
 
 #
 # Build external deps
 #
-if(USE_LUA)
-  find_package(Lua53 5.3)
-  if(LUA53_FOUND)
-    message(STATUS "Lua support: Enabled")
-    include_directories(SYSTEM ${LUA53_INCLUDE_DIRS})
-    list(APPEND LIBS ${LUA53_LDFLAGS})
+
+# Actual defination of the target is in `external/CMakeLists.txt`.
+target_include_directories(whereami PUBLIC external/whereami)
+
+add_library(lib_ansel_imageio_rawspeed STATIC common/imageio_rawspeed.cc)
+target_link_libraries(lib_ansel_imageio_rawspeed PRIVATE rawspeed)
+target_link_libraries(lib_ansel_imageio_rawspeed PUBLIC ansel_deps)
+
+# Don't do too much, if `USE_BUNDLED_LIBRAW=OFF` but `libraw_FOUND=NOTFOUND`,
+# it's considered as packager's mistake. Instead of using bundled LibRaw as
+# fallback, just build without LibRaw support in that case so the mistake could
+# be easily found.
+if(USE_LIBRAW)
+  add_library(ansel_libraw INTERFACE)
+  if(USE_BUNDLED_LIBRAW)
+    target_link_libraries(ansel_libraw INTERFACE libraw::libraw)
+    set(LIBRAW_PATH "${CMAKE_CURRENT_SOURCE_DIR}/external/LibRaw" CACHE STRING "Relative path to libraw directory (default=CMAKE_CURRENT_SOURCE_DIR)")
+    if(NOT USE_OPENMP)
+      set(ENABLE_OPENMP OFF CACHE BOOL "")
+    endif()
+    add_subdirectory(external/LibRaw-cmake)
+
+    set(libraw_FOUND TRUE)
   else()
-    if(DONT_USE_INTERNAL_LUA)
-      message(STATUS "Lua support: System library for lua 5.3 not found (to use darktable's version use -DDONT_USE_INTERNAL_LUA=Off)")
-      set(USE_LUA OFF)
-    else(DONT_USE_INTERNAL_LUA)
-      message(STATUS "Lua support: System library not found (using darktable's version)")
-      include_directories(${CMAKE_CURRENT_SOURCE_DIR}/external/lua/src)
-      add_subdirectory(external/lua)
-      list(APPEND LIBS lua)
-    endif(DONT_USE_INTERNAL_LUA)
-  endif(LUA53_FOUND)
+    find_package(libraw)
 
-  if(USE_LUA)
-    add_definitions("-DUSE_LUA")
-    FILE(GLOB SOURCE_FILES_LUA
-      "lua/cairo.c"
-      "lua/call.c"
-      "lua/configuration.c"
-      "lua/database.c"
-      "lua/events.c"
-      "lua/film.c"
-      "lua/format.c"
-      "lua/gettext.c"
-      "lua/glist.c"
-      "lua/gui.c"
-      "lua/guides.c"
-      "lua/image.c"
-      "lua/init.c"
-      "lua/lib.c"
-      "lua/lua.c"
-      "lua/lualib.c"
-      "lua/luastorage.c"
-      "lua/modules.c"
-      "lua/preferences.c"
-      "lua/print.c"
-      "lua/storage.c"
-      "lua/styles.c"
-      "lua/tags.c"
-      "lua/types.c"
-      "lua/view.c"
-      "lua/widget/widget.c"
-      "lua/widget/box.c"
-      "lua/widget/button.c"
-      "lua/widget/check_button.c"
-      "lua/widget/combobox.c"
-      "lua/widget/container.c"
-      "lua/widget/entry.c"
-      "lua/widget/file_chooser.c"
-      "lua/widget/label.c"
-      "lua/widget/section_label.c"
-      "lua/widget/separator.c"
-      "lua/widget/slider.c"
-      "lua/widget/stack.c"
-      "lua/widget/text_view.c"
-      )
-    set(SOURCES ${SOURCES} ${SOURCE_FILES_LUA})
-  endif(USE_LUA)
-else(USE_LUA)
-  message(STATUS "Lua support: Disabled")
-endif(USE_LUA)
+    if(libraw_FOUND)
+      if(TARGET libraw::libraw)
+        target_link_libraries(ansel_libraw INTERFACE libraw::libraw)
+      elseif(TARGET LibRaw::LibRaw)
+        target_link_libraries(ansel_libraw INTERFACE LibRaw::LibRaw)
+      else()
+        # fallback to raw variables (FindLibRaw legacy)
+        target_link_libraries(ansel_libraw INTERFACE ${libraw_LIBRARIES})
+        target_include_directories(ansel_libraw INTERFACE ${libraw_INCLUDE_DIRS})
+      endif()
+    endif()
+  endif()
 
-if(USE_LUA)
-  if(NOT LUA53_FOUND)
-    list(APPEND LIB_DEPS lua) # 2nd half of the uglyness :/
-  endif(NOT LUA53_FOUND)
-  # liblautoc for lua automated interface generation
-  add_library(lautoc_static STATIC IMPORTED)
-  set_target_properties(lautoc_static PROPERTIES IMPORTED_LOCATION ${CMAKE_CURRENT_BINARY_DIR}/external/LuaAutoC/liblautoc.a POSITION_INDEPENDENT_CODE True)
-  include_directories(${CMAKE_CURRENT_SOURCE_DIR}/external/LuaAutoC/)
-  add_subdirectory(external/LuaAutoC)
-  list(APPEND LIB_DEPS lautoc)
-  list(APPEND STATIC_LIBS lautoc_static)
-endif(USE_LUA)
+  if(libraw_FOUND)
+    add_library(lib_ansel_imageio_libraw STATIC common/imageio_libraw.c)
+    target_link_libraries(lib_ansel_imageio_libraw PRIVATE ansel_libraw)
+    target_link_libraries(lib_ansel_imageio_libraw PUBLIC ansel_deps)
+    add_definitions(-DHAVE_LIBRAW=1)
+  else()
+    message(STATUS "No LibRaw library was found. Canon CR3 support will be disabled.")
+  endif()
+else()
+  message(STATUS "LibRaw support is disabled. Canon CR3 will not be supported.")
+endif()
 
-find_package(Pugixml 1.2 REQUIRED)
-include_directories(SYSTEM ${Pugixml_INCLUDE_DIRS})
-list(APPEND LIBS ${Pugixml_LIBRARIES})
-
-if(NOT SOURCE_PACKAGE AND NOT APPLE)
-  # apple build fails on deprecated warnings..
-  add_definitions(-Werror)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang" OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  # do not error out on "loop not vectorized" clang OpenMP warnings
+  add_definitions("-Wno-error=pass-failed")
 endif()
 
 # osm gps map library
 if(USE_MAP)
   find_package(OSMGpsMap)
-  if(OSMGPSMAP_FOUND)
+  if(OSMGpsMap_FOUND)
+    target_link_libraries(ansel_deps INTERFACE OSMGpsMap::OSMGpsMap)
     message(STATUS "Map mode: enabled")
-    add_definitions("-DHAVE_MAP")
-    if(NOT OSMGPSMAP_VERSION VERSION_LESS 1.1.0)
-      add_definitions("-DHAVE_OSMGPSMAP_110_OR_NEWER")
+    add_definitions(-DHAVE_MAP=1)
+    if(NOT OSMGpsMap_VERSION VERSION_LESS 1.1.0)
+      add_definitions(-DHAVE_OSMGPSMAP_110_OR_NEWER=1)
     endif()
-    if(OSMGPSMAP_VERSION VERSION_GREATER 1.1.0)
-      add_definitions("-DHAVE_OSMGPSMAP_NEWER_THAN_110")
+    if(OSMGpsMap_VERSION VERSION_GREATER 1.1.0)
+      add_definitions(-DHAVE_OSMGPSMAP_NEWER_THAN_110=1)
     endif()
-    include_directories(SYSTEM ${OSMGPSMAP_INCLUDE_DIRS})
-    list(APPEND LIBS ${OSMGPSMAP_LIBRARIES})
-    add_definitions(${OSMGPSMAP_DEFINITIONS})
-  else(OSMGPSMAP_FOUND)
+    add_definitions(${OSMGpsMap_DEFINITIONS})
+  else(OSMGpsMap_FOUND)
     set(USE_MAP OFF)
     message(STATUS "Map mode: disabled, please install libosmgpsmap")
-  endif(OSMGPSMAP_FOUND)
-
+  endif(OSMGpsMap_FOUND)
 else(USE_MAP)
   message(STATUS "Map mode: disabled")
 endif(USE_MAP)
@@ -671,41 +798,37 @@ endif(USE_MAP)
 # libcolord-gtk:
 if(USE_COLORD)
   find_package(Colord)
-  if(COLORD_FOUND)
+  if(Colord_FOUND)
     find_package(ColordGTK)
-    if(COLORDGTK_FOUND)
-      # We might make use of colord directly so link against it explicitly. just in case. move up if it is used without colord-gtk, too.
-      include_directories(SYSTEM ${COLORD_INCLUDE_DIRS})
-      list(APPEND LIBS ${COLORD_LIBRARIES})
-      add_definitions(${COLORD_DEFINITIONS})
+    if(ColordGTK_FOUND)
+      target_link_libraries(ansel_deps INTERFACE Colord::Colord ColordGTK::ColordGTK)
 
-      # ... and also against libcolord-gtk to get the display profile
-      include_directories(SYSTEM ${COLORDGTK_INCLUDE_DIRS})
-      list(APPEND LIBS ${COLORDGTK_LIBRARIES})
-      add_definitions(${COLORDGTK_DEFINITIONS})
+      # We might make use of colord directly so link against it explicitly. just in case. move up if it is used without colord-gtk, too.
+      add_definitions(${ColordGTK_DEFINITIONS})
       add_definitions("-DUSE_COLORDGTK")
-    else(COLORDGTK_FOUND)
+    else(ColordGTK_FOUND)
       message(STATUS "No libcolord-gtk found, this build will lack the ability to get the screen profile from colord")
       set(USE_COLORD OFF)
-    endif(COLORDGTK_FOUND)
-  else(COLORD_FOUND)
+    endif(ColordGTK_FOUND)
+  else(Colord_FOUND)
     message(STATUS "No libcolord found, this build will lack the ability to get the screen profile from colord")
     set(USE_COLORD OFF)
-  endif(COLORD_FOUND)
+  endif(Colord_FOUND)
 endif(USE_COLORD)
 
 if(BUILD_PRINT)
   find_package(Cups)
   if(CUPS_FOUND)
-    include_directories(SYSTEM ${CUPS_INCLUDE_DIR})
+    target_link_libraries(ansel_deps INTERFACE Cups::Cups)
     FILE(GLOB SOURCE_FILES_PRINT
       "common/cups_print.h"
       "common/cups_print.c"
       "common/printprof.c"
+      "common/printing.h"
+      "common/printing.c"
       )
     set(SOURCES ${SOURCES} ${SOURCE_FILES_PRINT})
-    list(APPEND LIBS ${CUPS_LIBRARIES})
-    add_definitions("-DHAVE_PRINT")
+    add_definitions(-DHAVE_PRINT=1)
     message(STATUS "Print mode: enabled")
   else(CUPS_FOUND)
     set(BUILD_PRINT OFF)
@@ -714,6 +837,13 @@ if(BUILD_PRINT)
 else(BUILD_PRINT)
   message(STATUS "Print mode: disabled")
 endif(BUILD_PRINT)
+
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  if(HAVE_EXECINFO_H)
+    add_definitions("-DDT_HAVE_SIGNAL_TRACE")
+    message(STATUS "Signal debug: print-trace possible")
+  endif(HAVE_EXECINFO_H)
+endif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
 
 #
 # set development flags for our code
@@ -728,18 +858,30 @@ endif()
 #
 if(NOT ${Xsltproc_BIN} STREQUAL "Xsltproc_BIN-NOTFOUND")
   add_custom_command(
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../tools/generate_prefs.xsl ${CMAKE_CURRENT_BINARY_DIR}/../data/darktableconfig.dtd ${CMAKE_CURRENT_BINARY_DIR}/../data/darktableconfig.xml
+    DEPENDS ${CMAKE_SOURCE_DIR}/tools/generate_prefs.xsl ${CMAKE_SOURCE_DIR}/data/anselconfig.dtd ${CMAKE_BINARY_DIR}/data/anselconfig.xml
     OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/preferences_gen.h
-    COMMAND ${Xsltproc_BIN} --nonet --stringparam HAVE_OPENCL ${HAVE_OPENCL} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/generate_prefs.xsl ${CMAKE_CURRENT_BINARY_DIR}/../data/darktableconfig.xml > ${CMAKE_CURRENT_BINARY_DIR}/preferences_gen.h
+    COMMAND ${Xsltproc_BIN} --nonet --stringparam HAVE_OPENCL ${HAVE_OPENCL} ${CMAKE_SOURCE_DIR}/tools/generate_prefs.xsl ${CMAKE_BINARY_DIR}/data/anselconfig.xml > ${CMAKE_CURRENT_BINARY_DIR}/preferences_gen.h
     COMMENT "Generating preferences"
+  )
+  add_custom_command(
+    DEPENDS ${CMAKE_SOURCE_DIR}/tools/generate_anselrc_conf.xsl ${CMAKE_SOURCE_DIR}/data/anselconfig.dtd ${CMAKE_BINARY_DIR}/data/anselconfig.xml
+    OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/conf_gen.h
+    COMMAND ${Xsltproc_BIN} --nonet --stringparam HAVE_OPENCL ${HAVE_OPENCL} ${CMAKE_SOURCE_DIR}/tools/generate_anselrc_conf.xsl ${CMAKE_BINARY_DIR}/data/anselconfig.xml > ${CMAKE_CURRENT_BINARY_DIR}/conf_gen.h
+    COMMENT "Generating configuration min/max/default/type"
   )
 else(NOT ${Xsltproc_BIN} STREQUAL "Xsltproc_BIN-NOTFOUND")
   if(NOT ${Saxon_BIN} STREQUAL "Saxon_BIN-NOTFOUND")
     add_custom_command(
-      DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../tools/generate_prefs.xsl ${CMAKE_CURRENT_BINARY_DIR}/../data/darktableconfig.dtd ${CMAKE_CURRENT_BINARY_DIR}/../data/darktableconfig.xml
+      DEPENDS ${CMAKE_SOURCE_DIR}/tools/generate_prefs.xsl ${CMAKE_SOURCE_DIR}/data/anselconfig.dtd ${CMAKE_BINARY_DIR}/data/anselconfig.xml
       OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/preferences_gen.h
-      COMMAND ${Saxon_BIN} ${CMAKE_CURRENT_BINARY_DIR}/../data/darktableconfig.xml ${CMAKE_CURRENT_SOURCE_DIR}/../tools/generate_prefs.xsl HAVE_OPENCL=${HAVE_OPENCL} > ${CMAKE_CURRENT_BINARY_DIR}/preferences_gen.h
+      COMMAND ${Saxon_BIN} ${CMAKE_BINARY_DIR}/data/anselconfig.xml ${CMAKE_SOURCE_DIR}/tools/generate_prefs.xsl HAVE_OPENCL=${HAVE_OPENCL} > ${CMAKE_CURRENT_BINARY_DIR}/preferences_gen.h
       COMMENT "Generating preferences"
+    )
+    add_custom_command(
+      DEPENDS ${CMAKE_SOURCE_DIR}/tools/generate_anselrc_conf.xsl ${CMAKE_SOURCE_DIR}/data/anselconfig.dtd ${CMAKE_BINARY_DIR}/data/anselconfig.xml
+      OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/conf_gen.h
+      COMMAND ${Saxon_BIN} ${CMAKE_BINARY_DIR}/data/anselconfig.xml ${CMAKE_SOURCE_DIR}/tools/generate_anselrc_conf.xsl HAVE_OPENCL=${HAVE_OPENCL} > ${CMAKE_CURRENT_BINARY_DIR}/conf_gen.h
+      COMMENT "Generating configuration min/max/default/type"
     )
   else(NOT ${Saxon_BIN} STREQUAL "Saxon_BIN-NOTFOUND")
     message(FATAL_ERROR "Don't know how to generate preferences")
@@ -748,72 +890,80 @@ endif(NOT ${Xsltproc_BIN} STREQUAL "Xsltproc_BIN-NOTFOUND")
 
 add_custom_target(
   generate_preferences ALL
-  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../tools/generate_prefs.xsl ${CMAKE_CURRENT_BINARY_DIR}/../data/darktableconfig.dtd ${CMAKE_CURRENT_BINARY_DIR}/../data/darktableconfig.xml ${CMAKE_CURRENT_BINARY_DIR}/preferences_gen.h
+  DEPENDS ${CMAKE_SOURCE_DIR}/tools/generate_prefs.xsl ${CMAKE_SOURCE_DIR}/data/anselconfig.dtd ${CMAKE_BINARY_DIR}/data/anselconfig.xml ${CMAKE_CURRENT_BINARY_DIR}/preferences_gen.h
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+)
+add_custom_target(
+  generate_conf ALL
+  DEPENDS ${CMAKE_SOURCE_DIR}/tools/generate_anselrc_conf.xsl ${CMAKE_SOURCE_DIR}/data/anselconfig.dtd ${CMAKE_BINARY_DIR}/data/anselconfig.xml ${CMAKE_CURRENT_BINARY_DIR}/conf_gen.h
   WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
 )
 if(USE_XMLLINT)
-  add_dependencies(generate_preferences validate_darktableconfig_xml)
+  add_dependencies(generate_preferences validate_anselconfig_xml generate_conf)
 endif(USE_XMLLINT)
 
 #
-# Generate mapping of key strings to internal metadata id
+# build libansel
 #
-add_custom_command(
-  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../tools/create_metadata.sh ${CMAKE_CURRENT_SOURCE_DIR}/../tools/metadata.txt
-  OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/metadata_gen.h ${CMAKE_CURRENT_BINARY_DIR}/metadata_gen.c
-  COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/../tools/create_metadata.sh ${CMAKE_CURRENT_SOURCE_DIR}/../tools/metadata.txt ${CMAKE_CURRENT_BINARY_DIR}
-  COMMENT "Generating metadata .c/.h"
-)
-add_custom_target(
-  generate_metadata ALL
-  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../tools/create_metadata.sh ${CMAKE_CURRENT_SOURCE_DIR}/../tools/metadata.txt ${CMAKE_CURRENT_BINARY_DIR}/metadata_gen.h ${CMAKE_CURRENT_BINARY_DIR}/metadata_gen.c
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-)
-
-#
-# build libdarktable
-#
-add_library(lib_darktable SHARED ${CMAKE_CURRENT_BINARY_DIR}/preferences_gen.h ${CMAKE_CURRENT_BINARY_DIR}/metadata_gen.h ${CMAKE_CURRENT_BINARY_DIR}/metadata_gen.c ${CMAKE_BINARY_DIR}/src/version_gen.c ${SOURCES})
+add_library(lib_ansel SHARED ${CMAKE_CURRENT_BINARY_DIR}/preferences_gen.h ${CMAKE_CURRENT_BINARY_DIR}/version_gen.c ${SOURCES})
 
 # cmake implicitly sets GENERATED on the source file in the directory of the custom command
 # since this isn't the same directory we do have to manually set it
-set_source_files_properties(${CMAKE_BINARY_DIR}/src/version_gen.c PROPERTIES GENERATED TRUE)
+set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/version_gen.c PROPERTIES GENERATED TRUE)
 
-add_dependencies(lib_darktable generate_version)
-add_dependencies(lib_darktable generate_preferences)
-add_dependencies(lib_darktable generate_metadata)
+add_dependencies(lib_ansel generate_conf)
+add_dependencies(lib_ansel generate_version)
+add_dependencies(lib_ansel generate_preferences)
+add_dependencies(lib_ansel generate_authors_h)
 
 if(APPLE)
-  set_target_properties(lib_darktable PROPERTIES MACOSX_RPATH TRUE)
-endif(APPLE)
-set_target_properties(lib_darktable PROPERTIES OUTPUT_NAME darktable)
-set_target_properties(lib_darktable PROPERTIES LINKER_LANGUAGE C)
+  set_target_properties(lib_ansel PROPERTIES MACOSX_RPATH TRUE)
+endif()
+
+set_target_properties(lib_ansel PROPERTIES OUTPUT_NAME ansel)
+set_target_properties(lib_ansel PROPERTIES LINKER_LANGUAGE C)
 
 #
 # Link external libs
 #
+target_link_libraries(lib_ansel PUBLIC ansel_deps)
+target_link_libraries(lib_ansel PRIVATE lib_ansel_imageio_rawspeed)
+target_link_libraries(lib_ansel PRIVATE lib_ansel_imageio_libraw)
+target_link_libraries(lib_ansel PRIVATE whereami)
+target_link_libraries(lib_ansel PUBLIC ${LIBS})
 
-if(LIB_DEPS)
-  add_dependencies(lib_darktable ${LIB_DEPS})
+if(OpenMP_C_FOUND)
+  target_link_libraries(lib_ansel PUBLIC OpenMP::OpenMP_C)
 endif()
 
-target_link_libraries(lib_darktable PUBLIC ${STATIC_LIBS})
-target_link_libraries(lib_darktable PRIVATE rawspeed)
-target_link_libraries(lib_darktable PUBLIC ${LIBS})
+if(OpenMP_CXX_FOUND)
+  target_link_libraries(lib_ansel PUBLIC OpenMP::OpenMP_CXX)
+endif()
 
-unset(LIBS)
-unset(STATIC_LIBS)
-unset(LIB_DEPS)
+#if(LIBS)
+#  message(FATAL_ERROR "LIBS is deprecated and must not be used: ${LIBS}")
+#endif()
+if(STATIC_LIBS)
+  message(FATAL_ERROR "STATIC_LIBS is deprecated and must not be used: ${STATIC_LIBS}")
+endif()
+
+#get_target_property(_ansel_deps_libs ansel_deps INTERFACE_LINK_LIBRARIES)
+#if(_ansel_deps_libs)
+#  list(REMOVE_DUPLICATES _ansel_deps_libs)
+#  set_property(TARGET ansel_deps PROPERTY INTERFACE_LINK_LIBRARIES "${_ansel_deps_libs}")
+#endif()
+
+message(STATUS "Ansel deps:" ${_ansel_deps_libs})
 
 #
-# Install lib_darktable
+# Install libansel
 #
 if(WIN32)
   # Windows needs its DLLs in the same directory as the executable to find them.
-  install(TARGETS lib_darktable DESTINATION bin COMPONENT DTApplication)
-else(WIN32)
-  install(TARGETS lib_darktable DESTINATION ${CMAKE_INSTALL_LIBDIR}/darktable)
-endif(WIN32)
+  install(TARGETS lib_ansel RUNTIME DESTINATION bin COMPONENT DTApplication)
+else()
+  install(TARGETS lib_ansel DESTINATION ${CMAKE_INSTALL_LIBDIR})
+endif()
 
 # Compile views modules
 add_subdirectory(views)
@@ -843,42 +993,38 @@ if(BUILD_CMSTEST)
   add_subdirectory(cmstest)
 endif(BUILD_CMSTEST)
 
-# have a gui tool to create CLUTs from colour chart targets
-add_subdirectory(chart)
-
 # have some test programs for unit testing, ...
-if(BUILD_TESTS)
+if(BUILD_TESTING)
   add_subdirectory(tests)
-endif(BUILD_TESTS)
+endif(BUILD_TESTING)
+
+add_library(help_menu "gui/actions/help.c")
+add_dependencies(help_menu generate_authors_h)
+target_include_directories(help_menu PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+target_link_libraries(help_menu PRIVATE ansel_deps)
 
 #
-# build darktable executable
+# build ansel executable
 #
-add_executable(darktable ${SUBSYSTEM_MACOSX} ${SUBSYSTEM_WIN32} main.c ${RESOURCE_OBJECT})
-set_target_properties(darktable PROPERTIES LINKER_LANGUAGE C)
+add_executable(ansel ${SUBSYSTEM_MACOSX} ${SUBSYSTEM_WIN32} main.c ${RESOURCE_OBJECT})
+set_target_properties(ansel PROPERTIES LINKER_LANGUAGE C)
+target_link_libraries(ansel PRIVATE lib_ansel)
+
 if(APPLE)
-  set_target_properties(lib_darktable PROPERTIES LINK_FLAGS "-framework Carbon -framework AppKit")
+  set_target_properties(lib_ansel PROPERTIES LINK_FLAGS "-framework Carbon -framework AppKit")
 endif(APPLE)
-target_link_libraries(darktable lib_darktable)
 
-if (WIN32)
-  set_target_properties(darktable PROPERTIES LINK_FLAGS "-mconsole -mwindows -Wl,-subsystem,console")
-  _detach_debuginfo (darktable bin)
-  _detach_debuginfo (lib_darktable bin)
+if(WIN32)
+  set_target_properties(ansel PROPERTIES LINK_FLAGS "-mconsole -mwindows -Wl,-subsystem,console")
+  # _detach_debuginfo(ansel bin)
+  # _detach_debuginfo(lib_ansel bin)
 else()
-    # Note that $ORIGIN is not a variable but has a special meaning at runtime.
-    # The string "$ORIGIN" should end up in the executable as-is.
-    set(RPATH_DT "$ORIGIN")
-    if (APPLE)
-        # The string "@loader_path" should end up in the executable as-is.
-        set(RPATH_DT "@loader_path")
-    endif()
-    set_target_properties(darktable
-                          PROPERTIES
-                          INSTALL_RPATH ${RPATH_DT}/../${CMAKE_INSTALL_LIBDIR}/darktable)
-endif(WIN32)
+  set_target_properties(ansel
+                        PROPERTIES
+                        INSTALL_RPATH "${RPATH_ORIGIN}/${REL_BIN_TO_LIBDIR}")
+endif()
 
-install(TARGETS darktable DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT DTApplication)
+install(TARGETS ansel DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT DTApplication)
 
 InstallDependencyFiles()
 

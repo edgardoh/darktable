@@ -1,20 +1,54 @@
 /*
     This file is part of darktable,
-    copyright (c) 2010-2011 Henrik Andersson, Tobias Ellinghaus.
-
+    Copyright (C) 2010-2017 Tobias Ellinghaus.
+    Copyright (C) 2011 Henrik Andersson.
+    Copyright (C) 2011 johannes hanika.
+    Copyright (C) 2011 Kanstantsin Shautsou.
+    Copyright (C) 2011 Moritz Lipp.
+    Copyright (C) 2012 Jérémy Rosen.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2013 Antony Dovgal.
+    Copyright (C) 2013 Jean-Sébastien Pédron.
+    Copyright (C) 2013, 2020-2021 Pascal Obry.
+    Copyright (C) 2013 Stuart Henderson.
+    Copyright (C) 2014-2016 Roman Lebedev.
+    Copyright (C) 2015 Steven Fosdick.
+    Copyright (C) 2016-2018 Peter Budai.
+    Copyright (C) 2017, 2022 luzpaz.
+    Copyright (C) 2019, 2021 Philippe Weyland.
+    Copyright (C) 2020 Alexis Mousset.
+    Copyright (C) 2020 hatsunearu.
+    Copyright (C) 2020 Heiko Bauke.
+    Copyright (C) 2020 Hubert Kowalski.
+    Copyright (C) 2020-2021 Ralf Brown.
+    Copyright (C) 2021 Benjamin Grimm-Lebsanft.
+    Copyright (C) 2021 Christian Birzer.
+    Copyright (C) 2021 Hanno Schwalm.
+    Copyright (C) 2021 Marco Carrarini.
+    Copyright (C) 2021 parafin.
+    Copyright (C) 2021 RSL.
+    Copyright (C) 2021 wpferguson.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 Nicolas Auffray.
+    Copyright (C) 2023 Luca Zulberti.
+    Copyright (C) 2024 Aurélien PIERRE.
+    Copyright (C) 2024-2025 Guillaume Stutin.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
+
+#include <locale.h>
 
 #include "common/darktable.h"
 #include "common/file_location.h"
@@ -53,18 +87,23 @@
 #include <librsvg/rsvg-cairo.h>
 #endif
 
+size_t safe_strlen(const char *str)
+{
+  return str ? strlen(str) : 0;
+}
+
 gchar *dt_util_dstrcat(gchar *str, const gchar *format, ...)
 {
   va_list args;
   gchar *ns;
   va_start(args, format);
-  size_t clen = str ? strlen(str) : 0;
-  int alen = g_vsnprintf(NULL, 0, format, args);
-  int nsize = alen + clen + 1;
+  const size_t clen = str ? strlen(str) : 0;
+  const int alen = g_vsnprintf(NULL, 0, format, args);
+  const int nsize = alen + clen + 1;
 
   /* realloc for new string */
   ns = g_realloc(str, nsize);
-  if(str == NULL) ns[0] = '\0';
+  if(IS_NULL_PTR(str)) ns[0] = '\0';
   va_end(args);
 
   /* append string */
@@ -96,11 +135,12 @@ guint dt_util_str_occurence(const gchar *haystack, const gchar *needle)
 
 gchar *dt_util_str_replace(const gchar *string, const gchar *pattern, const gchar *substitute)
 {
-  gint occurences = dt_util_str_occurence(string, pattern);
-  gchar *nstring;
-  if(occurences)
+  const gint occurrences = dt_util_str_occurence(string, pattern);
+  gchar *nstring = NULL;
+
+  if(occurrences)
   {
-    nstring = g_malloc_n(strlen(string) + (occurences * strlen(substitute)) + 1, sizeof(gchar));
+    nstring = g_malloc_n(strlen(string) + (occurrences * strlen(substitute)) + 1, sizeof(gchar));
     const gchar *pend = string + strlen(string);
     const gchar *s = string, *p = string;
     gchar *np = nstring;
@@ -125,35 +165,34 @@ gchar *dt_util_str_replace(const gchar *string, const gchar *pattern, const gcha
 
 gchar *dt_util_glist_to_str(const gchar *separator, GList *items)
 {
-  if(items == NULL) return NULL;
+  if(IS_NULL_PTR(items)) return NULL;
 
   const unsigned int count = g_list_length(items);
   gchar *result = NULL;
 
   // add the entries to an char* array
-  items = g_list_first(items);
   gchar **strings = g_malloc0_n(count + 1, sizeof(gchar *));
-  if(items != NULL)
+  if(!IS_NULL_PTR(items))
   {
     int i = 0;
-    do
+    for(; items; items = g_list_next(items))
     {
       strings[i++] = items->data;
-    } while((items = g_list_next(items)) != NULL);
+    }
   }
 
   // join them into a single string
   result = g_strjoinv(separator, strings);
 
   // free the array
-  g_free(strings);
+  dt_free(strings);
 
   return result;
 }
 
 GList *dt_util_glist_uniq(GList *items)
 {
-  if(!items) return NULL;
+  if(IS_NULL_PTR(items)) return NULL;
 
   gchar *last = NULL;
   GList *last_item = NULL;
@@ -165,7 +204,7 @@ GList *dt_util_glist_uniq(GList *items)
     gchar *value = (gchar *)iter->data;
     if(!g_strcmp0(last, value))
     {
-      g_free(value);
+      dt_free(value);
       items = g_list_delete_link(items, iter);
       iter = last_item;
     }
@@ -182,7 +221,7 @@ GList *dt_util_glist_uniq(GList *items)
 
 gchar *dt_util_fix_path(const gchar *path)
 {
-  if(path == NULL || *path == '\0')
+  if(IS_NULL_PTR(path) || *path == '\0')
   {
     return NULL;
   }
@@ -192,7 +231,7 @@ gchar *dt_util_fix_path(const gchar *path)
   /* check if path has a prepended tilde */
   if(path[0] == '~')
   {
-    size_t len = strlen(path);
+    const size_t len = strlen(path);
     char *user = NULL;
     int off = 1;
 
@@ -214,15 +253,15 @@ gchar *dt_util_fix_path(const gchar *path)
     }
 
     gchar *home_path = dt_loc_get_home_dir(user);
-    g_free(user);
+    dt_free(user);
 
-    if(home_path == NULL)
+    if(IS_NULL_PTR(home_path))
     {
       return g_strdup(path);
     }
 
     rpath = g_build_filename(home_path, path + off, NULL);
-    g_free(home_path);
+    dt_free(home_path);
   }
   else
   {
@@ -276,24 +315,68 @@ size_t dt_utf8_strlcpy(char *dest, const char *src, size_t n)
   return s - src;
 }
 
-off_t dt_util_get_file_size(const char *filename)
+gboolean dt_util_test_image_file(const char *filename)
 {
+  if(g_access(filename, R_OK)) return FALSE;
 #ifdef _WIN32
-  struct _stati64 st;
-  if(_stati64(filename, &st) == 0) return st.st_size;
-#else
-  struct stat st;
-  if(stat(filename, &st) == 0) return st.st_size;
+  struct _stati64 stats;
+
+  // the code this replaced used utf8 paths with no problem
+  // utf8 paths will not work in this context for no reason
+  // that I can figure out, but converting utf8 to utf16 works
+  // fine.
+
+  wchar_t *wfilename = g_utf8_to_utf16(filename, -1, NULL, NULL, NULL);
+  const int result = _wstati64(wfilename, &stats);
+  dt_free(wfilename);
+  if(result) return FALSE; // there was an error
+ #else
+  struct stat stats;
+  if(stat(filename, &stats)) return FALSE;
 #endif
 
-  return -1;
+  const gboolean regular = (S_ISREG(stats.st_mode)) != 0;
+  const gboolean size_ok = stats.st_size > 0;
+  //fprintf(stderr, "ERR: regular %i, size_ok %i.\n\tfor file: %s\n", regular, size_ok, filename);
+  return regular && size_ok;
+}
+
+gboolean dt_util_test_writable_dir(const char *path)
+{
+  if(IS_NULL_PTR(path)) return FALSE;
+#ifdef _WIN32
+  struct _stati64 stats;
+
+  wchar_t *wpath = g_utf8_to_utf16(path, -1, NULL, NULL, NULL);
+  const int result = _wstati64(wpath, &stats);
+  dt_free(wpath);
+
+  if(result)
+  { // error while testing path:
+    return FALSE;
+  }
+#else
+  struct stat stats;
+  if(stat(path, &stats)) return FALSE;
+#endif
+  if(S_ISDIR(stats.st_mode) == 0) return FALSE;
+  if(g_access(path, W_OK | X_OK) != 0) return FALSE;
+  return TRUE;
+}
+
+gboolean dt_util_dir_exist(const char *dir)
+{
+  if(IS_NULL_PTR(dir))
+    return 1;
+
+  return g_file_test(dir, G_FILE_TEST_IS_DIR);
 }
 
 gboolean dt_util_is_dir_empty(const char *dirname)
 {
   int n = 0;
   GDir *dir = g_dir_open(dirname, 0, NULL);
-  if(dir == NULL) // Not a directory or doesn't exist
+  if(IS_NULL_PTR(dir)) // Not a directory or doesn't exist
     return TRUE;
   while(g_dir_read_name(dir) != NULL)
   {
@@ -315,7 +398,7 @@ gchar *dt_util_foo_to_utf8(const char *string)
   else
     tag = g_convert(string, -1, "UTF-8", "LATIN1", NULL, NULL, NULL); // let's try latin1
 
-  if(!tag) // hmm, neither utf8 nor latin1, let's fall back to ascii and just remove everything that isn't
+  if(IS_NULL_PTR(tag)) // hmm, neither utf8 nor latin1, let's fall back to ascii and just remove everything that isn't
   {
     tag = g_strdup(string);
     char *c = tag;
@@ -331,18 +414,18 @@ gchar *dt_util_foo_to_utf8(const char *string)
 // get easter sunday (in the western world)
 static void easter(int Y, int* month, int *day)
 {
-  int a  = Y % 19;
-  int b  = Y / 100;
-  int c  = Y % 100;
-  int d  = b / 4;
-  int e  = b % 4;
-  int f  = (b + 8) / 25;
-  int g  = (b - f + 1) / 3;
-  int h  = (19*a + b - d - g + 15) % 30;
-  int i  = c / 4;
-  int k  = c % 4;
-  int L  = (32 + 2*e + 2*i - h - k) % 7;
-  int m  = (a + 11*h + 22*L) / 451;
+  const int a  = Y % 19;
+  const int b  = Y / 100;
+  const int c  = Y % 100;
+  const int d  = b / 4;
+  const int e  = b % 4;
+  const int f  = (b + 8) / 25;
+  const int g  = (b - f + 1) / 3;
+  const int h  = (19*a + b - d - g + 15) % 30;
+  const int i  = c / 4;
+  const int k  = c % 4;
+  const int L  = (32 + 2*e + 2*i - h - k) % 7;
+  const int m  = (a + 11*h + 22*L) / 451;
   *month = (h + L - 7*m + 114) / 31;
   *day   = ((h + L - 7*m + 114) % 31) + 1;
 }
@@ -377,35 +460,27 @@ dt_logo_season_t dt_util_get_logo_season(void)
   return DT_LOGO_SEASON_NONE;
 }
 
-cairo_surface_t *dt_util_get_logo(float size)
+static cairo_surface_t *_util_get_svg_img(gchar *logo, const float size)
 {
   GError *error = NULL;
   cairo_surface_t *surface = NULL;
   char datadir[PATH_MAX] = { 0 };
-  char *logo;
-  dt_logo_season_t season = dt_util_get_logo_season();
-  if(season != DT_LOGO_SEASON_NONE)
-    logo = g_strdup_printf("idbutton-%d.svg", (int)season);
-  else
-    logo = g_strdup("idbutton.svg");
 
   dt_loc_get_datadir(datadir, sizeof(datadir));
   char *dtlogo = g_build_filename(datadir, "pixmaps", logo, NULL);
   RsvgHandle *svg = rsvg_handle_new_from_file(dtlogo, &error);
   if(svg)
   {
-    cairo_t *cr;
-
     RsvgDimensionData dimension;
-    rsvg_handle_get_dimensions(svg, &dimension);
+    dimension = dt_get_svg_dimension(svg);
 
-    float ppd = darktable.gui ? darktable.gui->ppd : 1.0;
+    const float ppd = darktable.gui ? darktable.gui->ppd : 1.0;
 
-    float svg_size = MAX(dimension.width, dimension.height);
-    float factor = size > 0.0 ? size / svg_size : -1.0 * size;
-    float final_width = dimension.width * factor * ppd,
-          final_height = dimension.height * factor * ppd;
-    int stride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, final_width);
+    const float svg_size = MAX(dimension.width, dimension.height);
+    const float factor = size > 0.0 ? size / svg_size : -1.0 * size;
+    const float final_width = dimension.width * factor * ppd,
+                final_height = dimension.height * factor * ppd;
+    const int stride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, final_width);
 
     guint8 *image_buffer = (guint8 *)calloc(stride * final_height, sizeof(guint8));
     if(darktable.gui)
@@ -418,15 +493,14 @@ cairo_surface_t *dt_util_get_logo(float size)
     {
       fprintf(stderr, "warning: can't load darktable logo from SVG file `%s'\n", dtlogo);
       cairo_surface_destroy(surface);
-      free(image_buffer);
-      image_buffer = NULL;
+      dt_free(image_buffer);
       surface = NULL;
     }
     else
     {
-      cr = cairo_create(surface);
+      cairo_t *cr = cairo_create(surface);
       cairo_scale(cr, factor, factor);
-      rsvg_handle_render_cairo(svg, cr);
+      dt_render_svg(svg, cr, dimension.width, dimension.height, 0, 0);
       cairo_destroy(cr);
       cairo_surface_flush(surface);
     }
@@ -438,10 +512,27 @@ cairo_surface_t *dt_util_get_logo(float size)
     g_error_free(error);
   }
 
-  g_free(logo);
-  g_free(dtlogo);
+  dt_free(logo);
+  dt_free(dtlogo);
 
   return surface;
+}
+
+cairo_surface_t *dt_util_get_logo(const float size)
+{
+  char *logo;
+  const dt_logo_season_t season = dt_util_get_logo_season();
+  if(season != DT_LOGO_SEASON_NONE)
+    logo = g_strdup_printf("idbutton-%d.svg", (int)season);
+  else
+    logo = g_strdup("idbutton.svg");
+
+  return _util_get_svg_img(logo, size);
+}
+
+cairo_surface_t *dt_util_get_logo_text(const float size)
+{
+  return _util_get_svg_img(g_strdup("dt_text.svg"), size);
 }
 
 // the following two functions (dt_util_latitude_str and dt_util_longitude_str) were taken from libosmgpsmap
@@ -466,13 +557,13 @@ gchar *dt_util_latitude_str(float latitude)
 
   if(latitude < 0)
   {
-    latitude = fabs(latitude);
+    latitude = fabsf(latitude);
     c = OSD_COORDINATES_CHR_S;
   }
 
   fractional = modff(latitude, &integral);
 
-  return g_strdup_printf("%s %02d° %06.3f'", c, (int)integral, fractional*60.0);
+  return g_strdup_printf("%s %02d\302\260 %06.3f'", c, (int)integral, fractional*60.0);
 }
 
 gchar *dt_util_longitude_str(float longitude)
@@ -484,13 +575,13 @@ gchar *dt_util_longitude_str(float longitude)
 
   if(longitude < 0)
   {
-    longitude = fabs(longitude);
+    longitude = fabsf(longitude);
     c = OSD_COORDINATES_CHR_W;
   }
 
   fractional = modff(longitude, &integral);
 
-  return g_strdup_printf("%s %03d° %06.3f'", c, (int)integral, fractional*60.0);
+  return g_strdup_printf("%s %03d\302\260 %06.3f'", c, (int)integral, fractional*60.0);
 }
 
 gchar *dt_util_elevation_str(float elevation)
@@ -501,7 +592,7 @@ gchar *dt_util_elevation_str(float elevation)
 
   if(elevation < 0)
   {
-    elevation = fabs(elevation);
+    elevation = fabsf(elevation);
     c = OSD_ELEVATION_BSL;
   }
 
@@ -534,7 +625,7 @@ gboolean dt_util_gps_rationale_to_number(const double r0_1, const double r0_2, c
                                          const double r1_2, const double r2_1, const double r2_2, char sign,
                                          double *result)
 {
-  if(!result) return FALSE;
+  if(IS_NULL_PTR(result)) return FALSE;
   double res = 0.0;
   // Latitude decoding from Exif.
   double num, den, min, sec;
@@ -570,7 +661,7 @@ gboolean dt_util_gps_rationale_to_number(const double r0_1, const double r0_2, c
 
 gboolean dt_util_gps_elevation_to_number(const double r_1, const double r_2, char sign, double *result)
 {
-  if(!result) return FALSE;
+  if(IS_NULL_PTR(result)) return FALSE;
   double res = 0.0;
   // Altitude decoding from Exif.
   const double num = r_1;
@@ -595,7 +686,7 @@ gchar *dt_util_normalize_path(const gchar *_input)
   else
   {
     input = g_locale_to_utf8(_input, -1, NULL, NULL, NULL);
-    if(!input) return NULL;
+    if(IS_NULL_PTR(input)) return NULL;
   }
 #else
   const gchar *input = _input;
@@ -616,24 +707,24 @@ gchar *dt_util_normalize_path(const gchar *_input)
   }
 
 #ifdef _WIN32
-  g_free(input);
+  dt_free(input);
 #endif
 
   if(g_path_is_absolute(filename) == FALSE)
   {
     char *current_dir = g_get_current_dir();
     char *tmp_filename = g_build_filename(current_dir, filename, NULL);
-    g_free(filename);
+    dt_free(filename);
     filename = g_realpath(tmp_filename);
-    if(filename == NULL)
+    if(IS_NULL_PTR(filename))
     {
-      g_free(current_dir);
-      g_free(tmp_filename);
-      g_free(filename);
+      dt_free(current_dir);
+      dt_free(tmp_filename);
+      dt_free(filename);
       return NULL;
     }
-    g_free(current_dir);
-    g_free(tmp_filename);
+    dt_free(current_dir);
+    dt_free(tmp_filename);
   }
 
 #ifdef _WIN32
@@ -641,46 +732,343 @@ gchar *dt_util_normalize_path(const gchar *_input)
   // another problem is that path separators can either be / or \ leading to even more problems.
 
   // TODO:
-  // this only handles filenames in the old <drive letter>:\path\to\file form, not the \\?\UNC\ form and not some others like \Device\...
-
-  // the Windows api expects wide chars and not utf8 :(
-  wchar_t *wfilename = g_utf8_to_utf16(filename, -1, NULL, NULL, NULL);
-  g_free(filename);
-  if(!wfilename)
-    return NULL;
-
-  wchar_t LongPath[MAX_PATH] = {0};
-  DWORD size = GetLongPathNameW(wfilename, LongPath, MAX_PATH);
-  g_free(wfilename);
-  if(size == 0 || size > MAX_PATH)
-    return NULL;
-
-  // back to utf8!
-  filename = g_utf16_to_utf8(LongPath, -1, NULL, NULL, NULL);
-  if(!filename)
-    return NULL;
+  // this handles filenames in the formats <drive letter>:\path\to\file or \\host-name\share-name\file
+  // some other formats like \Device\... are not supported
 
   GFile *gfile = g_file_new_for_path(filename);
-  g_free(filename);
-  if(!gfile)
+  dt_free(filename);
+  if(IS_NULL_PTR(gfile))
     return NULL;
   filename = g_file_get_path(gfile);
   g_object_unref(gfile);
   if(!filename)
     return NULL;
 
-  char drive_letter = g_ascii_toupper(filename[0]);
-  if(drive_letter < 'A' || drive_letter > 'Z' || filename[1] != ':')
+  const char first = g_ascii_toupper(filename[0]);
+  if(first >= 'A' && first <= 'Z' && filename[1] == ':') // path format is <drive letter>:\path\to\file
   {
-    g_free(filename);
+    filename[0] = first;
+    return filename;
+  }
+  else if(first == '\\' && filename[1] == '\\') // path format is \\host-name\share-name\file
+    return filename;
+  else
+  {
+    dt_free(filename);
     return NULL;
   }
-  filename[0] = drive_letter;
 #endif
 
   return filename;
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+#ifdef WIN32
+// returns TRUE if the path is a Windows UNC (\\server\share\...\file)
+const gboolean dt_util_path_is_UNC(const gchar *filename)
+{
+  return filename[0] == G_DIR_SEPARATOR && filename[1] == G_DIR_SEPARATOR;
+}
+#endif
+
+// gets the directory components of a file name, like g_path_get_dirname(), but works also with Windows networks paths (\\hostname\share\file)
+gchar *dt_util_path_get_dirname(const gchar *filename)
+{
+  gchar *dirname = g_path_get_dirname(filename);
+
+  /* Remove trailing slash, as g_path_get_dirname() leaves it for Windows UNC and this messes up film roll name */
+  if(dirname[0])
+  {
+    int last = strlen(dirname) - 1;
+    if(G_IS_DIR_SEPARATOR(dirname[last]))
+      dirname[last] = '\0';
+  }
+  return dirname;
+}
+
+
+GDateTime *dt_util_get_file_datetime(const char *const path)
+{
+  if(IS_NULL_PTR(path)) return NULL;
+
+  GFile *file = g_file_new_for_path(path);
+  GError *error = NULL;
+  GFileInfo *info = g_file_query_info(file, G_FILE_ATTRIBUTE_STANDARD_NAME "," G_FILE_ATTRIBUTE_TIME_MODIFIED,
+                                      G_FILE_QUERY_INFO_NONE, NULL, &error);
+  if(IS_NULL_PTR(info))
+  {
+    if(error) g_error_free(error);
+    g_object_unref(file);
+    return NULL;
+  }
+
+  const guint64 datetime = g_file_info_get_attribute_uint64(info, G_FILE_ATTRIBUTE_TIME_MODIFIED);
+  g_object_unref(file);
+  g_object_unref(info);
+  return g_date_time_new_from_unix_local(datetime);
+}
+
+
+guint dt_util_string_count_char(const char *text, const char needle)
+{
+  guint count = 0;
+  while(text[0])
+  {
+    if(text[0] == needle) count ++;
+    text ++;
+  }
+  return count;
+}
+
+void dt_util_str_to_loc_numbers_format(char *data)
+{
+  const struct lconv *currentLocalConv = localeconv();
+  const gchar loc_decimal_point = currentLocalConv->decimal_point[0];
+  const gchar *en_decimal_point = ".";
+  g_strdelimit(data, en_decimal_point, loc_decimal_point);
+}
+
+GList *dt_util_str_to_glist(const gchar *separator, const gchar *text)
+{
+  if(IS_NULL_PTR(text)) return NULL;
+  GList *list = NULL;
+  gchar *item = NULL;
+  gchar *entry = g_strdup(text);
+  gchar *prev = entry;
+  int len = strlen(prev);
+  while (len)
+  {
+    gchar *next = g_strstr_len(prev, -1, separator);
+    if (next)
+    {
+      const gchar c = next[0];
+      next[0] = '\0';
+      item = g_strdup(prev);
+      next[0] = c;
+      prev = next + strlen(separator);
+      len = strlen(prev);
+      list = g_list_prepend(list, item);
+      if(!len) list = g_list_prepend(list, g_strdup(""));
+    }
+    else
+    {
+      item = g_strdup(prev);
+      len = 0;
+      list = g_list_prepend(list, item);
+    }
+  }
+  list = g_list_reverse(list);
+  dt_free(entry);
+  return list;
+}
+
+// format exposure time given in seconds to a string in a unified way
+char *dt_util_format_exposure(const float exposuretime)
+{
+  char *result = NULL;
+  if(exposuretime >= 1.0f)
+  {
+    if(nearbyintf(exposuretime) == exposuretime)
+      result = g_strdup_printf("%.0f\"", exposuretime);
+    else
+      result = g_strdup_printf("%.1f\"", exposuretime);
+  }
+  /* want to catch everything below 0.3 seconds */
+  else if(exposuretime < 0.29f)
+    result = g_strdup_printf("1/%.0f", 1.0 / exposuretime);
+
+  /* catch 1/2, 1/3 */
+  else if(nearbyintf(1.0f / exposuretime) == 1.0f / exposuretime)
+    result = g_strdup_printf("1/%.0f", 1.0 / exposuretime);
+
+  /* catch 1/1.3, 1/1.6, etc. */
+  else if(10 * nearbyintf(10.0f / exposuretime) == nearbyintf(100.0f / exposuretime))
+    result = g_strdup_printf("1/%.1f", 1.0 / exposuretime);
+
+  else
+    result = g_strdup_printf("%.1f\"", exposuretime);
+
+  return result;
+}
+
+char *dt_read_file(const char *const filename, size_t *filesize)
+{
+  if (filesize) *filesize = 0;
+  FILE *fd = g_fopen(filename, "rb");
+  if(IS_NULL_PTR(fd)) return NULL;
+
+  fseek(fd, 0, SEEK_END);
+  const size_t end = ftell(fd);
+  rewind(fd);
+
+  char *content = (char *)malloc(sizeof(char) * end);
+  if(IS_NULL_PTR(content)) return NULL;
+
+  const size_t count = fread(content, sizeof(char), end, fd);
+  fclose(fd);
+  if (count == end)
+  {
+    if (filesize) *filesize = end;
+    return content;
+  }
+  dt_free(content);
+  return NULL;
+}
+
+void dt_copy_file(const char *const sourcefile, const char *dst)
+{
+  char *content = NULL;
+  FILE *fin = g_fopen(sourcefile, "rb");
+  FILE *fout = g_fopen(dst, "wb");
+
+  if(fin && fout)
+  {
+    fseek(fin, 0, SEEK_END);
+    const size_t end = ftell(fin);
+    rewind(fin);
+    content = (char *)g_malloc_n(end, sizeof(char));
+    if(IS_NULL_PTR(content)) goto END;
+    if(fread(content, sizeof(char), end, fin) != end) goto END;
+    if(fwrite(content, sizeof(char), end, fout) != end) goto END;
+  }
+
+END:
+  if(!IS_NULL_PTR(fout)) fclose(fout);
+  if(!IS_NULL_PTR(fin)) fclose(fin);
+
+  dt_free(content);
+}
+
+void dt_copy_resource_file(const char *src, const char *dst)
+{
+  char share[PATH_MAX] = { 0 };
+  dt_loc_get_datadir(share, sizeof(share));
+  gchar *sourcefile = g_build_filename(share, src, NULL);
+  dt_copy_file(sourcefile, dst);
+  dt_free(sourcefile);
+}
+
+RsvgDimensionData dt_get_svg_dimension(RsvgHandle *svg)
+{
+  RsvgDimensionData dimension;
+  // rsvg_handle_get_dimensions has been deprecated in librsvg 2.52
+  #if LIBRSVG_CHECK_VERSION(2,52,0)
+    double width;
+    double height;
+    if(rsvg_handle_get_intrinsic_size_in_pixels(svg, &width, &height)) //only works if SVG document has size specified
+    {
+      dimension.width = lround(width);
+      dimension.height = lround(height);
+    }
+    else
+    {
+#define VIEWPORT_SIZE 32767 //use maximum cairo surface size to have enough precision when size is converted to int
+      const RsvgRectangle viewport = {
+        .x = 0,
+        .y = 0,
+        .width = VIEWPORT_SIZE,
+        .height = VIEWPORT_SIZE,
+      };
+#undef VIEWPORT_SIZE
+      RsvgRectangle rectangle;
+      rsvg_handle_get_geometry_for_layer(svg, NULL, &viewport, NULL, &rectangle, NULL);
+      dimension.width = lround(rectangle.width);
+      dimension.height = lround(rectangle.height);
+    }
+  #else
+    rsvg_handle_get_dimensions(svg, &dimension);
+  #endif
+  return dimension;
+}
+
+void dt_render_svg(RsvgHandle *svg, cairo_t *cr, double width, double height, double offset_x, double offset_y)
+{
+  // rsvg_handle_render_cairo has been deprecated in librsvg 2.52
+  #if LIBRSVG_CHECK_VERSION(2,52,0)
+    RsvgRectangle viewport = {
+      .x = offset_x,
+      .y = offset_y,
+      .width = width,
+      .height = height,
+    };
+    rsvg_handle_render_document(svg, cr, &viewport, NULL);
+  #else
+    rsvg_handle_render_cairo(svg, cr);
+  #endif
+}
+
+// check if the path + basenames are the same (<=> only differ by the extension)
+gboolean dt_has_same_path_basename(const char *filename1, const char *filename2)
+{
+  // assume both filenames have an extension
+  if(!filename1 || !filename2) return FALSE;
+  const char *dot1 = strrchr(filename1, '.');
+  if(IS_NULL_PTR(dot1)) return FALSE;
+  const char *dot2 = strrchr(filename2, '.');
+  if(IS_NULL_PTR(dot2)) return FALSE;
+  const int length1 = dot1 - filename1;
+  const int length2 = dot2 - filename2;
+  if(length1 != length2)
+    return FALSE;
+  for(int i = length1 - 1; i > 0; i--)
+    if(filename1[i] != filename2[i])
+      return FALSE;
+  return TRUE;
+}
+
+// set the filename2 extension to filename1 - return NULL if fails - result should be freed
+char *dt_copy_filename_extension(const char *filename1, const char *filename2)
+{
+  // assume both filenames have an extension
+  if(!filename1 || !filename2) return NULL;
+  const char *dot1 = strrchr(filename1, '.');
+  if(IS_NULL_PTR(dot1)) return NULL;
+  const char *dot2 = strrchr(filename2, '.');
+  if(IS_NULL_PTR(dot2)) return NULL;
+  const int name_lgth = dot1 - filename1;
+  const int ext_lgth = strlen(dot2);
+  char *output = g_malloc(name_lgth + ext_lgth + 1);
+  if(output)
+  {
+    memcpy(output, filename1, name_lgth);
+    memcpy(&output[name_lgth], &filename2[strlen(filename2) - ext_lgth], ext_lgth + 1);
+  }
+  return output;
+}
+
+// replaces all occurences of a substring in a string
+gchar *dt_str_replace(const char *string, const char *search, const char *replace)
+{
+  gchar **split = g_strsplit(string, search, -1);
+  gchar *res = g_strjoinv(replace, split);
+  g_strfreev(split);
+  return res;
+}
+
+// Checks for the opposite separator in a string and replace it by the needed one by the current OS
+gchar *dt_cleanup_separators(gchar *string)
+{
+#ifdef WIN32
+  string = dt_str_replace(string, "/", G_DIR_SEPARATOR_S);
+#else
+  string = dt_str_replace(string, "\\", G_DIR_SEPARATOR_S);
+#endif
+return string;
+}
+
+// remove trail and lead space of each folders and file name. Result should be freed.
+gchar *dt_util_remove_whitespace(const gchar *path)
+{
+  gchar **split = g_strsplit(path, G_DIR_SEPARATOR_S, -1);
+  for(int i = 0; i < g_strv_length(split); i++)
+    if(g_strdup(split[i]) != NULL ) g_strstrip(split[i]);
+
+  char* result = g_strjoinv(G_DIR_SEPARATOR_S, split);
+  g_strfreev(split);
+
+  return result;
+}
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

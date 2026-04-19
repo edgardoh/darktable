@@ -1,17 +1,31 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2010 henrik andersson.
-
+    Copyright (C) 2012-2013, 2015, 2019-2022 Pascal Obry.
+    Copyright (C) 2013-2016 Tobias Ellinghaus.
+    Copyright (C) 2014, 2016 Roman Lebedev.
+    Copyright (C) 2015 Patrick Plenefisch.
+    Copyright (C) 2017 Chris AtLee.
+    Copyright (C) 2017, 2022 luzpaz.
+    Copyright (C) 2017 parafin.
+    Copyright (C) 2019, 2023, 2025 Aurélien PIERRE.
+    Copyright (C) 2019 Hanno Schwalm.
+    Copyright (C) 2020 Aldric Renaudin.
+    Copyright (C) 2020 Hubert Kowalski.
+    Copyright (C) 2021 Chris Elston.
+    Copyright (C) 2021 domosbg.
+    Copyright (C) 2021 Ralf Brown.
+    Copyright (C) 2022 Martin Bařinka.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -26,6 +40,7 @@
 #include "gui/gtk.h"
 #include "gui/hist_dialog.h"
 #include "gui/styles.h"
+#include "gui/draw.h"
 #ifdef GDK_WINDOWING_QUARTZ
 #include "osx/osx.h"
 #endif
@@ -33,12 +48,13 @@
 typedef enum _style_items_columns_t
 {
   DT_HIST_ITEMS_COL_ENABLED = 0,
+  DT_HIST_ITEMS_COL_ISACTIVE,
   DT_HIST_ITEMS_COL_NAME,
   DT_HIST_ITEMS_COL_NUM,
   DT_HIST_ITEMS_NUM_COLS
 } _styles_columns_t;
 
-static GList *_gui_hist_get_active_items(dt_gui_hist_dialog_t *d)
+static GList *_gui_hist_get_active_items(dt_history_copy_item_t *d)
 {
   GList *result = NULL;
 
@@ -49,17 +65,18 @@ static GList *_gui_hist_get_active_items(dt_gui_hist_dialog_t *d)
   {
     do
     {
-      gboolean active;
-      guint num = 0;
+      gboolean active = FALSE;
+      gint num = 0;
       gtk_tree_model_get(model, &iter, DT_HIST_ITEMS_COL_ENABLED, &active, DT_HIST_ITEMS_COL_NUM, &num, -1);
-      if(active) result = g_list_append(result, GUINT_TO_POINTER(num));
+      if(active && num >= 0)
+        result = g_list_prepend(result, GINT_TO_POINTER(num));
 
     } while(gtk_tree_model_iter_next(model, &iter));
   }
-  return result;
+  return g_list_reverse(result);  // list was built in reverse order, so un-reverse it
 }
 
-static void _gui_hist_set_items(dt_gui_hist_dialog_t *d, gboolean active)
+static void _gui_hist_set_items(dt_history_copy_item_t *d, gboolean active)
 {
   /* run through all items and set active status */
   GtkTreeIter iter;
@@ -73,7 +90,7 @@ static void _gui_hist_set_items(dt_gui_hist_dialog_t *d, gboolean active)
   }
 }
 
-static void _gui_hist_copy_response(GtkDialog *dialog, gint response_id, dt_gui_hist_dialog_t *g)
+static void _gui_hist_copy_response(GtkDialog *dialog, gint response_id, dt_history_copy_item_t *g)
 {
   switch(response_id)
   {
@@ -96,7 +113,7 @@ static void _gui_hist_copy_response(GtkDialog *dialog, gint response_id, dt_gui_
 
 static void _gui_hist_item_toggled(GtkCellRendererToggle *cell, gchar *path_str, gpointer data)
 {
-  dt_gui_hist_dialog_t *d = (dt_gui_hist_dialog_t *)data;
+  dt_history_copy_item_t *d = (dt_history_copy_item_t *)data;
 
   GtkTreeModel *model = gtk_tree_view_get_model(GTK_TREE_VIEW(d->items));
   GtkTreePath *path = gtk_tree_path_new_from_string(path_str);
@@ -114,32 +131,67 @@ static void _gui_hist_item_toggled(GtkCellRendererToggle *cell, gchar *path_str,
 
 static gboolean _gui_is_set(GList *selops, unsigned int num)
 {
-  GList *l = selops;
-
   /* nothing to filter */
-  if(!l) return TRUE;
+  if(IS_NULL_PTR(selops)) return TRUE;
 
-  while(l)
+  for(GList *l = selops; l; l = g_list_next(l))
   {
     if(l->data)
     {
       unsigned int lnum = GPOINTER_TO_UINT(l->data);
       if(lnum == num) return TRUE;
     }
-    l = g_list_next(l);
   }
   return FALSE;
 }
 
-int dt_gui_hist_dialog_new(dt_gui_hist_dialog_t *d, int imgid, gboolean iscopy)
+void
+tree_on_row_activated(GtkTreeView        *treeview,
+                      GtkTreePath        *path,
+                      GtkTreeViewColumn  *col,
+                      gpointer            userdata)
+{
+  GtkDialog *dialog = GTK_DIALOG(userdata);
+  GtkTreeModel *model = gtk_tree_view_get_model(treeview);
+  GtkTreeIter   iter;
+
+  // unselect all items
+
+  if(gtk_tree_model_get_iter_first(model, &iter))
+  {
+    do
+    {
+      gtk_list_store_set(GTK_LIST_STORE(model), &iter, DT_HIST_ITEMS_COL_ENABLED, FALSE, -1);
+
+    } while(gtk_tree_model_iter_next(model, &iter));
+  }
+
+  // select now the one that got double-clicked
+
+  if (gtk_tree_model_get_iter(model, &iter, path))
+  {
+    gtk_list_store_set(GTK_LIST_STORE(model), &iter, DT_HIST_ITEMS_COL_ENABLED, TRUE, -1);
+    // and finally close the dialog
+    g_signal_emit_by_name(dialog, "response", GTK_RESPONSE_OK, NULL);
+  }
+}
+
+int dt_gui_hist_dialog_new(dt_history_copy_item_t *d, int32_t imgid, gboolean iscopy)
 {
   int res;
   GtkWidget *window = dt_ui_main_window(darktable.gui->ui);
 
   GtkDialog *dialog = GTK_DIALOG(gtk_dialog_new_with_buttons(
-      _("select parts"), GTK_WINDOW(window), GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT, _("_cancel"),
-      GTK_RESPONSE_CANCEL, _("select _all"), GTK_RESPONSE_YES, _("select _none"), GTK_RESPONSE_NONE, _("_ok"),
-      GTK_RESPONSE_OK, NULL));
+                                   iscopy ? _("Select development parts to copy") : _("Select development parts to paste"),
+                                   GTK_WINDOW(window), GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+                                   _("_cancel"),      GTK_RESPONSE_CANCEL,
+                                   _("select _all"),  GTK_RESPONSE_YES,
+                                   _("select _none"), GTK_RESPONSE_NONE,
+                                   _("_ok"),          GTK_RESPONSE_OK,
+                                   NULL));
+
+  gtk_dialog_set_default_response(dialog, GTK_RESPONSE_OK);
+
 #ifdef GDK_WINDOWING_QUARTZ
   dt_osx_disallow_fullscreen(GTK_WIDGET(dialog));
 #endif
@@ -148,7 +200,7 @@ int dt_gui_hist_dialog_new(dt_gui_hist_dialog_t *d, int imgid, gboolean iscopy)
 
   GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
   gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-  gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(scroll), DT_PIXEL_APPLY_DPI(300));
+  gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(scroll), DT_PIXEL_APPLY_DPI(450));
 
   /* create the list of items */
   d->items = GTK_TREE_VIEW(gtk_tree_view_new());
@@ -156,7 +208,8 @@ int dt_gui_hist_dialog_new(dt_gui_hist_dialog_t *d, int imgid, gboolean iscopy)
   gtk_box_pack_start(GTK_BOX(content_area), GTK_WIDGET(scroll), TRUE, TRUE, 0);
 
   GtkListStore *liststore
-      = gtk_list_store_new(DT_HIST_ITEMS_NUM_COLS, G_TYPE_BOOLEAN, G_TYPE_STRING, G_TYPE_UINT);
+    = gtk_list_store_new(DT_HIST_ITEMS_NUM_COLS,
+                         G_TYPE_BOOLEAN, GDK_TYPE_PIXBUF, G_TYPE_STRING, G_TYPE_UINT);
 
   /* enabled */
   GtkCellRenderer *renderer = gtk_cell_renderer_toggle_new();
@@ -164,36 +217,57 @@ int dt_gui_hist_dialog_new(dt_gui_hist_dialog_t *d, int imgid, gboolean iscopy)
   g_object_set_data(G_OBJECT(renderer), "column", (gint *)DT_HIST_ITEMS_COL_ENABLED);
   g_signal_connect(renderer, "toggled", G_CALLBACK(_gui_hist_item_toggled), d);
 
-  gtk_tree_view_insert_column_with_attributes(GTK_TREE_VIEW(d->items), -1, _("include"), renderer, "active",
+  gtk_tree_view_insert_column_with_attributes(GTK_TREE_VIEW(d->items), -1, _("Include"), renderer, "active",
                                               DT_HIST_ITEMS_COL_ENABLED, NULL);
+
+  /* active */
+  renderer = gtk_cell_renderer_pixbuf_new();
+  GtkTreeViewColumn *column = gtk_tree_view_column_new_with_attributes("", renderer, "pixbuf",
+                                                                       DT_HIST_ITEMS_COL_ISACTIVE, NULL);
+  gtk_tree_view_append_column(GTK_TREE_VIEW(d->items), column);
+  gtk_tree_view_column_set_alignment(column, 0.5);
+  gtk_tree_view_column_set_clickable(column, FALSE);
+  gtk_tree_view_column_set_min_width(column, DT_PIXEL_APPLY_DPI(30));
 
   /* name */
   renderer = gtk_cell_renderer_text_new();
   g_object_set_data(G_OBJECT(renderer), "column", (gint *)DT_HIST_ITEMS_COL_NAME);
   g_object_set(renderer, "xalign", 0.0, (gchar *)0);
-  gtk_tree_view_insert_column_with_attributes(GTK_TREE_VIEW(d->items), -1, _("item"), renderer, "text",
+  gtk_tree_view_insert_column_with_attributes(GTK_TREE_VIEW(d->items), -1, _("Module"), renderer, "text",
                                               DT_HIST_ITEMS_COL_NAME, NULL);
-
 
   gtk_tree_selection_set_mode(gtk_tree_view_get_selection(GTK_TREE_VIEW(d->items)), GTK_SELECTION_SINGLE);
   gtk_tree_view_set_model(GTK_TREE_VIEW(d->items), GTK_TREE_MODEL(liststore));
 
+  GdkPixbuf *is_active_pb = dt_draw_paint_to_pixbuf(GTK_WIDGET(dialog), 10, 0, dtgtk_cairo_paint_switch);
+  GdkPixbuf *is_inactive_pb = dt_draw_paint_to_pixbuf(GTK_WIDGET(dialog), 10, 0, dtgtk_cairo_paint_switch_inactive);
+
   /* fill list with history items */
-  GtkTreeIter iter;
   GList *items = dt_history_get_items(imgid, FALSE);
   if(items)
   {
-    do
+    GtkTreeIter iter;
+
+    for(const GList *items_iter = items; items_iter; items_iter = g_list_next(items_iter))
     {
-      dt_history_item_t *item = (dt_history_item_t *)items->data;
+      const dt_history_item_t *item = (dt_history_item_t *)items_iter->data;
+      const int flags = dt_iop_get_module_flags(item->op);
 
-      gtk_list_store_append(GTK_LIST_STORE(liststore), &iter);
-      gtk_list_store_set(GTK_LIST_STORE(liststore), &iter, DT_HIST_ITEMS_COL_ENABLED,
-                         iscopy ? TRUE : _gui_is_set(d->selops, item->num), DT_HIST_ITEMS_COL_NAME,
-                         item->name, DT_HIST_ITEMS_COL_NUM, (guint)item->num, -1);
+      if(!(flags & IOP_FLAGS_HIDDEN))
+      {
+        const gboolean is_safe = !dt_history_module_skip_copy(flags);
 
-    } while((items = g_list_next(items)));
+        gtk_list_store_append(GTK_LIST_STORE(liststore), &iter);
+        gtk_list_store_set(GTK_LIST_STORE(liststore), &iter,
+                           DT_HIST_ITEMS_COL_ENABLED, iscopy ? is_safe : _gui_is_set(d->selops, item->num),
+                           DT_HIST_ITEMS_COL_ISACTIVE, (gboolean)item->enabled ? is_active_pb : is_inactive_pb,
+                           DT_HIST_ITEMS_COL_NAME, item->name,
+                           DT_HIST_ITEMS_COL_NUM, (gint)item->num,
+                           -1);
+      }
+    }
     g_list_free_full(items, dt_history_item_free);
+    items = NULL;
   }
   else
   {
@@ -201,6 +275,7 @@ int dt_gui_hist_dialog_new(dt_gui_hist_dialog_t *d, int imgid, gboolean iscopy)
     return GTK_RESPONSE_CANCEL;
   }
 
+  g_signal_connect(GTK_TREE_VIEW(d->items), "row-activated", (GCallback)tree_on_row_activated, GTK_WIDGET(dialog));
   g_object_unref(liststore);
 
   g_signal_connect(dialog, "response", G_CALLBACK(_gui_hist_copy_response), d);
@@ -214,15 +289,14 @@ int dt_gui_hist_dialog_new(dt_gui_hist_dialog_t *d, int imgid, gboolean iscopy)
   }
 
   gtk_widget_destroy(GTK_WIDGET(dialog));
+
+  g_object_unref(is_active_pb);
+  g_object_unref(is_inactive_pb);
   return res;
 }
 
-void dt_gui_hist_dialog_init(dt_gui_hist_dialog_t *d)
-{
-  d->selops = NULL;
-  d->copied_imageid = -1;
-}
-
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

@@ -1,17 +1,28 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2010 johannes hanika.
-
+    Copyright (C) 2009-2011 johannes hanika.
+    Copyright (C) 2011 Henrik Andersson.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2014, 2016 Roman Lebedev.
+    Copyright (C) 2014, 2016 Tobias Ellinghaus.
+    Copyright (C) 2014 Ulrich Pegelow.
+    Copyright (C) 2019 Andreas Schneider.
+    Copyright (C) 2020 Hubert Kowalski.
+    Copyright (C) 2020-2021 Pascal Obry.
+    Copyright (C) 2021 Ralf Brown.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2025-2026 Aurélien PIERRE.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -29,31 +40,31 @@
 #define gbuf(BUF, A, B) ((BUF)[4 * ((size_t)width * ((B)) + ((A))) + ch])
 
 
-static void dt_iop_equalizer_wtf(float *buf, float **weight_a, const int l, const int width, const int height)
+static int dt_iop_equalizer_wtf(float *const buf, float **weight_a, const int l, const int width, const int height)
 {
   const int wd = (int)(1 + (width >> (l - 1))), ht = (int)(1 + (height >> (l - 1)));
   int ch = 0;
   // store weights for luma channel only, chroma uses same basis.
-  memset(weight_a[l], 0, (size_t)sizeof(float) * wd * ht);
   for(int j = 0; j < ht - 1; j++)
+  {
     for(int i = 0; i < wd - 1; i++) weight_a[l][(size_t)j * wd + i] = gbuf(buf, i << (l - 1), j << (l - 1));
+    weight_a[l][j * wd + (wd - 1)] = 0.0f; // zero out right-most column
+  }
+  for(int i = 0; i < wd; i++) // zero out the bottom row
+    weight_a[l][(ht-1) * wd + i] = 0.0f;
 
   const int step = 1 << l;
   const int st = step / 2;
 
-  float *const tmp_width_buf = (float *)malloc(width * dt_get_num_threads() * sizeof(float));
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(height, l, st, step, tmp_width_buf, wd, width) \
-  shared(weight_a, buf) \
-  private(ch) \
-  schedule(static)
-#endif
+  size_t scratch_size;
+  float *const restrict tmp_width_buf = dt_pixelpipe_cache_alloc_perthread_float(width, &scratch_size);
+  if(IS_NULL_PTR(tmp_width_buf)) return 1;
+  __OMP_PARALLEL_FOR__(private(ch) )
   for(int j = 0; j < height; j++)
   {
     // rows
     // precompute weights:
-    float *tmp = tmp_width_buf + width * dt_get_thread_num();
+    float *tmp = dt_get_perthread(tmp_width_buf, scratch_size);
     for(int i = 0; i < width - st; i += st) tmp[i] = gweight(i, j, i + st, j);
     // predict, get detail
     int i = st;
@@ -73,21 +84,16 @@ static void dt_iop_equalizer_wtf(float *buf, float **weight_a, const int l, cons
       for(ch = 0; ch < 3; ch++) gbuf(buf, i, j) += gbuf(buf, i - st, j) * .5f;
   }
 
-  free((void *)tmp_width_buf);
+  dt_pixelpipe_cache_free_align(tmp_width_buf);
 
-  float *const tmp_height_buf = (float *)malloc(height * dt_get_num_threads() * sizeof(float));
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(height, l, st, step, tmp_height_buf, wd, width) \
-  shared(weight_a, buf) \
-  private(ch) \
-  schedule(static)
-#endif
+  float *const restrict tmp_height_buf = dt_pixelpipe_cache_alloc_perthread_float(height, &scratch_size);
+  if(IS_NULL_PTR(tmp_height_buf)) return 1;
+  __OMP_PARALLEL_FOR__(private(ch) )
   for(int i = 0; i < width; i++)
   {
     // cols
     // precompute weights:
-    float *tmp = tmp_height_buf + height * dt_get_thread_num();
+    float *const tmp = dt_get_perthread(tmp_height_buf, scratch_size);
     for(int j = 0; j < height - st; j += st) tmp[j] = gweight(i, j, i, j + st);
     int j = st;
     // predict, get detail
@@ -107,26 +113,24 @@ static void dt_iop_equalizer_wtf(float *buf, float **weight_a, const int l, cons
       for(ch = 0; ch < 3; ch++) gbuf(buf, i, j) += gbuf(buf, i, j - st) * .5f;
   }
 
-  free((void *)tmp_height_buf);
+  dt_pixelpipe_cache_free_align(tmp_height_buf);
+  return 0;
 }
 
-static void dt_iop_equalizer_iwtf(float *buf, float **weight_a, const int l, const int width, const int height)
+static int dt_iop_equalizer_iwtf(float *buf, float **weight_a, const int l, const int width, const int height)
 {
   const int step = 1 << l;
   const int st = step / 2;
   const int wd = (int)(1 + (width >> (l - 1)));
 
-  float *const tmp_height_buf = (float *)malloc(height * dt_get_num_threads() * sizeof(float));
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(height, l, st, step, tmp_height_buf, wd, width) \
-  shared(weight_a, buf) \
-  schedule(static)
-#endif
+  size_t scratch_size;
+  float *const restrict tmp_height_buf = dt_pixelpipe_cache_alloc_perthread_float(height, &scratch_size);
+  if(IS_NULL_PTR(tmp_height_buf)) return 1;
+  __OMP_PARALLEL_FOR__()
   for(int i = 0; i < width; i++)
   {
     // cols
-    float *tmp = tmp_height_buf + height * dt_get_thread_num();
+    float *const restrict tmp = dt_get_perthread(tmp_height_buf, scratch_size);
     int j;
     for(j = 0; j < height - st; j += st) tmp[j] = gweight(i, j, i, j + st);
     // update coarse
@@ -146,19 +150,15 @@ static void dt_iop_equalizer_iwtf(float *buf, float **weight_a, const int l, con
       for(int ch = 0; ch < 3; ch++) gbuf(buf, i, j) += gbuf(buf, i, j - st);
   }
 
-  free((void *)tmp_height_buf);
+  dt_pixelpipe_cache_free_align(tmp_height_buf);
 
-  float *const tmp_width_buf = (float *)malloc(width * dt_get_num_threads() * sizeof(float));
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(height, l, st, step, tmp_width_buf, wd, width) \
-  shared(weight_a, buf) \
-  schedule(static)
-#endif
+  float *const restrict tmp_width_buf = dt_pixelpipe_cache_alloc_perthread_float(width, &scratch_size);
+  if(IS_NULL_PTR(tmp_width_buf)) return 1;
+  __OMP_PARALLEL_FOR__()
   for(int j = 0; j < height; j++)
   {
     // rows
-    float *tmp = tmp_width_buf + width * dt_get_thread_num();
+    float *const restrict tmp = dt_get_perthread(tmp_width_buf, scratch_size);
     for(int i = 0; i < width - st; i += st) tmp[i] = gweight(i, j, i + st, j);
     // update
     for(int ch = 0; ch < 3; ch++) gbuf(buf, 0, j) -= gbuf(buf, st, j) * 0.5f;
@@ -178,11 +178,14 @@ static void dt_iop_equalizer_iwtf(float *buf, float **weight_a, const int l, con
       for(int ch = 0; ch < 3; ch++) gbuf(buf, i, j) += gbuf(buf, i - st, j);
   }
 
-  free((void *)tmp_width_buf);
+  dt_pixelpipe_cache_free_align(tmp_width_buf);
+  return 0;
 }
 
 #undef gbuf
 #undef gweight
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

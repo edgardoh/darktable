@@ -1,17 +1,25 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2011 johannes hanika.
-
+    Copyright (C) 2009-2011, 2013-2014, 2016 johannes hanika.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2012, 2014-2017 Tobias Ellinghaus.
+    Copyright (C) 2014, 2016 Roman Lebedev.
+    Copyright (C) 2014 Ulrich Pegelow.
+    Copyright (C) 2020-2021 Hubert Kowalski.
+    Copyright (C) 2020-2021 Pascal Obry.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2023 Alynx Zhou.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -20,8 +28,10 @@
 #endif
 #include "common/darktable.h"
 #include "common/imageio_pfm.h"
+#include "develop/imageop.h"         // for IOP_CS_RGB
 
 #include <assert.h>
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,7 +47,7 @@ dt_imageio_retval_t dt_imageio_open_pfm(dt_image_t *img, const char *filename, d
   while(*ext != '.' && ext > filename) ext--;
   if(strcasecmp(ext, ".pfm")) return DT_IMAGEIO_FILE_CORRUPTED;
   FILE *f = g_fopen(filename, "rb");
-  if(!f) return DT_IMAGEIO_FILE_CORRUPTED;
+  if(IS_NULL_PTR(f)) return DT_IMAGEIO_FILE_CORRUPTED;
   int ret = 0;
   int cols = 3;
   float scale_factor;
@@ -50,16 +60,42 @@ dt_imageio_retval_t dt_imageio_open_pfm(dt_image_t *img, const char *filename, d
     cols = 1;
   else
     goto error_corrupt;
-  ret = fscanf(f, "%d %d %f%*[^\n]", &img->width, &img->height, &scale_factor);
+  char width_string[10] = { 0 };
+  char height_string[10] = { 0 };
+  char scale_factor_string[64] = { 0 };
+  ret = fscanf(f, "%9s %9s %63s%*[^\n]", width_string, height_string, scale_factor_string);
   if(ret != 3) goto error_corrupt;
+  errno = 0;
+  img->width = strtol(width_string, NULL, 0);
+  img->height = strtol(height_string, NULL, 0);
+  scale_factor = g_ascii_strtod(scale_factor_string, NULL);
+  if(errno != 0) goto error_corrupt;
+  if(img->width <= 0 || img->height <= 0 ) goto error_corrupt;
   ret = fread(&ret, sizeof(char), 1, f);
   if(ret != 1) goto error_corrupt;
   ret = 0;
 
   int swap_byte_order = (scale_factor >= 0.0) ^ (G_BYTE_ORDER == G_BIG_ENDIAN);
 
+  img->dsc.channels = 4;
+  img->dsc.datatype = TYPE_FLOAT;
+  img->dsc.bpp = 4 * sizeof(float);
+  img->dsc.cst = IOP_CS_RGB;
+  img->dsc.filters = 0u;
+  img->flags &= ~DT_IMAGE_LDR;
+  img->flags &= ~DT_IMAGE_RAW;
+  img->flags &= ~DT_IMAGE_S_RAW;
+  img->flags |= DT_IMAGE_HDR;
+  img->loader = LOADER_PFM;
+
+  if(IS_NULL_PTR(mbuf))
+  {
+    fclose(f);
+    return DT_IMAGEIO_OK;
+  }
+
   float *buf = (float *)dt_mipmap_cache_alloc(mbuf, img);
-  if(!buf) goto error_cache_full;
+  if(IS_NULL_PTR(buf)) goto error_cache_full;
 
   if(cols == 3)
   {
@@ -84,14 +120,15 @@ dt_imageio_retval_t dt_imageio_open_pfm(dt_image_t *img, const char *filename, d
             = buf[4 * (img->width * j + i) + 0] = v.f;
       }
   float *line = (float *)calloc(4 * img->width, sizeof(float));
+  if(IS_NULL_PTR(line)) goto error_cache_full;
   for(size_t j = 0; j < img->height / 2; j++)
   {
-    memcpy(line, buf + img->width * j * 4, 4 * sizeof(float) * img->width);
+    memcpy(line, buf + img->width * j * 4, sizeof(float) * 4 * img->width);
     memcpy(buf + img->width * j * 4, buf + img->width * (img->height - 1 - j) * 4,
-           4 * sizeof(float) * img->width);
-    memcpy(buf + img->width * (img->height - 1 - j) * 4, line, 4 * sizeof(float) * img->width);
+           sizeof(float) * 4 * img->width);
+    memcpy(buf + img->width * (img->height - 1 - j) * 4, line, sizeof(float) * 4 * img->width);
   }
-  free(line);
+  dt_free(line);
   fclose(f);
   return DT_IMAGEIO_OK;
 
@@ -103,6 +140,8 @@ error_cache_full:
   return DT_IMAGEIO_CACHE_FULL;
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

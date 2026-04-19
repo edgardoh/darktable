@@ -1,29 +1,43 @@
 /*
     This file is part of darktable,
-    copyright (c) 2015 LebedevRI.
-
+    Copyright (C) 2015 johannes hanika.
+    Copyright (C) 2015-2016 Roman Lebedev.
+    Copyright (C) 2015 Ulrich Pegelow.
+    Copyright (C) 2016, 2019 Tobias Ellinghaus.
+    Copyright (C) 2017 Heiko Bauke.
+    Copyright (C) 2018, 2020-2021, 2023-2026 Aurélien PIERRE.
+    Copyright (C) 2018 Edgardo Hoszowski.
+    Copyright (C) 2020 Aldric Renaudin.
+    Copyright (C) 2020-2021 Pascal Obry.
+    Copyright (C) 2021 Hanno Schwalm.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 Philipp Lutz.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 #ifdef HAVE_CONFIG_H
+#include "common/darktable.h"
 #include "config.h"
 #endif
+#include "bauhaus/bauhaus.h"
 #include "common/interpolation.h"
 #include "common/opencl.h"
 #include "develop/imageop.h"
 #include "develop/imageop_math.h"
 #include "develop/tiling.h"
 #include "iop/iop_api.h"
+#include "gui/gtk.h"
 
 DT_MODULE_INTROSPECTION(1, dt_iop_finalscale_params_t)
 
@@ -36,57 +50,71 @@ typedef dt_iop_finalscale_params_t dt_iop_finalscale_data_t;
 
 const char *name()
 {
-  return C_("modulename", "scale into final size");
+  return C_("modulename", "Final resampling");
 }
 
 int flags()
 {
-  return IOP_FLAGS_ALLOW_TILING | IOP_FLAGS_HIDDEN | IOP_FLAGS_TILING_FULL_ROI | IOP_FLAGS_ONE_INSTANCE | IOP_FLAGS_NO_HISTORY_STACK | IOP_FLAGS_FENCE;
+  return IOP_FLAGS_ALLOW_TILING | IOP_FLAGS_TILING_FULL_ROI | IOP_FLAGS_ONE_INSTANCE | IOP_FLAGS_NO_HISTORY_STACK;
 }
 
 int default_group()
 {
-  return IOP_GROUP_BASIC;
+  return IOP_GROUP_TECHNICAL;
 }
 
-int default_colorspace(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
+int default_colorspace(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece)
 {
-  return iop_cs_rgb;
+  return IOP_CS_RGB;
 }
 
-void modify_roi_in(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *const roi_out,
+
+// see ../../doc/resizing-scaling.md for details
+void modify_roi_in(dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece,
+                   const dt_iop_roi_t *const roi_out,
                    dt_iop_roi_t *roi_in)
 {
   *roi_in = *roi_out;
 
-  roi_in->x /= roi_out->scale;
-  roi_in->y /= roi_out->scale;
-  // out = in * scale + .5f to more precisely round to user input in export module:
-  roi_in->width  = (roi_out->width  - .5f)/roi_out->scale;
-  roi_in->height = (roi_out->height - .5f)/roi_out->scale;
-  roi_in->scale = 1.0f;
+  // Use cases :
+  // 1. we run an export pipeline. We mandatorily get a 1:1 image, process it whole, downscale at the end.
+  // 2. we run a GUI (darkroom) pipeline. If we upsample it, we want it done at the end of the pipe,
+  // so sharpening and blurring is at most 1:1.
+  if(piece->enabled || roi_out->scale > 1.f)
+  {
+    roi_in->x /= roi_out->scale;
+    roi_in->y /= roi_out->scale;
+    roi_in->width  = (int)round(roi_out->width / roi_out->scale);
+    roi_in->height = (int)round(roi_out->height / roi_out->scale);
+    roi_in->scale = 1.0f;
+  }
 }
 
-void distort_mask(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece, const float *const in,
-                  float *const out, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+void distort_mask(struct dt_iop_module_t *self, const struct dt_dev_pixelpipe_t *pipe, struct dt_dev_pixelpipe_iop_t *piece,
+                  const float *const in, float *const out, const dt_iop_roi_t *const roi_in,
+                  const dt_iop_roi_t *const roi_out)
 {
-  const struct dt_interpolation *itor = dt_interpolation_new(DT_INTERPOLATION_USERPREF);
-  dt_interpolation_resample_roi_1c(itor, out, roi_out, roi_out->width * sizeof(float), in, roi_in,
-                                   roi_in->width * sizeof(float));
+  (void)pipe;
+  const struct dt_interpolation *itor = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
+  dt_interpolation_resample_roi_1c(itor, out, roi_out, in, roi_in);
+}
+
+int process(dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece,
+            const void *const ivoid, void *const ovoid)
+{
+  (void)pipe;
+  const dt_iop_roi_t *const roi_in = &piece->roi_in;
+  const dt_iop_roi_t *const roi_out = &piece->roi_out;
+  dt_iop_clip_and_zoom_roi(ovoid, ivoid, roi_out, roi_in, roi_out->width, roi_in->width);
+  return 0;
 }
 
 #ifdef HAVE_OPENCL
-int process_cl(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+int process_cl(struct dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out)
 {
-  if(roi_out->scale >= 1.00001f)
-  {
-    dt_print(DT_DEBUG_OPENCL,
-             "[opencl_finalscale] finalscale with upscaling not yet supported by opencl code\n");
-    return FALSE;
-  }
-
-  const int devid = piece->pipe->devid;
+  const dt_iop_roi_t *const roi_in = &piece->roi_in;
+  const dt_iop_roi_t *const roi_out = &piece->roi_out;
+  const int devid = pipe->devid;
   cl_int err = -999;
 
   err = dt_iop_clip_and_zoom_roi_cl(devid, dev_out, dev_in, roi_out, roi_in);
@@ -100,27 +128,23 @@ error:
 }
 #endif
 
-void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid, void *const ovoid,
-             const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_clip_and_zoom_roi(ovoid, ivoid, roi_out, roi_in, roi_out->width, roi_in->width);
-}
 
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *params, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  if(piece->pipe->type != DT_DEV_PIXELPIPE_EXPORT) piece->enabled = 0;
+  piece->enabled = (pipe->type == DT_DEV_PIXELPIPE_EXPORT);
 }
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = calloc(1, sizeof(dt_iop_finalscale_data_t));
-  self->commit_params(self, self->default_params, pipe, piece);
+  piece->data = dt_calloc_align(sizeof(dt_iop_finalscale_data_t));
+  piece->data_size = sizeof(dt_iop_finalscale_data_t);
+  piece->enabled = (pipe->type == DT_DEV_PIXELPIPE_EXPORT);
 }
 
 void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  free(piece->data);
+  dt_free_align(piece->data);
   piece->data = NULL;
 }
 
@@ -136,10 +160,29 @@ void init(dt_iop_module_t *self)
 
 void cleanup(dt_iop_module_t *self)
 {
-  free(self->params);
-  self->params = NULL;
+  dt_free(self->params);
+  dt_free(self->default_params);
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+typedef struct dt_iop_finalscale_gui_data_t
+{ } dt_iop_finalscale_gui_data_t;
+
+dt_iop_finalscale_gui_data_t dummy;
+
+void gui_init(dt_iop_module_t *self)
+{
+  IOP_GUI_ALLOC(finalscale);
+  self->widget = gtk_label_new(NULL);
+  gtk_label_set_markup(GTK_LABEL(self->widget),_("This module is used to downscale images at export time. "
+                                                 "Moving it along the pipeline will have diffent effects on exported images. "
+                                                 "<a href='https://ansel.photos/en/doc/modules/processing-modules/finalscale/'>Learn more</a>"));
+  gtk_widget_set_halign(self->widget, GTK_ALIGN_START);
+  gtk_label_set_xalign (GTK_LABEL(self->widget), 0.0f);
+  gtk_label_set_line_wrap(GTK_LABEL(self->widget), TRUE);
+}
+
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

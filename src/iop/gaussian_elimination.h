@@ -1,17 +1,24 @@
 /*
     This file is part of darktable,
-    copyright (c) 2017 Heiko Bauke.
-
+    Copyright (C) 2017 Heiko Bauke.
+    Copyright (C) 2018-2020, 2025-2026 Aurélien PIERRE.
+    Copyright (C) 2019 luzpaz.
+    Copyright (C) 2020 Pascal Obry.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 Miloš Komarčević.
+    Copyright (C) 2023 Luca Zulberti.
+    Copyright (C) 2024 Alynx Zhou.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -99,6 +106,110 @@ static int gauss_solve(double *A, double *b, int n)
   int *p = malloc(n * sizeof(*p));
   int err_code = 1;
   if((err_code = gauss_make_triangular(A, p, n))) gauss_solve_triangular(A, p, b, n);
-  free(p);
+  dt_free(p);
   return err_code;
 }
+
+
+static inline int transpose_dot_matrix(double *const restrict A, // input
+                                       double *const restrict A_square, // output
+                                       const size_t m, const size_t n)
+{
+  // Construct the square symmetrical definite positive matrix A' A,
+
+  for(size_t i = 0; i < n; ++i)
+    for(size_t j = 0; j < n; ++j)
+    {
+      double sum = 0.0;
+      for(size_t k = 0; k < m; ++k)
+        sum += A[k * n + i] * A[k * n + j];
+
+      A_square[i * n + j] = sum;
+    }
+
+  return 0;
+}
+
+
+static inline int transpose_dot_vector(double *const restrict A, // input
+                                       double *const restrict y, // input
+                                       double *const restrict y_square, // output
+                                       const size_t m, const size_t n)
+{
+  // Construct the vector A' y
+  for(size_t i = 0; i < n; ++i)
+  {
+    double sum = 0.0;
+    for(size_t k = 0; k < m; ++k)
+      sum += A[k * n + i] * y[k];
+
+    y_square[i] = sum;
+  }
+
+  return 0;
+}
+
+
+static inline int pseudo_solve_gaussian(double *const restrict A,
+                                        double *const restrict y,
+                                        const size_t m, const size_t n, const int checks)
+{
+  // Solve the weighted linear problem w A'A x = w A' y with the over-constrained rectanguler matrix A
+  // of dimension m x n (m >= n) and w a vector of weights, by the least squares method
+  int err = 0;
+
+  if(m < n)
+  {
+    fprintf(stderr, "pseudo solve: cannot cast %zu \303\227 %zu matrix\n", m, n);
+    return 1;
+  }
+
+  double *const restrict A_square = dt_pixelpipe_cache_alloc_align_cache(n * n * sizeof(double), 0);
+  double *const restrict y_square = dt_pixelpipe_cache_alloc_align_cache(n * sizeof(double), 0);
+  
+  if(IS_NULL_PTR(y_square) || IS_NULL_PTR(A_square))
+  {
+    err = 1;
+    goto error;
+  }
+
+  #ifdef _OPENMP
+  #pragma omp parallel sections
+  #endif
+  {
+    #ifdef _OPENMP
+    #pragma omp section
+    #endif
+    {
+      // Prepare the least squares matrix = A' A
+      transpose_dot_matrix(A, A_square, m, n);
+    }
+
+    #ifdef _OPENMP
+    #pragma omp section
+    #endif
+    {
+      // Prepare the y square vector = A' y
+      transpose_dot_vector(A, y, y_square, m, n);
+    }
+  }
+
+  // Solve A' A x = A' y for x
+  if(gauss_solve(A_square, y_square, n) == 0)
+  {
+    err = 1;
+    goto error;
+  }
+  for(size_t k = 0; k < n; k++) y[k] = y_square[k];
+
+error:;
+  dt_pixelpipe_cache_free_align(y_square);
+  dt_pixelpipe_cache_free_align(A_square);
+
+  return err;
+}
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
+// vim: shiftwidth=2 expandtab tabstop=2 cindent
+// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

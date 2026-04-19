@@ -1,50 +1,104 @@
 /*
     This file is part of darktable,
-    copyright (c) 2010 henrik andersson,
-    copyright (c) 2011-2012 johannes hanika
-
+    Copyright (C) 2010-2011 Henrik Andersson.
+    Copyright (C) 2010-2012, 2014 johannes hanika.
+    Copyright (C) 2010-2016, 2019 Tobias Ellinghaus.
+    Copyright (C) 2012-2014, 2019-2022 Aldric Renaudin.
+    Copyright (C) 2012 Frédéric Grollier.
+    Copyright (C) 2012-2015, 2018-2022 Pascal Obry.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2012 Ulrich Pegelow.
+    Copyright (C) 2013 José Carlos García Sogo.
+    Copyright (C) 2013 Simon Spannagel.
+    Copyright (C) 2014-2016 Roman Lebedev.
+    Copyright (C) 2015 Jan Kundrát.
+    Copyright (C) 2018-2019 Edgardo Hoszowski.
+    Copyright (C) 2019 Alexander Blinne.
+    Copyright (C) 2019, 2022 Hanno Schwalm.
+    Copyright (C) 2019-2020 Heiko Bauke.
+    Copyright (C) 2019-2020 Philippe Weyland.
+    Copyright (C) 2020 Chris Elston.
+    Copyright (C) 2020-2021 Hubert Kowalski.
+    Copyright (C) 2020 JP Verrue.
+    Copyright (C) 2021 Ralf Brown.
+    Copyright (C) 2022-2023, 2025-2026 Aurélien PIERRE.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2023 Luca Zulberti.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
 #include "common/history.h"
+#include "common/collection.h"
 #include "common/darktable.h"
 #include "common/debug.h"
-#include "common/exif.h"
+#include "common/dtpthread.h"
+#include "common/history_snapshot.h"
 #include "common/image_cache.h"
 #include "common/imageio.h"
 #include "common/mipmap_cache.h"
 #include "common/tags.h"
-#include "common/utility.h"
-#include "common/collection.h"
-#include "common/history_snapshot.h"
 #include "common/undo.h"
+#include "common/utility.h"
 #include "control/control.h"
-#include "develop/develop.h"
 #include "develop/blend.h"
+#include "develop/dev_history.h"
+#include "develop/develop.h"
 #include "develop/masks.h"
+
+#define DT_IOP_ORDER_INFO (darktable.unmuted & DT_DEBUG_IOPORDER)
+
+static sqlite3_stmt *_history_check_module_exists_stmt = NULL;
+static sqlite3_stmt *_history_hash_set_mipmap_stmt = NULL;
+static sqlite3_stmt *_history_get_end_stmt = NULL;
+static sqlite3_stmt *_history_set_end_stmt = NULL;
+static sqlite3_stmt *_history_get_next_num_stmt = NULL;
+
+static sqlite3_stmt *_history_delete_history_stmt = NULL;
+static sqlite3_stmt *_history_delete_masks_stmt = NULL;
+static sqlite3_stmt *_history_shift_history_nums_stmt = NULL;
+static sqlite3_stmt *_history_select_history_stmt = NULL;
+static sqlite3_stmt *_history_select_num_stmt = NULL;
+static sqlite3_stmt *_history_insert_num_stmt = NULL;
+static sqlite3_stmt *_history_update_item_stmt = NULL;
+
+static sqlite3_stmt *_history_auto_presets_stmt = NULL;
+static sqlite3_stmt *_history_auto_presets_legacy_stmt = NULL;
+static sqlite3_stmt *_history_auto_ioporder_stmt = NULL;
+static dt_pthread_mutex_t _history_stmt_mutex;
+static gsize _history_stmt_mutex_inited = 0;
+
+static inline void _history_stmt_mutex_ensure(void)
+{
+  if(g_once_init_enter(&_history_stmt_mutex_inited))
+  {
+    dt_pthread_mutex_init(&_history_stmt_mutex, NULL);
+    g_once_init_leave(&_history_stmt_mutex_inited, 1);
+  }
+}
 
 void dt_history_item_free(gpointer data)
 {
   dt_history_item_t *item = (dt_history_item_t *)data;
-  g_free(item->op);
-  g_free(item->name);
+  dt_free(item->op);
+  dt_free(item->name);
   item->op = NULL;
   item->name = NULL;
-  g_free(item);
+  dt_free(item);
 }
 
-static void remove_preset_flag(const int imgid)
+static void _remove_preset_flag(const int32_t imgid)
 {
   dt_image_t *image = dt_image_cache_get(darktable.image_cache, imgid, 'w');
 
@@ -57,7 +111,7 @@ static void remove_preset_flag(const int imgid)
 
 void dt_history_delete_on_image_ext(int32_t imgid, gboolean undo)
 {
-  dt_undo_lt_history_t *hist = undo?dt_history_snapshot_item_init():NULL;
+  dt_undo_lt_history_t *hist = undo ? dt_history_snapshot_item_init() : NULL;
 
   if(undo)
   {
@@ -67,38 +121,56 @@ void dt_history_delete_on_image_ext(int32_t imgid, gboolean undo)
 
   sqlite3_stmt *stmt;
 
-  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), "DELETE FROM main.history WHERE imgid = ?1", -1,
-                              &stmt, NULL);
+  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                              "DELETE FROM main.history WHERE imgid = ?1",
+                              -1, &stmt, NULL);
   DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
   sqlite3_step(stmt);
   sqlite3_finalize(stmt);
 
-  DT_DEBUG_SQLITE3_PREPARE_V2(
-      dt_database_get(darktable.db),
-      "UPDATE main.images SET history_end = 0, iop_order_version = 0, aspect_ratio = 0.0 WHERE id = ?1", -1, &stmt,
-      NULL);
+  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                              "DELETE FROM main.module_order WHERE imgid = ?1",
+                              -1, &stmt, NULL);
   DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
   sqlite3_step(stmt);
   sqlite3_finalize(stmt);
 
-  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), "DELETE FROM main.masks_history WHERE imgid = ?1", -1, &stmt,
-                              NULL);
+  // clang-format off
+  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                              "UPDATE main.images"
+                              " SET history_end = 0, aspect_ratio = 0.0"
+                              " WHERE id = ?1",
+                              -1, &stmt, NULL);
+  // clang-format on
   DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
   sqlite3_step(stmt);
   sqlite3_finalize(stmt);
 
-  remove_preset_flag(imgid);
+  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                              "DELETE FROM main.masks_history WHERE imgid = ?1",
+                              -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+  sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
 
-  /* if current image in develop reload history */
-  if(dt_dev_is_current_image(darktable.develop, imgid)) dt_dev_reload_history_items(darktable.develop);
+  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                              "DELETE FROM main.history_hash WHERE imgid = ?1",
+                              -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+  sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+
+  _remove_preset_flag(imgid);
 
   /* make sure mipmaps are recomputed */
-  dt_mipmap_cache_remove(darktable.mipmap_cache, imgid);
-  dt_image_reset_final_size(imgid);
+  dt_mipmap_cache_remove(darktable.mipmap_cache, imgid, TRUE);
 
   /* remove darktable|style|* tags */
-  dt_tag_detach_by_string("darktable|style%", imgid);
-  dt_tag_detach_by_string("darktable|changed", imgid);
+  dt_tag_detach_by_string("darktable|style|%", imgid, FALSE, FALSE);
+  dt_tag_detach_by_string("darktable|changed", imgid, FALSE, FALSE);
+
+  // signal that the mipmap need to be updated
+  dt_thumbtable_refresh_thumbnail(darktable.gui->ui->thumbtable_lighttable, imgid, TRUE);
 
   if(undo)
   {
@@ -114,864 +186,610 @@ void dt_history_delete_on_image_ext(int32_t imgid, gboolean undo)
 void dt_history_delete_on_image(int32_t imgid)
 {
   dt_history_delete_on_image_ext(imgid, TRUE);
+  DT_DEBUG_CONTROL_SIGNAL_RAISE(darktable.signals, DT_SIGNAL_TAG_CHANGED);
 }
 
-void dt_history_delete_on_selection()
+char *dt_history_item_as_string(const char *name, gboolean enabled)
 {
-  sqlite3_stmt *stmt;
-
-  dt_undo_start_group(darktable.undo, DT_UNDO_LT_HISTORY);
-
-  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), "SELECT imgid FROM main.selected_images",
-                              -1, &stmt, NULL);
-  while(sqlite3_step(stmt) == SQLITE_ROW)
-  {
-    const int imgid = sqlite3_column_int(stmt, 0);
-    dt_undo_lt_history_t *hist = dt_history_snapshot_item_init();
-
-    hist->imgid = imgid;
-    dt_history_snapshot_undo_create(hist->imgid, &hist->before, &hist->before_history_end);
-
-    dt_history_delete_on_image_ext(imgid, FALSE);
-
-    dt_history_snapshot_undo_create(hist->imgid, &hist->after, &hist->after_history_end);
-    dt_undo_record(darktable.undo, NULL, DT_UNDO_LT_HISTORY, (dt_undo_data_t)hist,
-                   dt_history_snapshot_undo_pop, dt_history_snapshot_undo_lt_history_data_free);
-
-    /* update the aspect ratio if the current sorting is based on aspect ratio, otherwise the aspect ratio will be
-       recalculated when the mimpap will be recreated */
-    if (darktable.collection->params.sort == DT_COLLECTION_SORT_ASPECT_RATIO)
-      dt_image_set_aspect_ratio(imgid);
-  }
-  sqlite3_finalize(stmt);
-
-  dt_undo_end_group(darktable.undo);
+  return g_strconcat(enabled ? "\342\227\217" : "\342\227\213", "  ", name, NULL);
 }
 
-int dt_history_load_and_apply(const int imgid, gchar *filename, int history_only)
-{
-  dt_image_t *img = dt_image_cache_get(darktable.image_cache, imgid, 'w');
-  if(img)
-  {
-    dt_undo_lt_history_t *hist = dt_history_snapshot_item_init();
-    hist->imgid = imgid;
-    dt_history_snapshot_undo_create(hist->imgid, &hist->before, &hist->before_history_end);
-
-    if(dt_exif_xmp_read(img, filename, history_only)) return 1;
-
-    dt_history_snapshot_undo_create(hist->imgid, &hist->after, &hist->after_history_end);
-    dt_undo_start_group(darktable.undo, DT_UNDO_LT_HISTORY);
-    dt_undo_record(darktable.undo, NULL, DT_UNDO_LT_HISTORY, (dt_undo_data_t)hist,
-                   dt_history_snapshot_undo_pop, dt_history_snapshot_undo_lt_history_data_free);
-    dt_undo_end_group(darktable.undo);
-
-    /* if current image in develop reload history */
-    if(dt_dev_is_current_image(darktable.develop, imgid)) dt_dev_reload_history_items(darktable.develop);
-
-    dt_image_cache_write_release(darktable.image_cache, img, DT_IMAGE_CACHE_SAFE);
-    dt_mipmap_cache_remove(darktable.mipmap_cache, imgid);
-    dt_image_reset_final_size(imgid);
-  }
-  return 0;
-}
-
-int dt_history_load_and_apply_on_selection(gchar *filename)
-{
-  int res = 0;
-  sqlite3_stmt *stmt;
-  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), "SELECT imgid FROM main.selected_images",
-                              -1, &stmt, NULL);
-  dt_undo_start_group(darktable.undo, DT_UNDO_LT_HISTORY);
-  while(sqlite3_step(stmt) == SQLITE_ROW)
-  {
-    const int imgid = sqlite3_column_int(stmt, 0);
-    if(dt_history_load_and_apply(imgid, filename, 1)) res = 1;
-  }
-  dt_undo_end_group(darktable.undo);
-  sqlite3_finalize(stmt);
-  return res;
-}
-
-// returns the first history item with hist->module == module
-static dt_dev_history_item_t *_search_history_by_module(dt_develop_t *dev, dt_iop_module_t *module)
-{
-  dt_dev_history_item_t *hist_mod = NULL;
-  GList *history = g_list_first(dev->history);
-  while(history)
-  {
-    dt_dev_history_item_t *hist = (dt_dev_history_item_t *)(history->data);
-
-    if(hist->module == module)
-    {
-      hist_mod = hist;
-      break;
-    }
-    history = g_list_next(history);
-  }
-  return hist_mod;
-}
-
-// returns the first history item with corresponding module->op
-static dt_dev_history_item_t *_search_history_by_op(dt_develop_t *dev, dt_iop_module_t *module)
-{
-  dt_dev_history_item_t *hist_mod = NULL;
-  GList *history = g_list_first(dev->history);
-  while(history)
-  {
-    dt_dev_history_item_t *hist = (dt_dev_history_item_t *)(history->data);
-
-    if(strcmp(hist->module->op, module->op) == 0)
-    {
-      hist_mod = hist;
-      break;
-    }
-    history = g_list_next(history);
-  }
-  return hist_mod;
-}
-
-// returns the module on modules_list that is equal to module
-// used to check if module exists on the list
-static dt_iop_module_t *_search_list_iop_by_module(GList *modules_list, dt_iop_module_t *module)
-{
-  dt_iop_module_t *mod_ret = NULL;
-  GList *modules = g_list_first(modules_list);
-  while(modules)
-  {
-    dt_iop_module_t *mod = (dt_iop_module_t *)(modules->data);
-
-    if(mod == module)
-    {
-      mod_ret = mod;
-      break;
-    }
-    modules = g_list_next(modules);
-  }
-  return mod_ret;
-}
-
-// returns the first module on modules_list with operation = op_name
-static dt_iop_module_t *_search_list_iop_by_op(GList *modules_list, const char *op_name)
-{
-  dt_iop_module_t *mod_ret = NULL;
-  GList *modules = g_list_first(modules_list);
-  while(modules)
-  {
-    dt_iop_module_t *mod = (dt_iop_module_t *)(modules->data);
-
-    if(strcmp(mod->op, op_name) == 0)
-    {
-      mod_ret = mod;
-      break;
-    }
-    modules = g_list_next(modules);
-  }
-  return mod_ret;
-}
-
-// returns a new multi_priority number for op_name
-static int _get_new_iop_multi_priority(dt_develop_t *dev, const char *op_name)
-{
-  int multi_priority_new = -1;
-  GList *modules = g_list_first(dev->iop);
-  while(modules)
-  {
-    dt_iop_module_t *mod = (dt_iop_module_t *)(modules->data);
-
-    if(strcmp(mod->op, op_name) == 0)
-    {
-      multi_priority_new = MAX(multi_priority_new, mod->multi_priority);
-    }
-    modules = g_list_next(modules);
-  }
-  return (multi_priority_new + 1);
-}
-
-// fills used with formid, if it is a group it recurs and fill all sub-forms
-static void _fill_used_forms(GList *forms_list, int formid, int *used, int nb)
-{
-  // first, we search for the formid in used table
-  for(int i = 0; i < nb; i++)
-  {
-    if(used[i] == 0)
-    {
-      // we store the formid
-      used[i] = formid;
-      break;
-    }
-    if(used[i] == formid) break;
-  }
-
-  // if the form is a group, we iterate through the sub-forms
-  dt_masks_form_t *form = dt_masks_get_from_id_ext(forms_list, formid);
-  if(form && (form->type & DT_MASKS_GROUP))
-  {
-    GList *grpts = g_list_first(form->points);
-    while(grpts)
-    {
-      dt_masks_point_group_t *grpt = (dt_masks_point_group_t *)grpts->data;
-      _fill_used_forms(forms_list, grpt->formid, used, nb);
-      grpts = g_list_next(grpts);
-    }
-  }
-}
-
-// dev_src is used only to copy masks, if no mask will be copied it can be null
-int dt_history_merge_module_into_history(dt_develop_t *dev_dest, dt_develop_t *dev_src, dt_iop_module_t *mod_src, GList **_modules_used, const int append)
-{
-  int module_added = 1;
-  GList *modules_used = *_modules_used;
-  dt_iop_module_t *module = NULL;
-  dt_iop_module_t *mod_replace = NULL;
-
-  // one-instance modules always replace the existing one
-  if(mod_src->flags() & IOP_FLAGS_ONE_INSTANCE)
-  {
-    mod_replace = _search_list_iop_by_op(dev_dest->iop, mod_src->op);
-    if(mod_replace == NULL)
-    {
-      fprintf(stderr, "[dt_history_merge_module_into_history] can't find single instance module %s\n",
-              mod_src->op);
-      module_added = 0;
-    }
-  }
-
-  if(module_added && !append)
-  {
-    // we haven't found a module to replace
-    if(mod_replace == NULL)
-    {
-      // check if there's a module with the same (operation, multi_name) on dev->iop
-      GList *modules_dest = g_list_first(dev_dest->iop);
-      while(modules_dest)
-      {
-        dt_iop_module_t *mod_dest = (dt_iop_module_t *)(modules_dest->data);
-
-        if(strcmp(mod_src->op, mod_dest->op) == 0 && strcmp(mod_src->multi_name, mod_dest->multi_name) == 0)
-        {
-          // but only if it hasn't been used already
-          if(_search_list_iop_by_module(modules_used, mod_dest) == NULL)
-          {
-            // we will replace this module
-            modules_used = g_list_append(modules_used, mod_dest);
-            mod_replace = mod_dest;
-            break;
-          }
-        }
-        modules_dest = g_list_next(modules_dest);
-      }
-    }
-  }
-
-  if(module_added)
-  {
-    // we haven't found a module to replace, so we will create a new instance
-    if(mod_replace == NULL)
-    {
-      // but if there's an un-used instance on dev->iop we will use that
-      if(_search_history_by_op(dev_dest, mod_src) == NULL)
-      {
-        // there should be only one instance of this iop (since is un-used)
-        mod_replace = _search_list_iop_by_op(dev_dest->iop, mod_src->op);
-        if(mod_replace == NULL)
-        {
-          fprintf(stderr, "[dt_history_merge_module_into_history] can't find base instance module %s\n", mod_src->op);
-          module_added = 0;
-        }
-      }
-    }
-  }
-
-  if(module_added)
-  {
-    // if we are creating a new instance, create a new module
-    if(!mod_replace)
-    {
-      dt_iop_module_t *base = _search_list_iop_by_op(dev_dest->iop, mod_src->op);
-      module = (dt_iop_module_t *)calloc(1, sizeof(dt_iop_module_t));
-      if(dt_iop_load_module(module, base->so, dev_dest))
-      {
-        fprintf(stderr, "[dt_history_merge_module_into_history] can't load module %s\n", mod_src->op);
-        module_added = 0;
-      }
-      else
-      {
-        module->instance = mod_src->instance;
-        dt_iop_update_multi_priority(module, _get_new_iop_multi_priority(dev_dest, base->op));
-        module->iop_order = DBL_MAX;
-      }
-    }
-    else
-    {
-      module = mod_replace;
-    }
-
-    module->enabled = mod_src->enabled;
-    snprintf(module->multi_name, sizeof(module->multi_name), "%s", mod_src->multi_name);
-
-    memcpy(module->params, mod_src->params, module->params_size);
-    if(module->flags() & IOP_FLAGS_SUPPORTS_BLENDING)
-    {
-      memcpy(module->blend_params, mod_src->blend_params, sizeof(dt_develop_blend_params_t));
-      module->blend_params->mask_id = mod_src->blend_params->mask_id;
-    }
-  }
-
-  // we have the module, we will use the source module iop_order unless there's already
-  // a module with that order
-  if(module_added)
-  {
-    dt_iop_module_t *module_duplicate = NULL;
-    // check if there's a module with the same iop_order
-    GList *modules_dest = g_list_first(dev_dest->iop);
-    while(modules_dest)
-    {
-      dt_iop_module_t *mod = (dt_iop_module_t *)(modules_dest->data);
-
-      if(module_duplicate != NULL)
-      {
-        module_duplicate = mod;
-        break;
-      }
-      if(mod->iop_order == mod_src->iop_order && mod != module)
-      {
-        module_duplicate = mod;
-      }
-
-      modules_dest = g_list_next(modules_dest);
-    }
-
-    // we are good, just use the source iop_order
-    if(module_duplicate == NULL)
-    {
-      module->iop_order = mod_src->iop_order;
-    }
-    // if there's a conflict, add it after the offended module
-    else
-    {
-      module->iop_order = mod_src->iop_order + (module_duplicate->iop_order - mod_src->iop_order) / 2.0;
-    }
-
-    // do some checking...
-    if(mod_src->iop_order <= 0.0 || mod_src->iop_order == DBL_MAX)
-      fprintf(stderr, "[dt_history_merge_module_into_history] invalid source module %s %s(%f)(%i)\n",
-          mod_src->op, mod_src->multi_name, mod_src->iop_order, mod_src->multi_priority);
-    if(module_duplicate && (module_duplicate->iop_order <= 0.0 || module_duplicate->iop_order == DBL_MAX))
-      fprintf(stderr, "[dt_history_merge_module_into_history] invalid duplicate module module %s %s(%f)(%i)\n",
-          module_duplicate->op, module_duplicate->multi_name, module_duplicate->iop_order, module_duplicate->multi_priority);
-    if(module->iop_order <= 0.0 || module->iop_order == DBL_MAX)
-      fprintf(stderr, "[dt_history_merge_module_into_history] invalid iop_order for module %s %s(%f)(%i)\n",
-          module->op, module->multi_name, module->iop_order, module->multi_priority);
-
-    // if this is a new module just add it to the list
-    if(mod_replace == NULL)
-      dev_dest->iop = g_list_insert_sorted(dev_dest->iop, module, dt_sort_iop_by_order);
-    else
-      dev_dest->iop = g_list_sort(dev_dest->iop, dt_sort_iop_by_order);
-  }
-
-  // and we add it to history
-  if(module_added)
-  {
-    // copy masks
-    guint nbf = 0;
-    int *forms_used_replace = NULL;
-
-    if(dev_src)
-    {
-      // we will copy only used forms
-      // record the masks used by this module
-      if(mod_src->flags() & IOP_FLAGS_SUPPORTS_BLENDING && mod_src->blend_params->mask_id > 0)
-      {
-        nbf = g_list_length(dev_src->forms);
-        forms_used_replace = calloc(nbf, sizeof(int));
-
-        _fill_used_forms(dev_src->forms, mod_src->blend_params->mask_id, forms_used_replace, nbf);
-
-        // now copy masks
-        for(int i = 0; i < nbf && forms_used_replace[i] > 0; i++)
-        {
-          dt_masks_form_t *form = dt_masks_get_from_id_ext(dev_src->forms, forms_used_replace[i]);
-          if(form)
-          {
-            // check if the form already exists in dest image
-            // if so we'll remove it, so it is replaced
-            dt_masks_form_t *form_dest = dt_masks_get_from_id_ext(dev_dest->forms, forms_used_replace[i]);
-            if(form_dest)
-            {
-              dev_dest->forms = g_list_remove(dev_dest->forms, form_dest);
-              // and add it to allforms to cleanup
-              dev_dest->allforms = g_list_append(dev_dest->allforms, form_dest);
-            }
-
-            // and add it to dest image
-            dt_masks_form_t *form_new = dt_masks_dup_masks_form(form);
-            dev_dest->forms = g_list_append(dev_dest->forms, form_new);
-          }
-          else
-            fprintf(stderr, "[dt_history_merge_module_into_history] form %i not found in source image\n", forms_used_replace[i]);
-        }
-      }
-    }
-
-    if(nbf > 0 && forms_used_replace[0] > 0)
-      dt_dev_add_masks_history_item_ext(dev_dest, module, FALSE, TRUE);
-    else
-      dt_dev_add_history_item_ext(dev_dest, module, FALSE, TRUE);
-    dt_dev_pop_history_items_ext(dev_dest, dev_dest->history_end);
-
-    if(forms_used_replace) free(forms_used_replace);
-  }
-
-  *_modules_used = modules_used;
-
-  return module_added;
-}
-
-static int _history_copy_and_paste_on_image_merge(int32_t imgid, int32_t dest_imgid, GList *ops)
-{
-  GList *modules_used = NULL;
-
-  dt_develop_t _dev_src = { 0 };
-  dt_develop_t _dev_dest = { 0 };
-
-  dt_develop_t *dev_src = &_dev_src;
-  dt_develop_t *dev_dest = &_dev_dest;
-
-  // we will do the copy/paste on memory so we can deal with masks
-  dt_dev_init(dev_src, FALSE);
-  dt_dev_init(dev_dest, FALSE);
-
-  dev_src->iop = dt_iop_load_modules_ext(dev_src, TRUE);
-  dev_dest->iop = dt_iop_load_modules_ext(dev_dest, TRUE);
-
-  dt_dev_read_history_ext(dev_src, imgid, TRUE);
-  dt_dev_read_history_ext(dev_dest, dest_imgid, TRUE);
-
-  dt_ioppr_check_iop_order(dev_src, imgid, "_history_copy_and_paste_on_image_merge ");
-  dt_ioppr_check_iop_order(dev_dest, imgid, "_history_copy_and_paste_on_image_merge ");
-
-  dt_dev_pop_history_items_ext(dev_src, dev_src->history_end);
-  dt_dev_pop_history_items_ext(dev_dest, dev_dest->history_end);
-
-  dt_ioppr_check_iop_order(dev_src, imgid, "_history_copy_and_paste_on_image_merge 1");
-  dt_ioppr_check_iop_order(dev_dest, imgid, "_history_copy_and_paste_on_image_merge 1");
-
-  // the user have selected some history entries
-  if(ops)
-  {
-    // copy only selected history entries
-    GList *l = g_list_last(ops);
-    while(l)
-    {
-      unsigned int num = GPOINTER_TO_UINT(l->data);
-
-      dt_dev_history_item_t *hist = g_list_nth_data(dev_src->history, num);
-
-      if(hist)
-      {
-        // merge the entry
-        dt_history_merge_module_into_history(dev_dest, dev_src, hist->module, &modules_used, FALSE);
-      }
-
-      l = g_list_previous(l);
-    }
-  }
-  else
-  {
-    // we will copy all modules
-    GList *modules_src = g_list_first(dev_src->iop);
-    while(modules_src)
-    {
-      dt_iop_module_t *mod_src = (dt_iop_module_t *)(modules_src->data);
-
-      // but only if module is in history in source image
-      if(_search_history_by_module(dev_src, mod_src) != NULL)
-      {
-        // merge the module into dest image
-        dt_history_merge_module_into_history(dev_dest, dev_src, mod_src, &modules_used, FALSE);
-      }
-
-      modules_src = g_list_next(modules_src);
-    }
-  }
-
-  dt_ioppr_check_iop_order(dev_src, imgid, "_history_copy_and_paste_on_image_merge 2");
-  dt_ioppr_check_iop_order(dev_dest, imgid, "_history_copy_and_paste_on_image_merge 2");
-
-  // write history and forms to db
-  dt_dev_write_history_ext(dev_dest, dest_imgid);
-
-  dt_dev_cleanup(dev_src);
-  dt_dev_cleanup(dev_dest);
-
-  g_list_free(modules_used);
-
-  return 0;
-}
-
-static int _history_copy_and_paste_on_image_overwrite(int32_t imgid, int32_t dest_imgid, GList *ops)
-{
-  int ret_val = 0;
-  sqlite3_stmt *stmt;
-
-  // replace history stack
-  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), "DELETE FROM main.history WHERE imgid = ?1", -1,
-                              &stmt, NULL);
-  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, dest_imgid);
-  sqlite3_step(stmt);
-  sqlite3_finalize(stmt);
-
-  // and shapes
-  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), "DELETE FROM main.masks_history WHERE imgid = ?1", -1, &stmt,
-                              NULL);
-  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, dest_imgid);
-  sqlite3_step(stmt);
-  sqlite3_finalize(stmt);
-
-  DT_DEBUG_SQLITE3_PREPARE_V2(
-      dt_database_get(darktable.db),
-      "UPDATE main.images SET history_end = 0, iop_order_version = 0, aspect_ratio = 0.0 WHERE id = ?1", -1, &stmt,
-      NULL);
-  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, dest_imgid);
-  sqlite3_step(stmt);
-  sqlite3_finalize(stmt);
-
-  // the user wants an exact duplicate of the history, so just copy the db
-  if(!ops)
-  {
-    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
-                                "INSERT INTO main.history "
-                                "(imgid,num,module,operation,op_params,enabled,blendop_params, "
-                                "blendop_version,multi_priority,multi_name,iop_order) SELECT "
-                                "?1,num,module,operation,op_params,enabled,blendop_params, "
-                                "blendop_version,multi_priority,multi_name,iop_order "
-                                "FROM main.history WHERE imgid=?2 ORDER BY num",
-                                -1, &stmt, NULL);
-    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, dest_imgid);
-    DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, imgid);
-    sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-
-    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
-                                "INSERT INTO main.masks_history "
-                                "(imgid, num, formid, form, name, version, points, points_count, source) SELECT "
-                                "?1, num, formid, form, name, version, points, points_count, source "
-                                "FROM main.masks_history WHERE imgid = ?2",
-                                -1, &stmt, NULL);
-    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, dest_imgid);
-    DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, imgid);
-    sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-
-    int history_end = 0;
-    int iop_order_version = 0;
-    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
-                                "SELECT history_end, iop_order_version FROM main.images WHERE id = ?1",
-                                -1, &stmt, NULL);
-    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
-    if(sqlite3_step(stmt) == SQLITE_ROW)
-    {
-      if(sqlite3_column_type(stmt, 0) != SQLITE_NULL)
-        history_end = sqlite3_column_int(stmt, 0);
-      if(sqlite3_column_type(stmt, 1) != SQLITE_NULL)
-        iop_order_version = sqlite3_column_int(stmt, 1);
-    }
-    sqlite3_finalize(stmt);
-
-    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
-                                "UPDATE main.images SET history_end = ?2, iop_order_version = ?3 "
-                                " WHERE id = ?1",
-                                -1, &stmt, NULL);
-    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, dest_imgid);
-    DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, history_end);
-    DT_DEBUG_SQLITE3_BIND_INT(stmt, 3, iop_order_version);
-    sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-  }
-  else
-  {
-    // since the history and masks where deleted we can do a merge
-    ret_val = _history_copy_and_paste_on_image_merge(imgid, dest_imgid, ops);
-  }
-
-  return ret_val;
-}
-
-int dt_history_copy_and_paste_on_image(int32_t imgid, int32_t dest_imgid, gboolean merge, GList *ops)
-{
-  if(imgid == dest_imgid) return 1;
-
-  if(imgid == -1)
-  {
-    dt_control_log(_("you need to copy history from an image before you paste it onto another"));
-    return 1;
-  }
-
-  // be sure the current history is written before pasting some other history data
-  const dt_view_t *cv = dt_view_manager_get_current_view(darktable.view_manager);
-  if(cv->view((dt_view_t *)cv) == DT_VIEW_DARKROOM) dt_dev_write_history(darktable.develop);
-
-  dt_undo_lt_history_t *hist = dt_history_snapshot_item_init();
-  hist->imgid = dest_imgid;
-  dt_history_snapshot_undo_create(hist->imgid, &hist->before, &hist->before_history_end);
-
-  int ret_val = 0;
-  if(merge)
-    ret_val = _history_copy_and_paste_on_image_merge(imgid, dest_imgid, ops);
-  else
-    ret_val = _history_copy_and_paste_on_image_overwrite(imgid, dest_imgid, ops);
-
-  dt_history_snapshot_undo_create(hist->imgid, &hist->after, &hist->after_history_end);
-  dt_undo_start_group(darktable.undo, DT_UNDO_LT_HISTORY);
-  dt_undo_record(darktable.undo, NULL, DT_UNDO_LT_HISTORY, (dt_undo_data_t)hist,
-                 dt_history_snapshot_undo_pop, dt_history_snapshot_undo_lt_history_data_free);
-  dt_undo_end_group(darktable.undo);
-
-  /* attach changed tag reflecting actual change */
-  guint tagid = 0;
-  dt_tag_new("darktable|changed", &tagid);
-  dt_tag_attach(tagid, dest_imgid);
-
-  /* if current image in develop reload history */
-  if(dt_dev_is_current_image(darktable.develop, dest_imgid))
-  {
-    dt_dev_reload_history_items(darktable.develop);
-    dt_dev_modulegroups_set(darktable.develop, dt_dev_modulegroups_get(darktable.develop));
-  }
-
-  /* update xmp file */
-  dt_image_synch_xmp(dest_imgid);
-
-  dt_mipmap_cache_remove(darktable.mipmap_cache, dest_imgid);
-  dt_image_reset_final_size(imgid);
-
-  /* update the aspect ratio. recompute only if really needed for performance reasons */
-  if(darktable.collection->params.sort == DT_COLLECTION_SORT_ASPECT_RATIO)
-    dt_image_set_aspect_ratio(dest_imgid);
-  else
-    dt_image_reset_aspect_ratio(dest_imgid);
-
-  return ret_val;
-}
-
-GList *dt_history_get_items(int32_t imgid, gboolean enabled)
+GList *dt_history_get_items(const int32_t imgid, gboolean enabled)
 {
   GList *result = NULL;
   sqlite3_stmt *stmt;
 
+  // clang-format off
   DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
-                              "SELECT num, operation, enabled, multi_name FROM main.history WHERE imgid=?1 AND "
-                              "num IN (SELECT MAX(num) FROM main.history hst2 WHERE hst2.imgid=?1 AND "
-                              "hst2.operation=main.history.operation GROUP BY multi_priority) "
-                              "ORDER BY num DESC",
+                              "SELECT num, operation, enabled, multi_name"
+                              " FROM main.history"
+                              " WHERE imgid=?1"
+                              "   AND num IN (SELECT MAX(num)"
+                              "               FROM main.history hst2"
+                              "               WHERE hst2.imgid=?1"
+                              "                 AND hst2.operation=main.history.operation"
+                              "               GROUP BY multi_priority)"
+                              "   AND enabled in (1, ?2)"
+                              " ORDER BY num DESC",
                               -1, &stmt, NULL);
+  // clang-format on
   DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, enabled ? 1 : 0);
+
   while(sqlite3_step(stmt) == SQLITE_ROW)
   {
     if(strcmp((const char*)sqlite3_column_text(stmt, 1), "mask_manager") == 0) continue;
 
     char name[512] = { 0 };
-    const int is_active = sqlite3_column_int(stmt, 2);
+    dt_history_item_t *item = g_malloc(sizeof(dt_history_item_t));
+    const char *op = (char *)sqlite3_column_text(stmt, 1);
+    item->num = sqlite3_column_int(stmt, 0);
+    item->enabled = sqlite3_column_int(stmt, 2);
 
-    if(enabled == FALSE || is_active)
-    {
-      dt_history_item_t *item = g_malloc(sizeof(dt_history_item_t));
-      item->num = sqlite3_column_int(stmt, 0);
-      char *mname = NULL;
-      mname = g_strdup((gchar *)sqlite3_column_text(stmt, 3));
-      if(enabled)
-      {
-        if(strcmp(mname, "0") == 0)
-          g_snprintf(name, sizeof(name), "%s",
-                     dt_iop_get_localized_name((char *)sqlite3_column_text(stmt, 1)));
-        else
-          g_snprintf(name, sizeof(name), "%s %s",
-                     dt_iop_get_localized_name((char *)sqlite3_column_text(stmt, 1)),
-                     (char *)sqlite3_column_text(stmt, 3));
-      }
-      else
-      {
-        if(strcmp(mname, "0") == 0)
-          g_snprintf(name, sizeof(name), "%s (%s)",
-                     dt_iop_get_localized_name((char *)sqlite3_column_text(stmt, 1)),
-                     (is_active != 0) ? _("on") : _("off"));
-        g_snprintf(name, sizeof(name), "%s %s (%s)",
-                   dt_iop_get_localized_name((char *)sqlite3_column_text(stmt, 1)),
-                   (char *)sqlite3_column_text(stmt, 3), (is_active != 0) ? _("on") : _("off"));
-      }
-      item->name = g_strdup(name);
-      item->op = g_strdup((gchar *)sqlite3_column_text(stmt, 1));
-      result = g_list_append(result, item);
+    char *mname = g_strdup((gchar *)sqlite3_column_text(stmt, 3));
 
-      g_free(mname);
-    }
+    if(strcmp(mname, "0") == 0)
+      g_snprintf(name, sizeof(name), "%s", dt_iop_get_localized_name(op));
+    else
+      g_snprintf(name, sizeof(name), "%s %s",
+                 dt_iop_get_localized_name(op),
+                 (char *)sqlite3_column_text(stmt, 3));
+    item->name = g_strdup(name);
+    item->op = g_strdup(op);
+    result = g_list_prepend(result, item);
+
+    dt_free(mname);
   }
   sqlite3_finalize(stmt);
-  return result;
+  return g_list_reverse(result);   // list was built in reverse order, so un-reverse it
 }
 
-char *dt_history_get_items_as_string(int32_t imgid)
+char *dt_history_get_items_as_string(const int32_t imgid)
 {
   GList *items = NULL;
-  const char *onoff[2] = { _("off"), _("on") };
   sqlite3_stmt *stmt;
+  // clang-format off
   DT_DEBUG_SQLITE3_PREPARE_V2(
       dt_database_get(darktable.db),
-      "SELECT operation, enabled, multi_name FROM main.history WHERE imgid=?1 ORDER BY num DESC", -1, &stmt, NULL);
+      "SELECT operation, enabled, multi_name"
+      " FROM main.history"
+      " WHERE imgid=?1 ORDER BY num DESC", -1, &stmt, NULL);
+  // clang-format on
   DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
 
   // collect all the entries in the history from the db
   while(sqlite3_step(stmt) == SQLITE_ROW)
   {
-    char *name = NULL, *multi_name = NULL;
+    char *multi_name = NULL;
     const char *mn = (char *)sqlite3_column_text(stmt, 2);
+
     if(mn && *mn && g_strcmp0(mn, " ") != 0 && g_strcmp0(mn, "0") != 0)
       multi_name = g_strconcat(" ", sqlite3_column_text(stmt, 2), NULL);
-    name = g_strconcat(dt_iop_get_localized_name((char *)sqlite3_column_text(stmt, 0)),
-                       multi_name ? multi_name : "", " (",
-                       (sqlite3_column_int(stmt, 1) == 0) ? onoff[0] : onoff[1], ")", NULL);
-    items = g_list_append(items, name);
-    g_free(multi_name);
+
+    char *iname = dt_history_item_as_string
+      (dt_iop_get_localized_name((char *)sqlite3_column_text(stmt, 0)),
+       sqlite3_column_int(stmt, 1));
+
+    char *name = g_strconcat(iname, multi_name ? multi_name : "", NULL);
+    char *clean_name = delete_underscore(name);
+    items = g_list_prepend(items, clean_name);
+
+    dt_free(iname);
+    dt_free(name);
+    dt_free(multi_name);
   }
   sqlite3_finalize(stmt);
+  items = g_list_reverse(items); // list was built in reverse order, so un-reverse it
   char *result = dt_util_glist_to_str("\n", items);
-  g_list_free_full(items, g_free);
+  g_list_free_full(items, dt_free_gpointer);
+  items = NULL;
   return result;
 }
 
-int dt_history_copy_and_paste_on_selection(int32_t imgid, gboolean merge, GList *ops)
+gboolean dt_history_check_module_exists(int32_t imgid, const char *operation, gboolean enabled)
 {
-  if(imgid < 0) return 1;
+  gboolean result = FALSE;
+  _history_stmt_mutex_ensure();
+  dt_pthread_mutex_lock(&_history_stmt_mutex);
+  if(!_history_check_module_exists_stmt)
+  {
+    // clang-format off
+    DT_DEBUG_SQLITE3_PREPARE_V2(
+      dt_database_get(darktable.db),
+      "SELECT imgid"
+      " FROM main.history"
+      " WHERE imgid= ?1 AND operation = ?2",
+      -1, &_history_check_module_exists_stmt, NULL);
+    // clang-format on
+  }
+  sqlite3_stmt *stmt = _history_check_module_exists_stmt;
+  sqlite3_reset(stmt);
+  sqlite3_clear_bindings(stmt);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 2, operation, -1, SQLITE_TRANSIENT);
+  if (sqlite3_step(stmt) == SQLITE_ROW) result = TRUE;
+  dt_pthread_mutex_unlock(&_history_stmt_mutex);
 
-  int res = 0;
-  sqlite3_stmt *stmt;
-  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
-                              "SELECT imgid FROM main.selected_images WHERE imgid != ?1", -1, &stmt, NULL);
+  return result;
+}
+
+void dt_history_cleanup(void)
+{
+  _history_stmt_mutex_ensure();
+  dt_pthread_mutex_lock(&_history_stmt_mutex);
+  if(_history_hash_set_mipmap_stmt)
+  {
+    sqlite3_finalize(_history_hash_set_mipmap_stmt);
+    _history_hash_set_mipmap_stmt = NULL;
+  }
+  if(_history_check_module_exists_stmt)
+  {
+    sqlite3_finalize(_history_check_module_exists_stmt);
+    _history_check_module_exists_stmt = NULL;
+  }
+  if(_history_get_end_stmt)
+  {
+    sqlite3_finalize(_history_get_end_stmt);
+    _history_get_end_stmt = NULL;
+  }
+  if(_history_set_end_stmt)
+  {
+    sqlite3_finalize(_history_set_end_stmt);
+    _history_set_end_stmt = NULL;
+  }
+  if(_history_get_next_num_stmt)
+  {
+    sqlite3_finalize(_history_get_next_num_stmt);
+    _history_get_next_num_stmt = NULL;
+  }
+  if(_history_delete_history_stmt)
+  {
+    sqlite3_finalize(_history_delete_history_stmt);
+    _history_delete_history_stmt = NULL;
+  }
+  if(_history_delete_masks_stmt)
+  {
+    sqlite3_finalize(_history_delete_masks_stmt);
+    _history_delete_masks_stmt = NULL;
+  }
+  if(_history_shift_history_nums_stmt)
+  {
+    sqlite3_finalize(_history_shift_history_nums_stmt);
+    _history_shift_history_nums_stmt = NULL;
+  }
+  if(_history_select_history_stmt)
+  {
+    sqlite3_finalize(_history_select_history_stmt);
+    _history_select_history_stmt = NULL;
+  }
+  if(_history_select_num_stmt)
+  {
+    sqlite3_finalize(_history_select_num_stmt);
+    _history_select_num_stmt = NULL;
+  }
+  if(_history_insert_num_stmt)
+  {
+    sqlite3_finalize(_history_insert_num_stmt);
+    _history_insert_num_stmt = NULL;
+  }
+  if(_history_update_item_stmt)
+  {
+    sqlite3_finalize(_history_update_item_stmt);
+    _history_update_item_stmt = NULL;
+  }
+  if(_history_auto_presets_stmt)
+  {
+    sqlite3_finalize(_history_auto_presets_stmt);
+    _history_auto_presets_stmt = NULL;
+  }
+  if(_history_auto_presets_legacy_stmt)
+  {
+    sqlite3_finalize(_history_auto_presets_legacy_stmt);
+    _history_auto_presets_legacy_stmt = NULL;
+  }
+  if(_history_auto_ioporder_stmt)
+  {
+    sqlite3_finalize(_history_auto_ioporder_stmt);
+    _history_auto_ioporder_stmt = NULL;
+  }
+  dt_pthread_mutex_unlock(&_history_stmt_mutex);
+}
+
+int32_t dt_history_get_end(const int32_t imgid)
+{
+  if(imgid <= 0) return 0;
+
+  int32_t end = 0;
+  _history_stmt_mutex_ensure();
+  dt_pthread_mutex_lock(&_history_stmt_mutex);
+  if(!_history_get_end_stmt)
+  {
+    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                                "SELECT history_end FROM main.images WHERE id=?1", -1,
+                                &_history_get_end_stmt, NULL);
+  }
+  sqlite3_stmt *stmt = _history_get_end_stmt;
+  sqlite3_reset(stmt);
+  sqlite3_clear_bindings(stmt);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+  if(sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_type(stmt, 0) != SQLITE_NULL)
+    end = sqlite3_column_int(stmt, 0);
+  dt_pthread_mutex_unlock(&_history_stmt_mutex);
+
+  return end;
+}
+
+gboolean dt_history_set_end(const int32_t imgid, const int32_t history_end)
+{
+  if(imgid <= 0) return FALSE;
+
+  _history_stmt_mutex_ensure();
+  dt_pthread_mutex_lock(&_history_stmt_mutex);
+  if(!_history_set_end_stmt)
+  {
+    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                                "UPDATE main.images SET history_end = ?1 WHERE id = ?2", -1,
+                                &_history_set_end_stmt, NULL);
+  }
+  sqlite3_stmt *stmt = _history_set_end_stmt;
+  sqlite3_reset(stmt);
+  sqlite3_clear_bindings(stmt);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, history_end);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, imgid);
+  const gboolean ok = (sqlite3_step(stmt) == SQLITE_DONE);
+  dt_pthread_mutex_unlock(&_history_stmt_mutex);
+  return ok;
+}
+
+int32_t dt_history_db_get_next_history_num(const int32_t imgid)
+{
+  if(imgid <= 0) return 0;
+
+  int32_t next_num = 0;
+  _history_stmt_mutex_ensure();
+  dt_pthread_mutex_lock(&_history_stmt_mutex);
+  if(!_history_get_next_num_stmt)
+  {
+    // clang-format off
+    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                                "SELECT IFNULL(MAX(num)+1, 0) FROM main.history"
+                                " WHERE imgid = ?1",
+                                -1, &_history_get_next_num_stmt, NULL);
+    // clang-format on
+  }
+  sqlite3_stmt *stmt = _history_get_next_num_stmt;
+  sqlite3_reset(stmt);
+  sqlite3_clear_bindings(stmt);
   DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
   if(sqlite3_step(stmt) == SQLITE_ROW)
-  {
-    dt_undo_start_group(darktable.undo, DT_UNDO_LT_HISTORY);
-    do
-    {
-      /* get imgid of selected image */
-      int32_t dest_imgid = sqlite3_column_int(stmt, 0);
-
-      /* paste history stack onto image id */
-      dt_history_copy_and_paste_on_image(imgid, dest_imgid, merge, ops);
-
-    } while(sqlite3_step(stmt) == SQLITE_ROW);
-    dt_undo_end_group(darktable.undo);
-  }
-  else
-    res = 1;
-
-  sqlite3_finalize(stmt);
-  return res;
+    next_num = sqlite3_column_int(stmt, 0);
+  dt_pthread_mutex_unlock(&_history_stmt_mutex);
+  return next_num;
 }
 
-void dt_history_compress_on_image(int32_t imgid)
+gboolean dt_history_db_delete_history(const int32_t imgid)
 {
-  // make sure the right history is in there:
-  dt_dev_write_history(darktable.develop);
+  if(imgid <= 0) return FALSE;
 
-  // compress history and remove disabled modules - adapted from libs/history.c
-  sqlite3_stmt *stmt_local;
-  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
-                              "DELETE FROM main.history WHERE imgid = ?1 AND num "
-                              "NOT IN (SELECT MAX(num) FROM main.history WHERE "
-                              "imgid = ?1 AND enabled = 1 GROUP BY operation, "
-                              "multi_priority)",
-                              -1, &stmt_local, NULL);
-  DT_DEBUG_SQLITE3_BIND_INT(stmt_local, 1, imgid);
-  sqlite3_step(stmt_local);
-  sqlite3_finalize(stmt_local);
-
-  // delete all mask_manager entries - copied from libs/history.c
-  int masks_count = 0;
-  char op_mask_manager[20] = { 0 };
-  g_strlcpy(op_mask_manager, "mask_manager", sizeof(op_mask_manager));
-
-  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
-                              "DELETE FROM main.history WHERE imgid = ?1 AND operation = ?2", -1, &stmt_local,
-                              NULL);
-  DT_DEBUG_SQLITE3_BIND_INT(stmt_local, 1, imgid);
-  DT_DEBUG_SQLITE3_BIND_TEXT(stmt_local, 2, op_mask_manager, -1, SQLITE_TRANSIENT);
-  sqlite3_step(stmt_local);
-  sqlite3_finalize(stmt_local);
-
-  // if there's masks create a mask manage entry
-  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
-                              "SELECT COUNT(*) FROM main.masks_history WHERE imgid = ?1", -1, &stmt_local, NULL);
-  DT_DEBUG_SQLITE3_BIND_INT(stmt_local, 1, imgid);
-  if(sqlite3_step(stmt_local) == SQLITE_ROW) masks_count = sqlite3_column_int(stmt_local, 0);
-  sqlite3_finalize(stmt_local);
-
-  if(masks_count > 0)
-  {
-    // set the masks history as first entry
+  _history_stmt_mutex_ensure();
+  dt_pthread_mutex_lock(&_history_stmt_mutex);
+  if(!_history_delete_history_stmt)
     DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
-                                "UPDATE main.masks_history SET num = 0 WHERE imgid = ?1", -1, &stmt_local, NULL);
-    DT_DEBUG_SQLITE3_BIND_INT(stmt_local, 1, imgid);
-    sqlite3_step(stmt_local);
-    sqlite3_finalize(stmt_local);
-
-    // make room for mask manager history entry
-    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
-                                "UPDATE main.history SET num=num+1 WHERE imgid = ?1", -1, &stmt_local, NULL);
-    DT_DEBUG_SQLITE3_BIND_INT(stmt_local, 1, imgid);
-    sqlite3_step(stmt_local);
-    sqlite3_finalize(stmt_local);
-
-    // update history end
-    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
-                                "UPDATE main.images SET history_end = history_end+1 WHERE id = ?1", -1,
-                                &stmt_local, NULL);
-    DT_DEBUG_SQLITE3_BIND_INT(stmt_local, 1, imgid);
-    sqlite3_step(stmt_local);
-    sqlite3_finalize(stmt_local);
-
-    const double iop_order = dt_ioppr_get_iop_order(darktable.develop->iop_order_list, op_mask_manager);
-
-    // create a mask manager entry in history as first entry
-    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
-                                "INSERT INTO main.history (imgid, num, operation, op_params, module, enabled, "
-                                "blendop_params, blendop_version, multi_priority, multi_name, iop_order) "
-                                "VALUES(?1, 0, ?2, NULL, 1, 0, NULL, 0, 0, '', ?3)",
-                                -1, &stmt_local, NULL);
-    DT_DEBUG_SQLITE3_BIND_INT(stmt_local, 1, imgid);
-    DT_DEBUG_SQLITE3_BIND_TEXT(stmt_local, 2, op_mask_manager, -1, SQLITE_TRANSIENT);
-    DT_DEBUG_SQLITE3_BIND_DOUBLE(stmt_local, 3, iop_order);
-    sqlite3_step(stmt_local);
-    sqlite3_finalize(stmt_local);
-  }
-
-  /* if current image in develop reload history */
-  if(dt_dev_is_current_image(darktable.develop, imgid))
-  {
-    dt_dev_reload_history_items(darktable.develop);
-    dt_dev_write_history(darktable.develop);
-    dt_dev_modulegroups_set(darktable.develop, dt_dev_modulegroups_get(darktable.develop));
-  }
-
-  // Update XMP files
-  dt_image_synch_xmp(imgid);
+                                "DELETE FROM main.history WHERE imgid = ?1", -1,
+                                &_history_delete_history_stmt, NULL);
+  sqlite3_stmt *stmt = _history_delete_history_stmt;
+  sqlite3_reset(stmt);
+  sqlite3_clear_bindings(stmt);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+  const gboolean ok = (sqlite3_step(stmt) == SQLITE_DONE);
+  dt_pthread_mutex_unlock(&_history_stmt_mutex);
+  return ok;
 }
 
-void dt_history_compress_on_selection()
+gboolean dt_history_db_delete_masks_history(const int32_t imgid)
 {
-  // Get the list of selected images
-  sqlite3_stmt *stmt;
-  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), "SELECT imgid FROM main.selected_images", -1, &stmt,
-                              NULL);
+  if(imgid <= 0) return FALSE;
+
+  _history_stmt_mutex_ensure();
+  dt_pthread_mutex_lock(&_history_stmt_mutex);
+  if(!_history_delete_masks_stmt)
+    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                                "DELETE FROM main.masks_history WHERE imgid = ?1", -1,
+                                &_history_delete_masks_stmt, NULL);
+  sqlite3_stmt *stmt = _history_delete_masks_stmt;
+  sqlite3_reset(stmt);
+  sqlite3_clear_bindings(stmt);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+  const gboolean ok = (sqlite3_step(stmt) == SQLITE_DONE);
+  dt_pthread_mutex_unlock(&_history_stmt_mutex);
+  return ok;
+}
+
+gboolean dt_history_db_shift_history_nums(const int32_t imgid, const int delta)
+{
+  if(imgid <= 0 || delta == 0) return TRUE;
+
+  _history_stmt_mutex_ensure();
+  dt_pthread_mutex_lock(&_history_stmt_mutex);
+  if(!_history_shift_history_nums_stmt)
+  {
+    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                                "UPDATE main.history SET num = num + ?2 WHERE imgid = ?1", -1,
+                                &_history_shift_history_nums_stmt, NULL);
+  }
+  sqlite3_stmt *stmt = _history_shift_history_nums_stmt;
+  sqlite3_reset(stmt);
+  sqlite3_clear_bindings(stmt);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, delta);
+  const gboolean ok = (sqlite3_step(stmt) == SQLITE_DONE);
+  dt_pthread_mutex_unlock(&_history_stmt_mutex);
+  return ok;
+}
+
+gboolean dt_history_db_delete_dev_history(const int32_t imgid)
+{
+  if(imgid <= 0) return FALSE;
+  gboolean ok = TRUE;
+  ok &= dt_history_db_delete_history(imgid);
+  ok &= dt_history_db_delete_masks_history(imgid);
+  return ok;
+}
+
+gboolean dt_history_db_write_history_item(const int32_t imgid, const int num, const char *operation, const void *op_params,
+                                         const int op_params_size, const int module_version, const gboolean enabled,
+                                         const void *blendop_params, const int blendop_params_size,
+                                         const int blendop_version, const int multi_priority, const char *multi_name)
+{
+  if(imgid <= 0 || num < 0 || IS_NULL_PTR(operation)) return FALSE;
+
+  gboolean ok = TRUE;
+
+  _history_stmt_mutex_ensure();
+  dt_pthread_mutex_lock(&_history_stmt_mutex);
+
+  if(!_history_select_num_stmt)
+    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                                "SELECT num FROM main.history WHERE imgid = ?1 AND num = ?2", -1,
+                                &_history_select_num_stmt, NULL);
+  sqlite3_stmt *stmt = _history_select_num_stmt;
+  sqlite3_reset(stmt);
+  sqlite3_clear_bindings(stmt);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, num);
+  if(sqlite3_step(stmt) != SQLITE_ROW)
+  {
+    if(!_history_insert_num_stmt)
+      DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                                  "INSERT INTO main.history (imgid, num) VALUES (?1, ?2)", -1,
+                                  &_history_insert_num_stmt, NULL);
+    stmt = _history_insert_num_stmt;
+    sqlite3_reset(stmt);
+    sqlite3_clear_bindings(stmt);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, num);
+    ok &= (sqlite3_step(stmt) == SQLITE_DONE);
+  }
+
+  if(!_history_update_item_stmt)
+    // clang-format off
+    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                                "UPDATE main.history"
+                                " SET operation = ?1, op_params = ?2, module = ?3, enabled = ?4, "
+                                "     blendop_params = ?7, blendop_version = ?8, multi_priority = ?9, multi_name = ?10"
+                                " WHERE imgid = ?5 AND num = ?6",
+                                -1, &_history_update_item_stmt, NULL);
+    // clang-format on
+  stmt = _history_update_item_stmt;
+  sqlite3_reset(stmt);
+  sqlite3_clear_bindings(stmt);
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 1, operation, -1, SQLITE_TRANSIENT);
+  DT_DEBUG_SQLITE3_BIND_BLOB(stmt, 2, op_params, op_params_size, SQLITE_TRANSIENT);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 3, module_version);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 4, enabled);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 5, imgid);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 6, num);
+  DT_DEBUG_SQLITE3_BIND_BLOB(stmt, 7, blendop_params, blendop_params_size, SQLITE_TRANSIENT);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 8, blendop_version);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 9, multi_priority);
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 10, multi_name ? multi_name : "", -1, SQLITE_TRANSIENT);
+  ok &= (sqlite3_step(stmt) == SQLITE_DONE);
+
+  dt_pthread_mutex_unlock(&_history_stmt_mutex);
+  return ok;
+}
+
+void dt_history_db_foreach_history_row(const int32_t imgid, dt_history_db_row_cb cb, void *user_data)
+{
+  if(imgid <= 0 || IS_NULL_PTR(cb)) return;
+
+  _history_stmt_mutex_ensure();
+  dt_pthread_mutex_lock(&_history_stmt_mutex);
+  if(!_history_select_history_stmt)
+  {
+    // clang-format off
+    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                                "SELECT imgid, num, module, operation,"
+                                "       op_params, enabled, blendop_params,"
+                                "       blendop_version, multi_priority, multi_name"
+                                " FROM main.history"
+                                " WHERE imgid = ?1"
+                                " ORDER BY num",
+                                -1, &_history_select_history_stmt, NULL);
+    // clang-format on
+  }
+
+  sqlite3_stmt *stmt = _history_select_history_stmt;
+  sqlite3_reset(stmt);
+  sqlite3_clear_bindings(stmt);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
 
   while(sqlite3_step(stmt) == SQLITE_ROW)
   {
-    dt_history_compress_on_image(sqlite3_column_int(stmt, 0));
+    const int32_t id = sqlite3_column_int(stmt, 0);
+    const int num = sqlite3_column_int(stmt, 1);
+    const int modversion = sqlite3_column_int(stmt, 2);
+    const char *operation = (const char *)sqlite3_column_text(stmt, 3);
+    const void *module_params = sqlite3_column_blob(stmt, 4);
+    const gboolean enabled = sqlite3_column_int(stmt, 5) != 0; // ensure casting to gboolean
+    const void *blendop_params = sqlite3_column_blob(stmt, 6);
+    const int blendop_version = sqlite3_column_int(stmt, 7);
+    const int multi_priority = sqlite3_column_int(stmt, 8);
+    const char *multi_name = (const char *)sqlite3_column_text(stmt, 9);
+    const int param_length = sqlite3_column_bytes(stmt, 4);
+    const int bl_length = sqlite3_column_bytes(stmt, 6);
+
+    cb(user_data, id, num, modversion, operation, module_params, param_length, enabled,
+       blendop_params, bl_length, blendop_version, multi_priority, multi_name, "");
   }
-  sqlite3_finalize(stmt);
+
+  dt_pthread_mutex_unlock(&_history_stmt_mutex);
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+void dt_history_db_foreach_auto_preset_row(const int32_t imgid, const dt_image_t *image, const char *workflow_preset,
+                                          const int iformat, const int excluded, dt_history_db_row_cb cb, void *user_data)
+{
+  if(imgid <= 0 || IS_NULL_PTR(image) || !workflow_preset || IS_NULL_PTR(cb)) return;
+
+  _history_stmt_mutex_ensure();
+  dt_pthread_mutex_lock(&_history_stmt_mutex);
+
+  const gboolean use_modern_presets = (image->flags & DT_IMAGE_NO_LEGACY_PRESETS);
+  sqlite3_stmt **stmt_ptr = use_modern_presets ? &_history_auto_presets_stmt : &_history_auto_presets_legacy_stmt;
+  if(!*stmt_ptr)
+  {
+    const char *table = use_modern_presets ? "data.presets" : "main.legacy_presets";
+
+    // clang-format off
+    char *query = g_strdup_printf(
+      " SELECT ?1, 0, op_version, operation, op_params,"
+      "       enabled, blendop_params, blendop_version, multi_priority, multi_name, name"
+      " FROM %s"
+      " WHERE ( (autoapply=1"
+      "          AND ((?2 LIKE model AND ?3 LIKE maker) OR (?4 LIKE model AND ?5 LIKE maker))"
+      "          AND ?6 LIKE lens AND ?7 BETWEEN iso_min AND iso_max"
+      "          AND ?8 BETWEEN exposure_min AND exposure_max"
+      "          AND ?9 BETWEEN aperture_min AND aperture_max"
+      "          AND ?10 BETWEEN focal_length_min AND focal_length_max"
+      "          AND (format = 0 OR (format & ?11 != 0 AND ~format & ?12 != 0)))"
+      "        OR (name = ?13))"
+      "   AND operation NOT IN"
+      "        ('ioporder', 'metadata', 'modulegroups', 'export', 'tagging', 'collect', 'basecurve')"
+      " ORDER BY writeprotect DESC, LENGTH(model), LENGTH(maker), LENGTH(lens)",
+      table);
+    // clang-format on
+
+    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), query, -1, stmt_ptr, NULL);
+    dt_free(query);
+  }
+
+  sqlite3_stmt *stmt = *stmt_ptr;
+  sqlite3_reset(stmt);
+  sqlite3_clear_bindings(stmt);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 2, image->exif_model, -1, SQLITE_TRANSIENT);
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 3, image->exif_maker, -1, SQLITE_TRANSIENT);
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 4, image->camera_alias, -1, SQLITE_TRANSIENT);
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 5, image->camera_maker, -1, SQLITE_TRANSIENT);
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 6, image->exif_lens, -1, SQLITE_TRANSIENT);
+  DT_DEBUG_SQLITE3_BIND_DOUBLE(stmt, 7, fmaxf(0.0f, fminf(FLT_MAX, image->exif_iso)));
+  DT_DEBUG_SQLITE3_BIND_DOUBLE(stmt, 8, fmaxf(0.0f, fminf(1000000, image->exif_exposure)));
+  DT_DEBUG_SQLITE3_BIND_DOUBLE(stmt, 9, fmaxf(0.0f, fminf(1000000, image->exif_aperture)));
+  DT_DEBUG_SQLITE3_BIND_DOUBLE(stmt, 10, fmaxf(0.0f, fminf(1000000, image->exif_focal_length)));
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 11, iformat);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 12, excluded);
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 13, workflow_preset, -1, SQLITE_TRANSIENT);
+
+  while(sqlite3_step(stmt) == SQLITE_ROW)
+  {
+    const int32_t id = sqlite3_column_int(stmt, 0);
+    const int num = sqlite3_column_int(stmt, 1);
+    const int modversion = sqlite3_column_int(stmt, 2);
+    const char *operation = (const char *)sqlite3_column_text(stmt, 3);
+    const void *module_params = sqlite3_column_blob(stmt, 4);
+    const int enabled = sqlite3_column_int(stmt, 5);
+    const void *blendop_params = sqlite3_column_blob(stmt, 6);
+    const int blendop_version = sqlite3_column_int(stmt, 7);
+    const int multi_priority = sqlite3_column_int(stmt, 8);
+    const char *multi_name = (const char *)sqlite3_column_text(stmt, 9);
+    const char *preset_name = (const char *)sqlite3_column_text(stmt, 10);
+    const int param_length = sqlite3_column_bytes(stmt, 4);
+    const int bl_length = sqlite3_column_bytes(stmt, 6);
+
+    cb(user_data, id, num, modversion, operation, module_params, param_length, enabled,
+       blendop_params, bl_length, blendop_version, multi_priority, multi_name, preset_name);
+  }
+
+  dt_pthread_mutex_unlock(&_history_stmt_mutex);
+}
+
+gboolean dt_history_db_get_autoapply_ioporder_params(const int32_t imgid, const dt_image_t *image,
+                                                    const int iformat, const int excluded, void **params,
+                                                    int32_t *params_len)
+{
+  if(imgid <= 0 || IS_NULL_PTR(image) || IS_NULL_PTR(params) || !params_len) return FALSE;
+  *params = NULL;
+  *params_len = 0;
+
+  _history_stmt_mutex_ensure();
+  dt_pthread_mutex_lock(&_history_stmt_mutex);
+
+  if(!_history_auto_ioporder_stmt)
+  {
+    // clang-format off
+    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                                "SELECT op_params"
+                                " FROM data.presets"
+                                " WHERE autoapply=1"
+                                "       AND ((?2 LIKE model AND ?3 LIKE maker) OR (?4 LIKE model AND ?5 LIKE maker))"
+                                "       AND ?6 LIKE lens AND ?7 BETWEEN iso_min AND iso_max"
+                                "       AND ?8 BETWEEN exposure_min AND exposure_max"
+                                "       AND ?9 BETWEEN aperture_min AND aperture_max"
+                                "       AND ?10 BETWEEN focal_length_min AND focal_length_max"
+                                "       AND (format = 0 OR (format & ?11 != 0 AND ~format & ?12 != 0))"
+                                "       AND operation = 'ioporder'"
+                                " ORDER BY writeprotect DESC, LENGTH(model), LENGTH(maker), LENGTH(lens)",
+                                -1, &_history_auto_ioporder_stmt, NULL);
+    // clang-format on
+  }
+
+  sqlite3_stmt *stmt = _history_auto_ioporder_stmt;
+  sqlite3_reset(stmt);
+  sqlite3_clear_bindings(stmt);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 2, image->exif_model, -1, SQLITE_TRANSIENT);
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 3, image->exif_maker, -1, SQLITE_TRANSIENT);
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 4, image->camera_alias, -1, SQLITE_TRANSIENT);
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 5, image->camera_maker, -1, SQLITE_TRANSIENT);
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 6, image->exif_lens, -1, SQLITE_TRANSIENT);
+  DT_DEBUG_SQLITE3_BIND_DOUBLE(stmt, 7, fmaxf(0.0f, fminf(FLT_MAX, image->exif_iso)));
+  DT_DEBUG_SQLITE3_BIND_DOUBLE(stmt, 8, fmaxf(0.0f, fminf(1000000, image->exif_exposure)));
+  DT_DEBUG_SQLITE3_BIND_DOUBLE(stmt, 9, fmaxf(0.0f, fminf(1000000, image->exif_aperture)));
+  DT_DEBUG_SQLITE3_BIND_DOUBLE(stmt, 10, fmaxf(0.0f, fminf(1000000, image->exif_focal_length)));
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 11, iformat);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 12, excluded);
+
+  gboolean ok = FALSE;
+  if(sqlite3_step(stmt) == SQLITE_ROW)
+  {
+    const void *blob = sqlite3_column_blob(stmt, 0);
+    const int32_t blob_len = sqlite3_column_bytes(stmt, 0);
+    if(blob && blob_len > 0)
+    {
+      *params = g_malloc(blob_len);
+      memcpy(*params, blob, blob_len);
+      *params_len = blob_len;
+      ok = TRUE;
+    }
+  }
+
+  dt_pthread_mutex_unlock(&_history_stmt_mutex);
+  return ok;
+}
+
+#undef DT_IOP_ORDER_INFO
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

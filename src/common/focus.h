@@ -1,16 +1,28 @@
 /*
     This file is part of darktable,
-    copyright (c) 2013 johannes hanika.
+    Copyright (C) 2013-2014 johannes hanika.
+    Copyright (C) 2013-2016 Tobias Ellinghaus.
+    Copyright (C) 2014 Pedro Côrte-Real.
+    Copyright (C) 2014-2016 Roman Lebedev.
+    Copyright (C) 2018 Edgardo Hoszowski.
+    Copyright (C) 2019 Aldric Renaudin.
+    Copyright (C) 2019 Andreas Schneider.
+    Copyright (C) 2019, 2023-2026 Aurélien PIERRE.
+    Copyright (C) 2019 luzpaz.
+    Copyright (C) 2020 Hanno Schwalm.
+    Copyright (C) 2020 Pascal Obry.
+    Copyright (C) 2022 Martin Bařinka.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -18,6 +30,7 @@
 #pragma once
 
 #include "common/image_cache.h"
+#include "develop/develop.h"
 
 typedef struct dt_focus_cluster_t
 {
@@ -44,13 +57,7 @@ static inline void _dt_focus_cdf22_wtf(uint8_t *buf, const int l, const int widt
 
   const int step = 1 << l;
   const int st = step / 2;
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(height, st, step, width, ch) \
-  shared(buf) \
-  schedule(static)
-#endif
+  __OMP_PARALLEL_FOR__()
   for(int j = 0; j < height; j++)
   {
     // rows
@@ -68,12 +75,7 @@ static inline void _dt_focus_cdf22_wtf(uint8_t *buf, const int l, const int widt
     if(i < width) /*for(ch=0; ch<3; ch++)*/
       gbuf(buf, i, j) += _from_uint8(gbuf(buf, i - st, j)) / 2;
   }
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(height, st, step, width, ch) \
-  shared(buf) \
-  schedule(static)
-#endif
+  __OMP_PARALLEL_FOR__()
   for(int i = 0; i < width; i++)
   {
     // cols
@@ -145,7 +147,7 @@ static void dt_focus_create_clusters(dt_focus_cluster_t *focus, int frows, int f
   // go through HH1 and detect sharp clusters:
   memset(focus, 0, sizeof(dt_focus_cluster_t) * fcols * frows);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) default(shared)
+#pragma omp parallel for  default(shared)
 #endif
   for(int j = 0; j < ht - 1; j += 4)
     for(int i = 0; i < wd - 1; i += 4)
@@ -165,7 +167,7 @@ static void dt_focus_create_clusters(dt_focus_cluster_t *focus, int frows, int f
     memset(focus, 0, sizeof(dt_focus_cluster_t) * fs);
     _dt_focus_cdf22_wtf(buffer, 3, wd, ht);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) default(shared)
+#pragma omp parallel for  default(shared)
 #endif
     for(int j = 0; j < ht - 1; j += 8)
     {
@@ -193,7 +195,7 @@ static void dt_focus_create_clusters(dt_focus_cluster_t *focus, int frows, int f
 #if 0 // simple high pass filter, doesn't work on slightly unsharp/high iso images
   memset(focus, 0, sizeof(dt_focus_cluster_t)*fs);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) default(shared)
+#pragma omp parallel for  default(shared)
 #endif
   for(int j=1;j<ht-1;j++)
   {
@@ -221,7 +223,7 @@ static void dt_focus_create_clusters(dt_focus_cluster_t *focus, int frows, int f
   }
 }
 
-static void dt_focus_draw_clusters(cairo_t *cr, int width, int height, int imgid, int buffer_width,
+static void dt_focus_draw_clusters(cairo_t *cr, int width, int height, int32_t imgid, int buffer_width,
                                    int buffer_height, dt_focus_cluster_t *focus, int frows, int fcols,
                                    float full_zoom, float full_x, float full_y)
 {
@@ -234,18 +236,21 @@ static void dt_focus_draw_clusters(cairo_t *cr, int width, int height, int imgid
   dt_image_cache_read_release(darktable.image_cache, img);
 
   // FIXME: get those from rawprepare IOP somehow !!!
-  int wd = buffer_width + image.crop_x, ht = buffer_height + image.crop_y;
+  int wd = buffer_width + image.crop_x;
+  int ht = buffer_height + image.crop_y;
 
   // array with cluster positions
   float *pos = malloc(fs * 6 * sizeof(float));
   float *offx = pos + fs * 2, *offy = pos + fs * 4;
+
   for(int k = 0; k < fs; k++)
   {
     const float stddevx = sqrtf(focus[k].x2 - focus[k].x * focus[k].x);
     const float stddevy = sqrtf(focus[k].y2 - focus[k].y * focus[k].y);
 
     // FIXME: get those from rawprepare IOP somehow !!!
-    float x = focus[k].x + image.crop_x, y = focus[k].y + image.crop_y;
+    const float x = focus[k].x + image.crop_x;
+    const float y = focus[k].y + image.crop_y;
 
     pos[2 * k + 0] = x;
     pos[2 * k + 1] = y;
@@ -261,14 +266,14 @@ static void dt_focus_draw_clusters(cairo_t *cr, int width, int height, int imgid
     dt_dev_init(&dev, 0);
     dt_dev_load_image(&dev, imgid);
     dt_dev_pixelpipe_t pipe;
-    int res = dt_dev_pixelpipe_init_dummy(&pipe, wd, ht);
+    const int res = dt_dev_pixelpipe_init_dummy(&pipe);
     if(res)
     {
       // set mem pointer to 0, won't be used.
-      dt_dev_pixelpipe_set_input(&pipe, &dev, NULL, wd, ht, 1.0f);
+      dt_dev_pixelpipe_set_input(&pipe, &dev, UNKNOWN_IMAGE, wd, ht, 1.0f, DT_MIPMAP_NONE);
       dt_dev_pixelpipe_create_nodes(&pipe, &dev);
       dt_dev_pixelpipe_synch_all(&pipe, &dev);
-      dt_dev_pixelpipe_get_dimensions(&pipe, &dev, pipe.iwidth, pipe.iheight, &pipe.processed_width,
+      dt_dev_pixelpipe_get_roi_out(&pipe, &dev, pipe.iwidth, pipe.iheight, &pipe.processed_width,
                                       &pipe.processed_height);
       dt_dev_distort_transform_plus(&dev, &pipe, 0.f, DT_DEV_TRANSFORM_DIR_ALL, pos, fs * 3);
       dt_dev_pixelpipe_cleanup(&pipe);
@@ -278,7 +283,7 @@ static void dt_focus_draw_clusters(cairo_t *cr, int width, int height, int imgid
     dt_dev_cleanup(&dev);
   }
 
-  const int32_t tb = DT_PIXEL_APPLY_DPI(dt_conf_get_int("plugins/darkroom/ui/border_size"));
+  const int32_t tb = darktable.develop->roi.border_size;
   const float scale = fminf((width - 2 * tb) / (float)wd, (height - 2 * tb) / (float)ht) * full_zoom;
   cairo_scale(cr, scale, scale);
   float fx = 0.0f;
@@ -294,13 +299,13 @@ static void dt_focus_draw_clusters(cairo_t *cr, int width, int height, int imgid
     if(ht * scale <= height) fy = 0;
   }
 
-  cairo_translate(cr, -wd / 2.0f + fx / scale, -ht / 2.0f + fy / scale);
+  cairo_translate(cr, -wd / 2.0f + fx / scale * darktable.gui->ppd, -ht / 2.0f + fy / scale * darktable.gui->ppd);
 
   cairo_rectangle(cr, 0, 0, wd, ht);
   cairo_clip(cr);
 
-  double dashes[] = { 3 };
-  int ndash = sizeof(dashes) / sizeof(dashes[0]);
+  double dashes[] = { DT_PIXEL_APPLY_DPI(5.), DT_PIXEL_APPLY_DPI(5.) };
+  const int ndash = sizeof(dashes) / sizeof(dashes[0]);
   double offset = 0.0f;
   cairo_set_dash(cr, dashes, ndash, offset);
 
@@ -353,19 +358,21 @@ static void dt_focus_draw_clusters(cairo_t *cr, int width, int height, int imgid
 
         cairo_save(cr);
         cairo_scale(cr, 1. / scale, 1. / scale);
-        cairo_set_line_width(cr, 2.0f);
+        cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(2));
         cairo_stroke(cr);
         cairo_restore(cr);
       }
     }
   }
   cairo_restore(cr);
-  free(pos);
+  dt_free(pos);
 }
 #undef CHANNEL
 #undef gbuf
 #undef FOCUS_THRS
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

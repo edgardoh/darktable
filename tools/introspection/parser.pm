@@ -1,19 +1,29 @@
 #  This file is part of darktable,
-#  copyright (c) 2013-2014 tobias ellinghaus.
-#
+#  Copyright (C) 2014-2016, 2019-2020 Tobias Ellinghaus.
+#  Copyright (C) 2023 Alynx Zhou.
+#  
 #  darktable is free software: you can redistribute it and/or modify
 #  it under the terms of the GNU General Public License as published by
 #  the Free Software Foundation, either version 3 of the License, or
 #  (at your option) any later version.
-#
+#  
 #  darktable is distributed in the hope that it will be useful,
 #  but WITHOUT ANY WARRANTY; without even the implied warranty of
 #  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 #  GNU General Public License for more details.
-#
+#  
 #  You should have received a copy of the GNU General Public License
 #  along with darktable.  If not, see <http://www.gnu.org/licenses/>.
-
+#  #
+#  #
+#  #
+#  #
+#  #
+#  #
+#  #
+#  #
+#  #
+#  
 package parser;
 
 use strict;
@@ -65,13 +75,13 @@ sub parse_dt_module_introspection
 
 sub parse_comments
 {
-  my $lineno = 0;
-  foreach(@comments)
+  foreach my $filename (keys(%comments))
   {
-    if(defined($_))
+    foreach (@{$comments{$filename}})
     {
+      next unless defined($_);
       my $joined_line = "";
-      foreach(@{$_->{raw}})
+      foreach(@{%{$_}{raw}})
       {
         $joined_line .= $_;
       }
@@ -81,7 +91,6 @@ sub parse_comments
       if($joined_line =~ /\$DESCRIPTION[\s]*:[\s]*"([^"]+)"/) { $_->{description} = $1; }
       elsif($joined_line =~ /\$DESCRIPTION[\s]*:[\s]*([^"\s,]+)/) { $_->{description} = $1; }
     }
-    $lineno++;
   }
 }
 
@@ -133,6 +142,8 @@ sub parse_type
     elsif($token[$P_VALUE] == $K_SIGNED) { advance_token(); $ast = parse_type(); return if(!defined($ast)); return if(!$ast->set_signed()); }
     elsif($token[$P_VALUE] == $K_GBOOLEAN) { $ast = ast_type_gboolean_node->new(\@token); advance_token(); }
     elsif($token[$P_VALUE] == $K_CHAR) { $ast = ast_type_char_node->new(\@token); advance_token(); }
+    elsif($token[$P_VALUE] == $K_INT8) { $ast = ast_type_char_node->new(\@token); $ast->set_signed(); advance_token(); }
+    elsif($token[$P_VALUE] == $K_UINT8) { $ast = ast_type_char_node->new(\@token); $ast->set_unsigned(); advance_token(); }
     elsif($token[$P_VALUE] == $K_SHORT) { $ast = ast_type_short_node->new(\@token); advance_token(); }
     elsif($token[$P_VALUE] == $K_USHORT) { $ast = ast_type_short_node->new(\@token); $ast->set_unsigned(); advance_token(); }
     elsif($token[$P_VALUE] == $K_INT) { $ast = ast_type_int_node->new(\@token); advance_token(); }
@@ -270,9 +281,11 @@ sub parse_enumerator_list
   my @enumerator_list;
   while(!isrightcurly(@token))
   {
+    # we have to add a copy of token, otherwise we will store a reference and overwrite it again!
+    my @id_token = [@token];
     my $id = parse_id();
     return if(!defined($id));
-    push(@enumerator_list, $id);
+    push(@enumerator_list, [$id, \@id_token]);
     if(isequal(@token))
     {
       # TODO: for now skip everything until a ',' or '}' is found

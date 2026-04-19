@@ -1,17 +1,24 @@
 /*
     This file is part of darktable,
-    copyright (c)2011 Henrik Andersson.
-
+    Copyright (C) 2011 Henrik Andersson.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2012, 2014, 2016, 2018 Tobias Ellinghaus.
+    Copyright (C) 2013-2014, 2016 Roman Lebedev.
+    Copyright (C) 2019 Aurélien PIERRE.
+    Copyright (C) 2020 Pascal Obry.
+    Copyright (C) 2021 Hubert Kowalski.
+    Copyright (C) 2022 Martin Bařinka.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -36,7 +43,7 @@ static void _icon_init(GtkDarktableIcon *icon)
 
 static gboolean _icon_draw(GtkWidget *widget, cairo_t *cr)
 {
-  g_return_val_if_fail(widget != NULL, FALSE);
+  g_return_val_if_fail(!IS_NULL_PTR(widget), FALSE);
   g_return_val_if_fail(DTGTK_IS_ICON(widget), FALSE);
 
   /* begin cairo drawing */
@@ -91,12 +98,16 @@ GType dtgtk_icon_get_type()
 
 void dtgtk_icon_set_paint(GtkWidget *icon, DTGTKCairoPaintIconFunc paint, gint paintflags, void *paintdata)
 {
+  g_return_if_fail(!IS_NULL_PTR(icon));
   DTGTK_ICON(icon)->icon = paint;
   DTGTK_ICON(icon)->icon_flags = paintflags;
   DTGTK_ICON(icon)->icon_data = paintdata;
   gtk_widget_queue_draw(icon);
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on
+

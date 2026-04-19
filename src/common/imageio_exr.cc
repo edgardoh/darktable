@@ -1,17 +1,29 @@
 /*
     This file is part of darktable,
-    copyright (c) 2010--2014 Henrik Andersson.
-
+    Copyright (C) 2010, 2014 Henrik Andersson.
+    Copyright (C) 2010-2012, 2014 johannes hanika.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2012-2016 Tobias Ellinghaus.
+    Copyright (C) 2014, 2016 Roman Lebedev.
+    Copyright (C) 2019 Claude Heiland-Allen.
+    Copyright (C) 2020, 2025 Aurélien PIERRE.
+    Copyright (C) 2020 Hubert Kowalski.
+    Copyright (C) 2020-2021 Pascal Obry.
+    Copyright (C) 2020 Philippe Weyland.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 Miloš Komarčević.
+    Copyright (C) 2023, 2025 Alynx Zhou.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -36,7 +48,8 @@
 #include <OpenEXR/ImfThreading.h>
 #include <OpenEXR/ImfTiledInputFile.h>
 
-extern "C" {
+#include "glib.h"
+
 #include "common/colorspaces.h"
 #include "common/darktable.h"
 #include "common/exif.h"
@@ -44,14 +57,14 @@ extern "C" {
 #include "common/imageio_exr.h"
 #include "control/conf.h"
 #include "develop/develop.h"
-}
+
 #include "common/imageio_exr.hh"
 
 dt_imageio_retval_t dt_imageio_open_exr(dt_image_t *img, const char *filename, dt_mipmap_buffer_t *mbuf)
 {
   bool isTiled = false;
 
-  Imf::setGlobalThreadCount(dt_get_num_threads());
+  Imf::setGlobalThreadCount(darktable.num_openmp_threads);
 
   std::unique_ptr<Imf::TiledInputFile> fileTiled;
   std::unique_ptr<Imf::InputFile> file;
@@ -86,29 +99,31 @@ dt_imageio_retval_t dt_imageio_open_exr(dt_image_t *img, const char *filename, d
   const Imf::Header &header = isTiled ? fileTiled->header() : file->header();
 
   /* check that channels available is any of supported RGB(a) */
-  uint32_t cnt = 0;
+  bool hasR = false, hasG = false, hasB = false;
   for(Imf::ChannelList::ConstIterator i = header.channels().begin(); i != header.channels().end(); ++i)
   {
-    cnt++;
-    if(i.name()[0] != 'R' && i.name()[0] != 'G' && i.name()[0] != 'B' && i.name()[0] != 'A')
-    {
-      fprintf(stderr, "[exr_read] Warning, only files with RGB(A) channels are supported.\n");
-      return DT_IMAGEIO_FILE_CORRUPTED;
-    }
+    std::string name(i.name());
+    if(name == "R") hasR = true;
+    if(name == "G") hasG = true;
+    if(name == "B") hasB = true;
   }
-
-  /* we only support 3 and 4 channels */
-  if(cnt < 3 || cnt > 4)
+  if(!(hasR && hasG && hasB))
   {
-    fprintf(stderr, "[exr_read] Warning, only files with 3 or 4 channels are supported.\n");
+    fprintf(stderr, "[exr_read] Warning, only files with RGB(A) channels are supported.\n");
     return DT_IMAGEIO_FILE_CORRUPTED;
   }
 
-  // read back exif data
-  const Imf::BlobAttribute *exif = header.findTypedAttribute<Imf::BlobAttribute>("exif");
-  // we append a jpg-compatible exif00 string, so get rid of that again:
-  if(exif && exif->value().size > 6)
-    dt_exif_read_from_blob(img, ((uint8_t *)(exif->value().data.get())) + 6, exif->value().size - 6);
+  if(!img->exif_inited)
+  {
+    // read back exif data
+    // if another software is able to update these exif data, the former test
+    // should be removed to take the potential changes in account (not done
+    // by normal import image flow)
+    const Imf::BlobAttribute *exif = header.findTypedAttribute<Imf::BlobAttribute>("exif");
+    // we append a jpg-compatible exif00 string, so get rid of that again:
+    if(exif && exif->value().size > 6)
+      dt_exif_read_from_blob(img, ((uint8_t *)(exif->value().data.get())) + 6, exif->value().size - 6);
+  }
 
   /* Get image width and height from displayWindow */
   dw = header.displayWindow();
@@ -116,8 +131,19 @@ dt_imageio_retval_t dt_imageio_open_exr(dt_image_t *img, const char *filename, d
   img->height = dw.max.y - dw.min.y + 1;
 
   // Try to allocate image data
-  img->buf_dsc.channels = 4;
-  img->buf_dsc.datatype = TYPE_FLOAT;
+  img->dsc.channels = 4;
+  img->dsc.datatype = TYPE_FLOAT;
+  img->dsc.bpp = 4 * sizeof(float);
+  img->dsc.cst = IOP_CS_RGB;
+  img->dsc.filters = 0u;
+  img->flags &= ~DT_IMAGE_RAW;
+  img->flags &= ~DT_IMAGE_S_RAW;
+  img->flags &= ~DT_IMAGE_LDR;
+  img->flags |= DT_IMAGE_HDR;
+  img->loader = LOADER_EXR;
+
+  if(IS_NULL_PTR(mbuf)) return DT_IMAGEIO_OK;
+
   float *buf = (float *)dt_mipmap_cache_alloc(mbuf, img);
   if(!buf)
   {
@@ -127,7 +153,7 @@ dt_imageio_retval_t dt_imageio_open_exr(dt_image_t *img, const char *filename, d
   }
 
   // FIXME: is this really needed?
-  memset(buf, 0, 4 * img->width * img->height * sizeof(float));
+  memset(buf, 0, sizeof(float) * 4 * img->width * img->height);
 
   /* setup framebuffer */
   xstride = sizeof(float) * 4;
@@ -156,7 +182,55 @@ dt_imageio_retval_t dt_imageio_open_exr(dt_image_t *img, const char *filename, d
   float whiteLuminance = 1.0;
 
   if(Imf::hasChromaticities(header))
+  {
     chromaticities = Imf::chromaticities(header);
+
+    /* adapt chromaticities to D65 expected by colorin */
+    cmsCIExyY red_xy = { chromaticities.red[0], chromaticities.red[1], 1.0 };
+    cmsCIEXYZ srcRed;
+    cmsxyY2XYZ(&srcRed, &red_xy);
+
+    cmsCIExyY green_xy = { chromaticities.green[0], chromaticities.green[1], 1.0 };
+    cmsCIEXYZ srcGreen;
+    cmsxyY2XYZ(&srcGreen, &green_xy);
+
+    cmsCIExyY blue_xy = { chromaticities.blue[0], chromaticities.blue[1], 1.0 };
+    cmsCIEXYZ srcBlue;
+    cmsxyY2XYZ(&srcBlue, &blue_xy);
+
+    const cmsCIExyY srcWhite_xy = { chromaticities.white[0], chromaticities.white[1], 1.0 };
+    cmsCIEXYZ srcWhite;
+    cmsxyY2XYZ(&srcWhite, &srcWhite_xy);
+
+    /* use Imf::Chromaticities definition */
+    const cmsCIExyY d65_xy = {0.3127f, 0.3290f, 1.0};
+    cmsCIEXYZ d65;
+    cmsxyY2XYZ(&d65, &d65_xy);
+
+    cmsCIEXYZ dstRed;
+    cmsAdaptToIlluminant(&dstRed, &srcWhite, &d65, &srcRed);
+
+    cmsCIEXYZ dstGreen;
+    cmsAdaptToIlluminant(&dstGreen, &srcWhite, &d65, &srcGreen);
+
+    cmsCIEXYZ dstBlue;
+    cmsAdaptToIlluminant(&dstBlue, &srcWhite, &d65, &srcBlue);
+
+    cmsXYZ2xyY(&red_xy, &dstRed);
+    chromaticities.red[0] = (float)red_xy.x;
+    chromaticities.red[1] = (float)red_xy.y;
+
+    cmsXYZ2xyY(&green_xy, &dstGreen);
+    chromaticities.green[0] = (float)green_xy.x;
+    chromaticities.green[1] = (float)green_xy.y;
+
+    cmsXYZ2xyY(&blue_xy, &dstBlue);
+    chromaticities.blue[0] = (float)blue_xy.x;
+    chromaticities.blue[1] = (float)blue_xy.y;
+
+    chromaticities.white[0] = 0.3127f;
+    chromaticities.white[1] = 0.3290f;
+  }
 
   if(Imf::hasWhiteLuminance(header))
     whiteLuminance = Imf::whiteLuminance(header);
@@ -168,24 +242,19 @@ dt_imageio_retval_t dt_imageio_open_exr(dt_image_t *img, const char *filename, d
 //   std::cout << chromaticities.blue << std::endl;
 //   std::cout << chromaticities.white << std::endl;
 
-  Imath::M44f m = Imf::RGBtoXYZ(chromaticities, whiteLuminance);
-  float mat[3][3];
+  Imath::M44f m = Imf::XYZtoRGB(chromaticities, whiteLuminance);
 
   for(int i = 0; i < 3; i++)
     for(int j = 0; j < 3; j++)
     {
-      mat[i][j] = m[j][i];
+      img->d65_color_matrix[3 * i + j] = m[j][i];
     }
-
-  mat3inv((float *)img->d65_color_matrix, (float *)mat);
-
-
-  /* cleanup and return... */
-  img->flags |= DT_IMAGE_HDR;
 
   return DT_IMAGEIO_OK;
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

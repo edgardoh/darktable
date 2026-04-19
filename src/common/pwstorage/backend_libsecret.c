@@ -1,26 +1,26 @@
-// This file is part of darktable
-//
-// Copyright (c) 2014 Moritz Lipp <mlq@pwmt.org>.
-// Copyright (c) 2016 tobias ellinghaus <me@houz.org>.
-//
-// Permission is hereby granted, free of charge, to any person obtaining a copy
-// of this software and associated documentation files (the "Software"), to deal
-// in the Software without restriction, including without limitation the rights
-// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-// copies of the Software, and to permit persons to whom the Software is
-// furnished to do so, subject to the following conditions:
-//
-// The above copyright notice and this permission notice shall be included in
-// all copies or substantial portions of the Software.
-//
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-// THE SOFTWARE.
+/*
+    This file is part of darktable,
+    Copyright (C) 2014 Moritz Lipp.
+    Copyright (C) 2014, 2016 Roman Lebedev.
+    Copyright (C) 2014, 2016 Tobias Ellinghaus.
+    Copyright (C) 2022 Aurélien PIERRE.
+    Copyright (C) 2022 Martin Bařinka.
+    
+    darktable is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+    
+    darktable is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+    
+    You should have received a copy of the GNU General Public License
+    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
+#include "common/darktable.h"
 #include "backend_libsecret.h"
 #include "control/conf.h"
 
@@ -56,7 +56,7 @@ const backend_libsecret_context_t *dt_pwstorage_libsecret_new()
 {
   GError *error = NULL;
   backend_libsecret_context_t *context = calloc(1, sizeof(backend_libsecret_context_t));
-  if(context == NULL)
+  if(IS_NULL_PTR(context))
   {
     return NULL;
   }
@@ -79,29 +79,29 @@ const backend_libsecret_context_t *dt_pwstorage_libsecret_new()
 
 void dt_pwstorage_libsecret_destroy(const backend_libsecret_context_t *context)
 {
-  free((backend_libsecret_context_t *)context);
+  dt_free(context);
 }
 
 gboolean dt_pwstorage_libsecret_set(const backend_libsecret_context_t *context, const gchar *slot,
                                     GHashTable *attributes)
 {
   GError *error = NULL;
-  if(context == NULL || slot == NULL || EMPTY_STRING(slot) || attributes == NULL)
+  if(IS_NULL_PTR(context) || IS_NULL_PTR(slot) || EMPTY_STRING(slot) || IS_NULL_PTR(attributes))
   {
     return FALSE;
   }
 
   /* Convert attributes to secret */
   char *secret_value = attributes_to_secret(attributes);
-  if(secret_value == NULL)
+  if(IS_NULL_PTR(secret_value))
   {
     return FALSE;
   }
 
-  gchar *label = g_strdup_printf("darktable@%s", slot);
+  gchar *label = g_strdup_printf("ansel@%s", slot);
   if(!label)
   {
-    g_free(secret_value);
+    dt_free(secret_value);
     return FALSE;
   }
 
@@ -120,8 +120,8 @@ gboolean dt_pwstorage_libsecret_set(const backend_libsecret_context_t *context, 
     g_error_free(error);
   }
 
-  g_free(secret_value);
-  g_free(label);
+  dt_free(secret_value);
+  dt_free(label);
 
   return res;
 }
@@ -132,7 +132,7 @@ GHashTable *dt_pwstorage_libsecret_get(const backend_libsecret_context_t *contex
   GHashTable *attributes;
   gchar *secret_value = NULL;
 
-  if(context == NULL || slot == NULL || EMPTY_STRING(slot))
+  if(IS_NULL_PTR(context) || IS_NULL_PTR(slot) || EMPTY_STRING(slot))
   {
     goto error;
   }
@@ -152,7 +152,7 @@ GHashTable *dt_pwstorage_libsecret_get(const backend_libsecret_context_t *contex
 
   attributes = secret_to_attributes(secret_value);
 
-  if(attributes == NULL)
+  if(IS_NULL_PTR(attributes))
   {
     goto error;
   }
@@ -160,10 +160,10 @@ GHashTable *dt_pwstorage_libsecret_get(const backend_libsecret_context_t *contex
   goto end;
 
 error:
-  attributes = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+  attributes = g_hash_table_new_full(g_str_hash, g_str_equal, dt_free_gpointer, dt_free_gpointer);
 
 end:
-  g_free(secret_value);
+  dt_free(secret_value);
   return attributes;
 }
 
@@ -196,7 +196,7 @@ static gchar *attributes_to_secret(GHashTable *attributes)
 
 static GHashTable *secret_to_attributes(gchar *secret)
 {
-  if(secret == NULL || EMPTY_STRING(secret))
+  if(IS_NULL_PTR(secret) || EMPTY_STRING(secret))
   {
     return NULL;
   }
@@ -214,7 +214,7 @@ static GHashTable *secret_to_attributes(gchar *secret)
   JsonNode *json_root = json_parser_get_root(json_parser);
   JsonReader *json_reader = json_reader_new(json_root);
 
-  GHashTable *attributes = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+  GHashTable *attributes = g_hash_table_new_full(g_str_hash, g_str_equal, dt_free_gpointer, dt_free_gpointer);
 
   /* Save each element as an attribute pair */
   gint n_attributes = json_reader_count_members(json_reader);
@@ -239,6 +239,8 @@ static GHashTable *secret_to_attributes(gchar *secret)
   return attributes;
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

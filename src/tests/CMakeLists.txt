@@ -1,9 +1,13 @@
-include_directories(${CMAKE_CURRENT_SOURCE_DIR}/..)
 include_directories(${CMAKE_CURRENT_BINARY_DIR}/..)
 
-add_executable(darktable-test-variables variables.c)
+add_executable(ansel-test-variables variables.c)
+target_link_libraries(ansel-test-variables lib_ansel)
 
-set_target_properties(darktable-test-variables PROPERTIES INSTALL_RPATH "$ORIGIN/../")
-set_target_properties(darktable-test-variables PROPERTIES LINKER_LANGUAGE C)
-target_link_libraries(darktable-test-variables lib_darktable)
+if(WIN32)
+  # This tester sets up a darktable instance (of sorts). Hence it expects libraries at LIBDIR
+  # Easiest way to comply with this on Windows: Put tester executable in same directory as darktable executable
+  set_target_properties(ansel-test-variables PROPERTIES
+                        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/..)
+endif(WIN32)
 
+add_subdirectory(unittests)

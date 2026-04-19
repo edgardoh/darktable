@@ -1,17 +1,19 @@
 /*
     This file is part of darktable,
-    copyright (c) 2016 johannes hanika.
-
+    Copyright (C) 2016-2017 johannes hanika.
+    Copyright (C) 2019 Pascal Obry.
+    Copyright (C) 2020 Matthias Vogelgesang.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -195,15 +197,26 @@ laplacian_assemble(
   float4 pixel;
   pixel.x = expand_gaussian(output1, i, j, pw, ph);
 
-  const float num_gamma = 6.0f; // this sucks, have to hardcode for the lack of arrays
+  const int num_gamma = 6; // this sucks, have to hardcode for the lack of arrays
   const float v = read_imagef(input, sampleri, (int2)(x, y)).x;
   int hi = 1;
   // what we mean is this:
   // for(;hi<num_gamma-1 && gamma[hi] <= v;hi++);
-  for(;hi<num_gamma-1 && (hi+.5f)/(float)num_gamma <= v;hi++);
+  for(;hi<num_gamma-1 && ((float)hi+.5f)/(float)num_gamma <= v;hi++);
   int lo = hi-1;
   // const float a = fmin(fmax((v - gamma[lo])/(gamma[hi]-gamma[lo]), 0.0f), 1.0f);
-  const float a = fmin(fmax(v*num_gamma - (lo+.5f), 0.0f), 1.0f);
+  const float a = fmin(fmax(v*num_gamma - ((float)lo+.5f), 0.0f), 1.0f);
+#ifdef AMD
+  // See #3756 for further information why this is necessary on AMD using both
+  // AMDGPU-Pro and ROCm drivers.
+  float r;
+  r = select(r, laplacian(buf_g0_l1, buf_g0_l0, x, y, i, j, pw, ph) * (1.0f-a) + laplacian(buf_g1_l1, buf_g1_l0, x, y, i, j, pw, ph) * a, lo == 0);
+  r = select(r, laplacian(buf_g1_l1, buf_g1_l0, x, y, i, j, pw, ph) * (1.0f-a) + laplacian(buf_g2_l1, buf_g2_l0, x, y, i, j, pw, ph) * a, lo == 1);
+  r = select(r, laplacian(buf_g2_l1, buf_g2_l0, x, y, i, j, pw, ph) * (1.0f-a) + laplacian(buf_g3_l1, buf_g3_l0, x, y, i, j, pw, ph) * a, lo == 2);
+  r = select(r, laplacian(buf_g3_l1, buf_g3_l0, x, y, i, j, pw, ph) * (1.0f-a) + laplacian(buf_g4_l1, buf_g4_l0, x, y, i, j, pw, ph) * a, lo == 3);
+  r = select(r, laplacian(buf_g4_l1, buf_g4_l0, x, y, i, j, pw, ph) * (1.0f-a) + laplacian(buf_g5_l1, buf_g5_l0, x, y, i, j, pw, ph) * a, lo >= 4);
+  pixel.x += r;
+#else
   float l0, l1;
   switch(lo)
   { // oh man, this sucks:
@@ -237,6 +250,7 @@ laplacian_assemble(
     //   break;
   }
   pixel.x += l0 * (1.0f-a) + l1 * a;
+#endif
   write_imagef (output0, (int2)(x, y), pixel);
 }
 

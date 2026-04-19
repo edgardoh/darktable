@@ -1,46 +1,78 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2011 johannes hanika.
-
+    Copyright (C) 2010-2011 Bruce Guenter.
+    Copyright (C) 2010-2011 Henrik Andersson.
+    Copyright (C) 2010-2013, 2016 johannes hanika.
+    Copyright (C) 2010 Pascal de Bruijn.
+    Copyright (C) 2010 Stuart Henderson.
+    Copyright (C) 2011 Antony Dovgal.
+    Copyright (C) 2011 Jérémy Rosen.
+    Copyright (C) 2011 Olivier Tribout.
+    Copyright (C) 2011 Robert Bieber.
+    Copyright (C) 2011-2014, 2016, 2019 Tobias Ellinghaus.
+    Copyright (C) 2011-2012, 2014 Ulrich Pegelow.
+    Copyright (C) 2012 Edouard Gomez.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2014-2016 Roman Lebedev.
+    Copyright (C) 2017 Heiko Bauke.
+    Copyright (C) 2018, 2020, 2023, 2025-2026 Aurélien PIERRE.
+    Copyright (C) 2018 Edgardo Hoszowski.
+    Copyright (C) 2018 Maurizio Paglia.
+    Copyright (C) 2018 PaoloAst.
+    Copyright (C) 2018, 2020-2022 Pascal Obry.
+    Copyright (C) 2018-2019 rawfiner.
+    Copyright (C) 2019 Andreas Schneider.
+    Copyright (C) 2020 Aldric Renaudin.
+    Copyright (C) 2020, 2022 Diederik Ter Rahe.
+    Copyright (C) 2020-2021 Hubert Kowalski.
+    Copyright (C) 2020-2021 Ralf Brown.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 Philipp Lutz.
+    Copyright (C) 2025 Alynx Zhou.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
 #define __STDC_FORMAT_MACROS
 
-extern "C" {
+#include "glib.h"
+
 #ifdef HAVE_CONFIG_H
 #include "config.h"
 #endif
 #include "bauhaus/bauhaus.h"
+#include "common/imagebuf.h"
 #include "control/control.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
 #include "develop/imageop_math.h"
+#include "develop/imageop_gui.h"
 #include "develop/tiling.h"
-#include "gui/accelerators.h"
+
 #include "gui/gtk.h"
 #include "iop/iop_api.h"
 #include <assert.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-}
+
 #include "iop/Permutohedral.h"
-extern "C" {
+
 #include <gtk/gtk.h>
 #include <inttypes.h>
 
+extern "C" {
 /**
  * implementation of the 5d-color bilateral filter using andrew adams et al.'s
  * permutohedral lattice, which they kindly provided online as c++ code, under new bsd license.
@@ -51,12 +83,14 @@ DT_MODULE_INTROSPECTION(1, dt_iop_bilateral_params_t)
 typedef struct dt_iop_bilateral_params_t
 {
   // standard deviations of the gauss to use for blurring in the dimensions x,y,r,g,b (or L*,a*,b*)
-  float sigma[5];
+  float radius;           // $MIN: 1.0 $MAX: 50.0 $DEFAULT: 15.0
+  float reserved;         // $DEFAULT: 15.0
+  float red, green, blue; // $MIN: 0.0001 $MAX: 1.0 $DEFAULT: 0.005
 } dt_iop_bilateral_params_t;
 
 typedef struct dt_iop_bilateral_gui_data_t
 {
-  GtkWidget *scale1, *scale2, *scale3, *scale4, *scale5;
+  GtkWidget *radius, *red, *green, *blue;
 } dt_iop_bilateral_gui_data_t;
 
 typedef struct dt_iop_bilateral_data_t
@@ -66,12 +100,17 @@ typedef struct dt_iop_bilateral_data_t
 
 const char *name()
 {
+  return _("surface blur");
+}
+
+const char *aliases()
+{
   return _("denoise (bilateral filter)");
 }
 
 int default_group()
 {
-  return IOP_GROUP_CORRECT;
+  return IOP_GROUP_REPAIR;
 }
 
 int flags()
@@ -79,58 +118,50 @@ int flags()
   return IOP_FLAGS_ALLOW_TILING | IOP_FLAGS_SUPPORTS_BLENDING;
 }
 
-int default_colorspace(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
+int default_colorspace(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece)
 {
-  return iop_cs_rgb;
+  return IOP_CS_RGB;
 }
 
-void init_key_accels(dt_iop_module_so_t *self)
+const char **description(struct dt_iop_module_t *self)
 {
-  dt_accel_register_slider_iop(self, FALSE, NC_("accel", "radius"));
-  dt_accel_register_slider_iop(self, FALSE, NC_("accel", "red"));
-  dt_accel_register_slider_iop(self, FALSE, NC_("accel", "green"));
-  dt_accel_register_slider_iop(self, FALSE, NC_("accel", "blue"));
+  return dt_iop_set_description(self, _("apply edge-aware surface blur to denoise or smoothen textures"),
+                                      _("corrective and creative"),
+                                      _("linear, RGB, scene-referred"),
+                                      _("linear, RGB"),
+                                      _("linear, RGB, scene-referred"));
 }
 
-void connect_key_accels(dt_iop_module_t *self)
+__DT_CLONE_TARGETS__
+int process(struct dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
+             void *const ovoid)
 {
-  dt_iop_bilateral_gui_data_t *g = (dt_iop_bilateral_gui_data_t *)self->gui_data;
-  dt_accel_connect_slider_iop(self, "radius", GTK_WIDGET(g->scale1));
-  dt_accel_connect_slider_iop(self, "red", GTK_WIDGET(g->scale3));
-  dt_accel_connect_slider_iop(self, "green", GTK_WIDGET(g->scale4));
-  dt_accel_connect_slider_iop(self, "blue", GTK_WIDGET(g->scale5));
-}
-
-void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
-             void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
+  const dt_iop_roi_t *const roi_in = &piece->roi_in;
+  const dt_iop_roi_t *const roi_out = &piece->roi_out;
   dt_iop_bilateral_data_t *data = (dt_iop_bilateral_data_t *)piece->data;
 
-  const int ch = piece->colors;
+  const int ch = piece->dsc_in.channels;
   float sigma[5];
-  sigma[0] = data->sigma[0] * roi_in->scale / piece->iscale;
-  sigma[1] = data->sigma[1] * roi_in->scale / piece->iscale;
+  sigma[0] = data->sigma[0] * roi_in->scale;
+  sigma[1] = data->sigma[1] * roi_in->scale;
   sigma[2] = data->sigma[2];
   sigma[3] = data->sigma[3];
   sigma[4] = data->sigma[4];
   if(fmaxf(sigma[0], sigma[1]) < .1)
   {
-    memcpy(ovoid, ivoid, (size_t)sizeof(float) * ch * roi_out->width * roi_out->height);
-    return;
+    dt_iop_image_copy_by_size((float*)ovoid, (float*)ivoid, roi_out->width, roi_out->height, ch);
+    return 0;
   }
 
   // if rad <= 6 use naive version!
   const int rad = (int)(3.0 * fmaxf(sigma[0], sigma[1]) + 1.0);
-  if(rad <= 6 && (piece->pipe->type == DT_DEV_PIXELPIPE_THUMBNAIL))
+  if(rad <= 6 && (pipe->type == DT_DEV_PIXELPIPE_THUMBNAIL))
   {
     // no use denoising the thumbnail. takes ages without permutohedral
-    memcpy(ovoid, ivoid, (size_t)sizeof(float) * ch * roi_out->width * roi_out->height);
+    dt_iop_image_copy_by_size((float*)ovoid, (float*)ivoid, roi_out->width, roi_out->height, ch);
   }
   else if(rad <= 6)
   {
-    float *in = (float *)ivoid;
-    float *out = (float *)ovoid;
-
     static const size_t weights_size = 2 * (6 + 1) * 2 * (6 + 1);
     float mat[weights_size];
     const int wd = 2 * rad + 1;
@@ -145,20 +176,15 @@ void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const 
     for(int l = -rad; l <= rad; l++)
       for(int k = -rad; k <= rad; k++) m[l * wd + k] /= weight;
 
-    float *const weights_buf = (float *)malloc(weights_size * dt_get_num_threads() * sizeof(float));
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-    dt_omp_firstprivate(ch, ivoid, ovoid, rad, roi_in, roi_out, wd, weights_buf) \
-    shared(m, mat, isig2col) \
-    private(in, out) \
-    schedule(static)
-#endif
+    size_t padded_weights_size;
+    float *const weights_buf = dt_pixelpipe_cache_alloc_perthread_float(weights_size, &padded_weights_size);
+    if(IS_NULL_PTR(weights_buf)) return 1;
+    __OMP_PARALLEL_FOR_CPP__(firstprivate(isig2col, ivoid, ovoid, roi_in, roi_out, rad, ch, m, wd, weights_buf, padded_weights_size))
     for(int j = rad; j < roi_out->height - rad; j++)
     {
-      in = ((float *)ivoid) + ch * ((size_t)j * roi_in->width + rad);
-      out = ((float *)ovoid) + ch * ((size_t)j * roi_out->width + rad);
-      float *weights = weights_buf + weights_size * dt_get_thread_num();
+      const float *in = ((float *)ivoid) + ch * ((size_t)j * roi_in->width + rad);
+      float *out = ((float *)ovoid) + ch * ((size_t)j * roi_out->width + rad);
+      float *weights = (float*)dt_get_perthread(weights_buf, padded_weights_size);
       float *w = weights + rad * wd + rad;
       float sumw;
       for(int i = rad; i < roi_out->width - rad; i++)
@@ -167,7 +193,7 @@ void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const 
         for(int l = -rad; l <= rad; l++)
           for(int k = -rad; k <= rad; k++)
           {
-            float *inp = in + ch * (l * roi_in->width + k);
+	    const float *inp = in + ch * (l * roi_in->width + k);
             sumw += w[l * wd + k] = m[l * wd + k]
                                     * expf(-((in[0] - inp[0]) * (in[0] - inp[0]) * isig2col[0]
                                              + (in[1] - inp[1]) * (in[1] - inp[1]) * isig2col[1]
@@ -175,20 +201,21 @@ void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const 
           }
         for(int l = -rad; l <= rad; l++)
           for(int k = -rad; k <= rad; k++) w[l * wd + k] /= sumw;
-        for(int c = 0; c < 3; c++) out[c] = 0.0f;
+        for_each_channel(c) out[c] = 0.0f;
         for(int l = -rad; l <= rad; l++)
           for(int k = -rad; k <= rad; k++)
           {
-            float *inp = in + ch * ((size_t)l * roi_in->width + k);
+            const float *inp = in + ch * ((size_t)l * roi_in->width + k);
             float pix_weight = w[(size_t)l * wd + k];
-            for(int c = 0; c < 3; c++) out[c] += inp[c] * pix_weight;
+            for_each_channel(c) out[c] += inp[c] * pix_weight;
           }
         out += ch;
         in += ch;
       }
     }
+    
 
-    free((void *)weights_buf);
+    dt_pixelpipe_cache_free_align(weights_buf);
 
     // fill unprocessed border
     for(int j = 0; j < rad; j++)
@@ -199,32 +226,32 @@ void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const 
              ((float *)ivoid) + (size_t)ch * j * roi_in->width, (size_t)ch * sizeof(float) * roi_out->width);
     for(int j = rad; j < roi_out->height - rad; j++)
     {
-      in = ((float *)ivoid) + (size_t)ch * roi_out->width * j;
-      out = ((float *)ovoid) + (size_t)ch * roi_out->width * j;
+      const float *in = ((float *)ivoid) + (size_t)ch * roi_out->width * j;
+      float *out = ((float *)ovoid) + (size_t)ch * roi_out->width * j;
       for(int i = 0; i < rad; i++)
-        for(int c = 0; c < 3; c++) out[ch * i + c] = in[ch * i + c];
+        for_each_channel(c) out[(size_t)ch * i + c] = in[(size_t)ch * i + c];
       for(int i = roi_out->width - rad; i < roi_out->width; i++)
-        for(int c = 0; c < 3; c++) out[ch * i + c] = in[ch * i + c];
+        for_each_channel(c) out[(size_t)ch * i + c] = in[(size_t)ch * i + c];
     }
   }
   else
   {
     for(int k = 0; k < 5; k++) sigma[k] = 1.0f / sigma[k];
-    PermutohedralLattice<5, 4> lattice((size_t)roi_in->width * roi_in->height, omp_get_max_threads());
+    PermutohedralLattice<5, 4> lattice((size_t)roi_in->width * roi_in->height, darktable.num_openmp_threads);
 
 // splat into the lattice
 #ifdef _OPENMP
-#pragma omp parallel for
+#pragma omp parallel for 
 #endif
     for(int j = 0; j < roi_in->height; j++)
     {
       const float *in = (const float *)ivoid + (size_t)j * roi_in->width * ch;
-      const int thread = omp_get_thread_num();
+      const int thread = dt_get_thread_num();
       size_t index = (size_t)j * roi_in->width;
       for(int i = 0; i < roi_in->width; i++, index++)
       {
         float pos[5] = { i * sigma[0], j * sigma[1], in[0] * sigma[2], in[1] * sigma[3], in[2] * sigma[4] };
-        float val[4] = { in[0], in[1], in[2], 1.0 };
+        float DT_ALIGNED_PIXEL val[4] = { in[0], in[1], in[2], 1.0 };
         lattice.splat(pos, val, index, thread);
         in += ch;
       }
@@ -237,44 +264,24 @@ void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const 
 
 // slice from the lattice
 #ifdef _OPENMP
-#pragma omp parallel for
+#pragma omp parallel for 
 #endif
     for(int j = 0; j < roi_in->height; j++)
     {
-      float *out = (float *)ovoid + (size_t)j * roi_in->width * ch;
+      float *const out = (float *)ovoid + (size_t)j * roi_in->width * ch;
       size_t index = (size_t)j * roi_in->width;
       for(int i = 0; i < roi_in->width; i++, index++)
       {
-        float val[4];
+        float DT_ALIGNED_PIXEL val[4];
         lattice.slice(val, index);
-        for(int k = 0; k < 3; k++) out[k] = val[k] / val[3];
-        out += ch;
+        for_each_channel(k)
+	   out[(size_t)ch*i + k] = val[k] / val[3];
       }
     }
   }
 
-  if(piece->pipe->mask_display) dt_iop_alpha_copy(ivoid, ovoid, roi_out->width, roi_out->height);
-}
-
-static void sigma_callback(GtkWidget *slider, dt_iop_module_t *self)
-{
-  if(self->dt->gui->reset) return;
-  dt_iop_bilateral_params_t *p = (dt_iop_bilateral_params_t *)self->params;
-  dt_iop_bilateral_gui_data_t *g = (dt_iop_bilateral_gui_data_t *)self->gui_data;
-  int i = 0;
-  if(slider == g->scale1)
-    i = 0;
-  else if(slider == g->scale2)
-    i = 1;
-  else if(slider == g->scale3)
-    i = 2;
-  else if(slider == g->scale4)
-    i = 3;
-  else if(slider == g->scale5)
-    i = 4;
-  p->sigma[i] = dt_bauhaus_slider_get(slider);
-  if(i == 0) p->sigma[1] = p->sigma[0];
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  if(pipe->mask_display) dt_iop_alpha_copy(ivoid, ovoid, roi_out->width, roi_out->height);
+  return 0;
 }
 
 void commit_params(struct dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
@@ -282,43 +289,34 @@ void commit_params(struct dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pix
 {
   dt_iop_bilateral_params_t *p = (dt_iop_bilateral_params_t *)p1;
   dt_iop_bilateral_data_t *d = (dt_iop_bilateral_data_t *)piece->data;
-  for(int k = 0; k < 5; k++) d->sigma[k] = p->sigma[k];
+  d->sigma[0] = p->radius;
+  d->sigma[1] = p->radius;
+  d->sigma[2] = p->red;
+  d->sigma[3] = p->green;
+  d->sigma[4] = p->blue;
 }
 
 void init_pipe(struct dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = malloc(sizeof(dt_iop_bilateral_data_t));
-  self->commit_params(self, self->default_params, pipe, piece);
-}
+  piece->data = dt_calloc_align(sizeof(dt_iop_bilateral_data_t));
+
+  piece->data_size = sizeof(dt_iop_bilateral_data_t);}
 
 void cleanup_pipe(struct dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  free(piece->data);
+  dt_free_align(piece->data);
   piece->data = NULL;
 }
 
-void gui_update(struct dt_iop_module_t *self)
+void tiling_callback(struct dt_iop_module_t *self, const struct dt_dev_pixelpipe_t *pipe, const struct dt_dev_pixelpipe_iop_t *piece, struct dt_develop_tiling_t *tiling)
 {
-  dt_iop_module_t *module = (dt_iop_module_t *)self;
-  dt_iop_bilateral_gui_data_t *g = (dt_iop_bilateral_gui_data_t *)self->gui_data;
-  dt_iop_bilateral_params_t *p = (dt_iop_bilateral_params_t *)module->params;
-  dt_bauhaus_slider_set_soft(g->scale1, p->sigma[0]);
-  // dt_bauhaus_slider_set(g->scale2, p->sigma[1]);
-  dt_bauhaus_slider_set_soft(g->scale3, p->sigma[2]);
-  dt_bauhaus_slider_set_soft(g->scale4, p->sigma[3]);
-  dt_bauhaus_slider_set_soft(g->scale5, p->sigma[4]);
-}
-
-void tiling_callback(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece,
-                     const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out,
-                     struct dt_develop_tiling_t *tiling)
-{
+  const dt_iop_roi_t *const roi_in = &piece->roi_in;
   dt_iop_bilateral_data_t *data = (dt_iop_bilateral_data_t *)piece->data;
   float sigma[5];
-  sigma[0] = data->sigma[0] * roi_in->scale / piece->iscale;
-  sigma[1] = data->sigma[1] * roi_in->scale / piece->iscale;
+  sigma[0] = data->sigma[0] * roi_in->scale;
+  sigma[1] = data->sigma[1] * roi_in->scale;
   const int rad = (int)(3.0 * fmaxf(sigma[0], sigma[1]) + 1.0);
-  tiling->factor = 2 + 50;
+  tiling->factor = 2.0 /*input+output*/ + 80.0/16/*worst-case hashtable*/ + 52.0/16/*replay buffer*/;
   tiling->overhead = 0;
   tiling->overlap = rad;
   tiling->xalign = 1;
@@ -326,72 +324,33 @@ void tiling_callback(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t
   return;
 }
 
-void init(dt_iop_module_t *module)
-{
-  // module->data = malloc(sizeof(dt_iop_bilateral_data_t));
-  module->params = (dt_iop_params_t *)malloc(sizeof(dt_iop_bilateral_params_t));
-  module->default_params = (dt_iop_params_t *)malloc(sizeof(dt_iop_bilateral_params_t));
-  module->default_enabled = 0;
-  module->params_size = sizeof(dt_iop_bilateral_params_t);
-  module->gui_data = NULL;
-  dt_iop_bilateral_params_t tmp = (dt_iop_bilateral_params_t){ { 15.0, 15.0, 0.005, 0.005, 0.005 } };
-  memcpy(module->params, &tmp, sizeof(dt_iop_bilateral_params_t));
-  memcpy(module->default_params, &tmp, sizeof(dt_iop_bilateral_params_t));
-}
-
-void cleanup(dt_iop_module_t *module)
-{
-  free(module->params);
-  module->params = NULL;
-}
-
 void gui_init(dt_iop_module_t *self)
 {
-  self->gui_data = (dt_iop_gui_data_t *)malloc(sizeof(dt_iop_bilateral_gui_data_t));
-  dt_iop_bilateral_gui_data_t *g = (dt_iop_bilateral_gui_data_t *)self->gui_data;
-  dt_iop_bilateral_params_t *p = (dt_iop_bilateral_params_t *)self->params;
+  dt_iop_bilateral_gui_data_t *g = IOP_GUI_ALLOC(bilateral);
 
-  self->widget = gtk_box_new(GTK_ORIENTATION_VERTICAL, DT_BAUHAUS_SPACE);
-  dt_gui_add_help_link(self->widget, dt_get_help_url(self->op));
+  g->radius = dt_bauhaus_slider_from_params(self, N_("radius"));
+  gtk_widget_set_tooltip_text(g->radius, _("spatial extent of the gaussian"));
+  dt_bauhaus_slider_set_soft_range(g->radius, 1.0, 30.0);
 
-  g->scale1 = dt_bauhaus_slider_new_with_range(self, 1.0, 30.0, 1.0, p->sigma[0], 1);
-  dt_bauhaus_slider_enable_soft_boundaries(g->scale1, 1.0, 50.0);
-  g->scale3 = dt_bauhaus_slider_new_with_range(self, 0.0001, .1, 0.001, p->sigma[2], 4);
-  dt_bauhaus_slider_enable_soft_boundaries(g->scale3, 0.0001, 1.0);
-  g->scale4 = dt_bauhaus_slider_new_with_range(self, 0.0001, .1, 0.001, p->sigma[3], 4);
-  dt_bauhaus_slider_enable_soft_boundaries(g->scale4, 0.0001, 1.0);
-  g->scale5 = dt_bauhaus_slider_new_with_range(self, 0.0001, .1, 0.001, p->sigma[4], 4);
-  dt_bauhaus_slider_enable_soft_boundaries(g->scale5, 0.0001, 1.0);
-  gtk_widget_set_tooltip_text(g->scale1, _("spatial extent of the gaussian"));
-  gtk_widget_set_tooltip_text(g->scale3, _("how much to blur red"));
-  gtk_widget_set_tooltip_text(g->scale4, _("how much to blur green"));
-  gtk_widget_set_tooltip_text(g->scale5, _("how much to blur blue"));
+  g->red = dt_bauhaus_slider_from_params(self, N_("red"));
+  gtk_widget_set_tooltip_text(g->red, _("how much to blur red"));
+  dt_bauhaus_slider_set_soft_max(g->red, 0.1);
+  dt_bauhaus_slider_set_digits(g->red, 4);
 
-  dt_bauhaus_widget_set_label(g->scale1, NULL, _("radius"));
-  dt_bauhaus_widget_set_label(g->scale3, NULL, _("red"));
-  dt_bauhaus_widget_set_label(g->scale4, NULL, _("green"));
-  dt_bauhaus_widget_set_label(g->scale5, NULL, _("blue"));
+  g->green = dt_bauhaus_slider_from_params(self, N_("green"));
+  gtk_widget_set_tooltip_text(g->green, _("how much to blur green"));
+  dt_bauhaus_slider_set_soft_max(g->green, 0.1);
+  dt_bauhaus_slider_set_digits(g->green, 4);
 
-  gtk_box_pack_start(GTK_BOX(self->widget), g->scale1, TRUE, TRUE, 0);
-  gtk_box_pack_start(GTK_BOX(self->widget), g->scale3, TRUE, TRUE, 0);
-  gtk_box_pack_start(GTK_BOX(self->widget), g->scale4, TRUE, TRUE, 0);
-  gtk_box_pack_start(GTK_BOX(self->widget), g->scale5, TRUE, TRUE, 0);
-
-  g_signal_connect(G_OBJECT(g->scale1), "value-changed", G_CALLBACK(sigma_callback), self);
-  // g_signal_connect (G_OBJECT (g->scale2), "value-changed",
-  // G_CALLBACK (sigma_callback), self);
-  g_signal_connect(G_OBJECT(g->scale3), "value-changed", G_CALLBACK(sigma_callback), self);
-  g_signal_connect(G_OBJECT(g->scale4), "value-changed", G_CALLBACK(sigma_callback), self);
-  g_signal_connect(G_OBJECT(g->scale5), "value-changed", G_CALLBACK(sigma_callback), self);
-}
-
-void gui_cleanup(struct dt_iop_module_t *self)
-{
-  free(self->gui_data);
-  self->gui_data = NULL;
+  g->blue = dt_bauhaus_slider_from_params(self, N_("blue"));
+  gtk_widget_set_tooltip_text(g->blue, _("how much to blur blue"));
+  dt_bauhaus_slider_set_soft_max(g->blue, 0.1);
+  dt_bauhaus_slider_set_digits(g->blue, 4);
 }
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

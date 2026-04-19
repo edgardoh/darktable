@@ -1,28 +1,34 @@
 /*
     This file is part of darktable,
-    copyright (c) 2019 pascal obry.
-
+    Copyright (C) 2019-2020 Pascal Obry.
+    Copyright (C) 2020-2021 Hubert Kowalski.
+    Copyright (C) 2021 Aldric Renaudin.
+    Copyright (C) 2021 Marco Carrarini.
+    Copyright (C) 2022 Aurélien PIERRE.
+    Copyright (C) 2022 Martin Bařinka.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include "common/presets.h"
 #include "common/darktable.h"
 #include "common/debug.h"
-#include "common/presets.h"
 #include "common/exif.h"
 #include "common/file_location.h"
 #include "develop/blend.h"
 #include "develop/imageop.h"
+#include "libs/lib.h"
 
 #include <libxml/encoding.h>
 #include <libxml/xmlwriter.h>
@@ -44,21 +50,25 @@ static char *dt_preset_encode(sqlite3_stmt *stmt, int row)
 void dt_presets_save_to_file(const int rowid, const char *preset_name, const char *filedir)
 {
   sqlite3_stmt *stmt;
-  char presetname[520];
 
   // generate filename based on name of preset
   // convert all characters to underscore which are not allowed in filenames
-  char *filename = g_strdup(preset_name);
-  snprintf(presetname, sizeof(presetname), "%s/%s.dtpreset", filedir, g_strdelimit(filename, "/<>:\"\\|*?[]", '_'));
-  g_free(filename);
+  gchar *presetname = g_strdup(preset_name);
+  gchar *filename = g_strdup_printf("%s/%s.dtpreset", filedir, g_strdelimit(presetname, "/<>:\"\\|*?[]", '_'));
 
+  dt_free(presetname);
+
+  // clang-format off
   DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
-                              "SELECT op_params, blendop_params, name, description, operation, autoapply,"
-                              "model, maker, lens, iso_min, iso_max, exposure_min, exposure_max, "
-                              "aperture_min, aperture_max, focal_length_min, focal_length_max, "
-                              "op_version, blendop_version, enabled, multi_priority, multi_name, filter, def, format "
-                              "FROM data.presets WHERE rowid = ?1",
+                              "SELECT op_params, blendop_params, name, description, operation,"
+                              "   autoapply, model, maker, lens, iso_min, iso_max, exposure_min,"
+                              "   exposure_max, aperture_min, aperture_max, focal_length_min,"
+                              "   focal_length_max, op_version, blendop_version, enabled,"
+                              "   multi_priority, multi_name, filter, def, format "
+                              " FROM data.presets"
+                              " WHERE rowid = ?1",
                               -1, &stmt, NULL);
+  // clang-format on
   DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, rowid);
 
   if(sqlite3_step(stmt) == SQLITE_ROW)
@@ -89,11 +99,12 @@ void dt_presets_save_to_file(const int rowid, const char *preset_name, const cha
 
     int rc = 0;
 
-    xmlTextWriterPtr writer = xmlNewTextWriterFilename(presetname, 0);
+    xmlTextWriterPtr writer = xmlNewTextWriterFilename(filename, 0);
 
-    if(writer == NULL)
+    if(IS_NULL_PTR(writer))
     {
-      fprintf(stderr, "[dt_presets_save_to_file] Error creating the xml writer\n, path: %s", presetname);
+      fprintf(stderr, "[dt_presets_save_to_file] Error creating the xml writer\n, path: %s", filename);
+      dt_free(filename);
       return;
     }
 
@@ -101,6 +112,7 @@ void dt_presets_save_to_file(const int rowid, const char *preset_name, const cha
     if(rc < 0)
     {
       fprintf(stderr, "[dt_presets_save_to_file]: Error on encoding setting");
+      dt_free(filename);
       return;
     }
 
@@ -139,6 +151,7 @@ void dt_presets_save_to_file(const int rowid, const char *preset_name, const cha
     xmlTextWriterEndDocument(writer);
     xmlFreeTextWriter(writer);
   }
+  dt_free(filename);
 }
 
 static gchar *get_preset_element(xmlDocPtr doc, gchar *name)
@@ -177,7 +190,7 @@ static int get_preset_element_int(xmlDocPtr doc, gchar *name)
 {
   gchar *value = get_preset_element(doc, name);
   const int result = value ? atoi(value) : 0;
-  g_free(value);
+  dt_free(value);
   return result;
 }
 
@@ -185,13 +198,23 @@ static int get_preset_element_float(xmlDocPtr doc, gchar *name)
 {
   gchar *value = get_preset_element(doc, name);
   const float result = value ? atof(value) : 0.0f;
-  g_free(value);
+  dt_free(value);
   return result;
 }
 
 int dt_presets_import_from_file(const char *preset_path)
 {
   xmlDocPtr doc = xmlParseFile(preset_path);
+  if(IS_NULL_PTR(doc))
+    return FALSE;
+
+  xmlNodePtr root = xmlDocGetRootElement(doc);
+  if(IS_NULL_PTR(root) || xmlStrcmp(root->name, BAD_CAST "darktable_preset") != 0)
+  {
+    xmlFreeDoc(doc);
+    return FALSE;
+  }
+
   gchar *name = get_preset_element(doc, "name");
   gchar *description = get_preset_element(doc, "description");
   gchar *operation = get_preset_element(doc, "operation");
@@ -215,8 +238,8 @@ int dt_presets_import_from_file(const char *preset_path)
   const int multi_priority = get_preset_element_int(doc, "multi_priority");
   gchar *multi_name = get_preset_element(doc, "multi_name");
   const int filter = get_preset_element_int(doc, "filter");
-  const int def = get_preset_element_int(doc, "filter");
-  const int format = get_preset_element_int(doc, "filter");
+  const int def = get_preset_element_int(doc, "def");
+  const int format = get_preset_element_int(doc, "format");
   xmlFreeDoc(doc);
 
   int blendop_params_len = 0;
@@ -230,15 +253,19 @@ int dt_presets_import_from_file(const char *preset_path)
   sqlite3_stmt *stmt;
   int result = 0;
 
+  // clang-format off
   DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
-     "INSERT OR REPLACE INTO data.presets (name, description, operation, autoapply,"
-     "model, maker, lens, iso_min, iso_max, exposure_min, exposure_max, "
-     "aperture_min, aperture_max, focal_length_min, focal_length_max, "
-     "op_params, op_version, blendop_params, blendop_version, enabled, "
-     "multi_priority, multi_name, filter, def, format, writeprotect) "
-     "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, "
-             "?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, 0)",
+     "INSERT OR REPLACE"
+     "  INTO data.presets"
+     "    (name, description, operation, autoapply,"
+     "     model, maker, lens, iso_min, iso_max, exposure_min, exposure_max,"
+     "     aperture_min, aperture_max, focal_length_min, focal_length_max,"
+     "     op_params, op_version, blendop_params, blendop_version, enabled,"
+     "     multi_priority, multi_name, filter, def, format, writeprotect)"
+     "  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, "
+     "          ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, 0)",
      -1, &stmt, NULL);
+  // clang-format on
 
   DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 1, name, strlen(name), SQLITE_TRANSIENT);
   DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 2, description, strlen(description), SQLITE_TRANSIENT);
@@ -266,23 +293,37 @@ int dt_presets_import_from_file(const char *preset_path)
   DT_DEBUG_SQLITE3_BIND_INT(stmt, 24, def);
   DT_DEBUG_SQLITE3_BIND_INT(stmt, 25, format);
 
-  result = (sqlite3_step(stmt) == SQLITE_OK);
+  result = (sqlite3_step(stmt) == SQLITE_DONE);
 
   sqlite3_finalize(stmt);
 
-  g_free(name);
-  g_free(description);
-  g_free(operation);
-  g_free(model);
-  g_free(maker);
-  g_free(lens);
-  g_free(op_params);
-  g_free(blendop_params);
-  g_free(multi_name);
+  dt_free(name);
+  dt_free(description);
+  dt_free(operation);
+  dt_free(model);
+  dt_free(maker);
+  dt_free(lens);
+  dt_free(op_params);
+  dt_free(blendop_params);
+  dt_free(multi_name);
 
   return result;
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+gboolean dt_presets_module_can_autoapply(const gchar *operation)
+{
+  for(const GList *lib_modules = darktable.lib->plugins; lib_modules; lib_modules = g_list_next(lib_modules))
+  {
+    dt_lib_module_t *lib_module = (dt_lib_module_t *)lib_modules->data;
+    if(!strcmp(lib_module->plugin_name, operation))
+    {
+      return dt_lib_presets_can_autoapply(lib_module);
+    }
+  }
+  return TRUE;
+}
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

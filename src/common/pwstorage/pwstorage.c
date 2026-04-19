@@ -1,5 +1,28 @@
-// This file is part of darktable
-// Copyright (c) 2010-2016 Tobias Ellinghaus <me@houz.org>.
+/*
+    This file is part of darktable,
+    Copyright (C) 2010 Henrik Andersson.
+    Copyright (C) 2010-2011 johannes hanika.
+    Copyright (C) 2010, 2012-2014, 2016 Tobias Ellinghaus.
+    Copyright (C) 2012, 2014 Moritz Lipp.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2014 Pascal de Bruijn.
+    Copyright (C) 2020 wpferguson.
+    Copyright (C) 2021 Ralf Brown.
+    Copyright (C) 2022 Martin Bařinka.
+    
+    darktable is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+    
+    darktable is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+    
+    You should have received a copy of the GNU General Public License
+    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 // darktable is free software: you can redistribute it and/or modify
 // it under the terms of the GNU General Public License as published by
@@ -48,9 +71,9 @@ const dt_pwstorage_t *dt_pwstorage_new()
   dt_pwstorage_t *pwstorage = g_malloc(sizeof(dt_pwstorage_t));
   dt_print(DT_DEBUG_PWSTORAGE, "[pwstorage_new] Creating new context %p\n", pwstorage);
 
-  if(pwstorage == NULL) return NULL;
+  if(IS_NULL_PTR(pwstorage)) return NULL;
 
-  gchar *_backend_str = dt_conf_get_string("plugins/pwstorage/pwstorage_backend");
+  const char *_backend_str = dt_conf_get_string_const("plugins/pwstorage/pwstorage_backend");
   gint _backend = PW_STORAGE_BACKEND_NONE;
 
   if(strcmp(_backend_str, "auto") == 0)
@@ -84,8 +107,6 @@ const dt_pwstorage_t *dt_pwstorage_new()
     _backend = PW_STORAGE_BACKEND_NONE;
   }
 
-  g_free(_backend_str);
-
   switch(_backend)
   {
     default:
@@ -98,9 +119,9 @@ const dt_pwstorage_t *dt_pwstorage_new()
       break;
     case PW_STORAGE_BACKEND_LIBSECRET:
 #ifdef HAVE_LIBSECRET
-      dt_print(DT_DEBUG_PWSTORAGE, "[pwstorage_new] using libsecret backend for username/password storage");
+      dt_print(DT_DEBUG_PWSTORAGE, "[pwstorage_new] using libsecret backend for username/password storage.\n");
       pwstorage->backend_context = (void *)dt_pwstorage_libsecret_new();
-      if(pwstorage->backend_context == NULL)
+      if(IS_NULL_PTR(pwstorage->backend_context))
       {
         dt_print(DT_DEBUG_PWSTORAGE, "[pwstorage_new] error starting libsecret. using no storage backend.\n");
         pwstorage->backend_context = NULL;
@@ -119,9 +140,9 @@ const dt_pwstorage_t *dt_pwstorage_new()
 #endif
     case PW_STORAGE_BACKEND_KWALLET:
 #ifdef HAVE_KWALLET
-      dt_print(DT_DEBUG_PWSTORAGE, "[pwstorage_new] using kwallet backend for username/password storage");
+      dt_print(DT_DEBUG_PWSTORAGE, "[pwstorage_new] using kwallet backend for username/password storage.\n");
       pwstorage->backend_context = (void *)dt_pwstorage_kwallet_new();
-      if(pwstorage->backend_context == NULL)
+      if(IS_NULL_PTR(pwstorage->backend_context))
       {
         dt_print(DT_DEBUG_PWSTORAGE, "[pwstorage_new] error starting kwallet. using no storage backend.\n");
         pwstorage->backend_context = NULL;
@@ -227,6 +248,9 @@ GHashTable *dt_pwstorage_get(const gchar *slot)
   return g_hash_table_new(g_str_hash, g_str_equal);
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on
+

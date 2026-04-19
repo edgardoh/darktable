@@ -1,47 +1,50 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2012 johannes hanika.
-    copyright (c) 2010--2012 tobias ellinghaus.
-
+    Copyright (C) 2016-2017 Peter Budai.
+    Copyright (C) 2020 Pascal Obry.
+    Copyright (C) 2022 Martin Bařinka.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
-
+    
     getdelim.c --- Implementation of replacement getdelim function.
-
+    
     Copyright (C) 1994, 1996-1998, 2001, 2003, 2005-2011 Free Software
     Foundation, Inc.
-
+    
     This program is free software; you can redistribute it and/or
     modify it under the terms of the GNU General Public License as
     published by the Free Software Foundation; either version 2, or (at
     your option) any later version.
-
+    
     This program is distributed in the hope that it will be useful, but
     WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
     General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with this program; if not, write to the Free Software
     Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA
-    02110-1301, USA.  */
+*/
+
+#include "common/darktable.h"
 
 /* Ported from glibc by Simon Josefsson. */
 
 #include <config.h>
 
 /* Don't use __attribute__ __nonnull__ in this compilation unit.  Otherwise gcc
-   optimizes away the lineptr == NULL || n == NULL || fp == NULL tests below. */
+   optimizes away the IS_NULL_PTR(lineptr) || IS_NULL_PTR(n) || IS_NULL_PTR(fp) tests below. */
 #define _GL_ARG_NONNULL(params)
 
 #include <stdio.h>
@@ -79,7 +82,7 @@ ssize_t getdelim(char **lineptr, size_t *n, int delimiter, FILE *fp)
   ssize_t result;
   size_t cur_len = 0;
 
-  if(lineptr == NULL || n == NULL || fp == NULL)
+  if(IS_NULL_PTR(lineptr) || IS_NULL_PTR(n) || IS_NULL_PTR(fp))
   {
     errno = EINVAL;
     return -1;
@@ -87,12 +90,12 @@ ssize_t getdelim(char **lineptr, size_t *n, int delimiter, FILE *fp)
 
   flockfile(fp);
 
-  if(*lineptr == NULL || *n == 0)
+  if(IS_NULL_PTR(*lineptr) || *n == 0)
   {
     char *new_lineptr;
     *n = 120;
     new_lineptr = (char *)realloc(*lineptr, *n);
-    if(new_lineptr == NULL)
+    if(IS_NULL_PTR(new_lineptr))
     {
       result = -1;
       goto unlock_return;
@@ -127,7 +130,7 @@ ssize_t getdelim(char **lineptr, size_t *n, int delimiter, FILE *fp)
       }
 
       new_lineptr = (char *)realloc(*lineptr, needed);
-      if(new_lineptr == NULL)
+      if(IS_NULL_PTR(new_lineptr))
       {
         result = -1;
         goto unlock_return;
@@ -156,6 +159,9 @@ ssize_t getline(char **lineptr, size_t *n, FILE *stream)
   return getdelim(lineptr, n, '\n', stream);
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on
+

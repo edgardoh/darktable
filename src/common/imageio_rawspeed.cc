@@ -1,17 +1,44 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2011 johannes hanika.
-
+    Copyright (C) 2010-2011, 2013-2014 johannes hanika.
+    Copyright (C) 2011 Antony Dovgal.
+    Copyright (C) 2011 Brian Teague.
+    Copyright (C) 2011-2012 Henrik Andersson.
+    Copyright (C) 2011-2014, 2016 Tobias Ellinghaus.
+    Copyright (C) 2012 Jérémy Rosen.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2013-2014 Pascal de Bruijn.
+    Copyright (C) 2013-2017, 2019-2021, 2023 Roman Lebedev.
+    Copyright (C) 2013 Simon Spannagel.
+    Copyright (C) 2014 Dan Torop.
+    Copyright (C) 2014-2016 Pedro Côrte-Real.
+    Copyright (C) 2014 Ulrich Pegelow.
+    Copyright (C) 2016-2017 Peter Budai.
+    Copyright (C) 2018 Heiko Bauke.
+    Copyright (C) 2018 Kelvie Wong.
+    Copyright (C) 2019 Aldric Renaudin.
+    Copyright (C) 2019 Andreas Schneider.
+    Copyright (C) 2019 Edgardo Hoszowski.
+    Copyright (C) 2019-2020 Hanno Schwalm.
+    Copyright (C) 2019-2020 Philippe Weyland.
+    Copyright (C) 2020-2022 Pascal Obry.
+    Copyright (C) 2021 Daniel Vogelbacher.
+    Copyright (C) 2022-2026 Aurélien PIERRE.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 paolodepetrillo.
+    Copyright (C) 2022 Philipp Lutz.
+    Copyright (C) 2025 Alynx Zhou.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -21,21 +48,31 @@
 #endif
 
 #include "RawSpeed-API.h"
+#include "io/FileIOException.h"
+#include "metadata/CameraMetadataException.h"
+#include "parsers/RawParserException.h"
+#include "parsers/FiffParserException.h"
+
+#define TYPE_FLOAT32 RawImageType::F32
+#define TYPE_USHORT16 RawImageType::UINT16
 
 #include <memory>
 
 #define __STDC_LIMIT_MACROS
 
-extern "C" {
+#include "glib.h"
+
 #include "common/colorspaces.h"
 #include "common/darktable.h"
+#include "common/debug.h"
 #include "common/exif.h"
 #include "common/file_location.h"
+#include "common/imageio.h"
 #include "common/imageio_rawspeed.h"
-#include "imageio.h"
 #include "common/tags.h"
+#include "control/conf.h"
+#include "develop/imageop.h"
 #include <stdint.h>
-}
 
 // define this function, it is only declared in rawspeed:
 int rawspeed_get_number_of_processor_cores()
@@ -49,15 +86,18 @@ int rawspeed_get_number_of_processor_cores()
 
 using namespace rawspeed;
 
-static dt_imageio_retval_t dt_imageio_open_rawspeed_sraw (dt_image_t *img, RawImage r, dt_mipmap_buffer_t *buf);
+static dt_imageio_retval_t dt_imageio_open_rawspeed_sraw (dt_image_t *img,
+                                                          const RawImage r,
+                                                          dt_mipmap_buffer_t *buf);
 static CameraMetaData *meta = NULL;
 
-static void dt_rawspeed_load_meta() {
+static void dt_rawspeed_load_meta()
+{
   /* Load rawspeed cameras.xml meta file once */
-  if(meta == NULL)
+  if(IS_NULL_PTR(meta))
   {
     dt_pthread_mutex_lock(&darktable.plugin_threadsafe);
-    if(meta == NULL)
+    if(IS_NULL_PTR(meta))
     {
       char datadir[PATH_MAX] = { 0 }, camfile[PATH_MAX] = { 0 };
       dt_loc_get_datadir(datadir, sizeof(datadir));
@@ -69,18 +109,21 @@ static void dt_rawspeed_load_meta() {
   }
 }
 
-void dt_rawspeed_lookup_makermodel(const char *maker, const char *model,
-                                   char *mk, int mk_len, char *md, int md_len,
-                                   char *al, int al_len)
+gboolean dt_rawspeed_lookup_makermodel(const char *maker,
+                                       const char *model,
+                                       char *mk,
+                                       int mk_len,
+                                       char *md,
+                                       int md_len,
+                                       char *al,
+                                       int al_len)
 {
-  int got_it_done = FALSE;
+  gboolean got_it_done = FALSE;
   try {
     dt_rawspeed_load_meta();
-    const Camera *cam = meta->getCamera(maker, model, "");
-    // Also look for dng cameras
-    if (!cam)
-      cam = meta->getCamera(maker, model, "dng");
-    if (cam)
+    // Look for camera in any mode available
+    const Camera *cam = meta->getCamera(maker, model);
+    if(cam)
     {
       g_strlcpy(mk, cam->canonical_make.c_str(), mk_len);
       g_strlcpy(md, cam->canonical_model.c_str(), md_len);
@@ -90,10 +133,10 @@ void dt_rawspeed_lookup_makermodel(const char *maker, const char *model,
   }
   catch(const std::exception &exc)
   {
-    printf("[rawspeed] %s\n", exc.what());
+    dt_print(DT_DEBUG_ALWAYS, "[rawspeed] %s", exc.what());
   }
 
-  if (!got_it_done)
+  if(!got_it_done)
   {
     // We couldn't find the camera or caught some exception, just punt and pass
     // through the same values
@@ -101,6 +144,7 @@ void dt_rawspeed_lookup_makermodel(const char *maker, const char *model,
     g_strlcpy(md, model, md_len);
     g_strlcpy(al, model, al_len);
   }
+  return got_it_done;
 }
 
 uint32_t dt_rawspeed_crop_dcraw_filters(uint32_t filters, uint32_t crop_x, uint32_t crop_y)
@@ -110,30 +154,55 @@ uint32_t dt_rawspeed_crop_dcraw_filters(uint32_t filters, uint32_t crop_x, uint3
   return ColorFilterArray::shiftDcrawFilter(filters, crop_x, crop_y);
 }
 
-dt_imageio_retval_t dt_imageio_open_rawspeed(dt_image_t *img, const char *filename,
+// CR3 files are for now handled by LibRAW, we do not want rawspeed to try to open them
+// as this issues lot of error message on the console.
+static gboolean _ignore_image(const gchar *filename)
+{
+  const char *extensions_whitelist[] = { "cr3", NULL };
+  char *ext = g_strrstr(filename, ".");
+  if(IS_NULL_PTR(ext)) return FALSE;
+  ext++;
+  for(const char **i = extensions_whitelist; !IS_NULL_PTR(*i); i++)
+    if(!g_ascii_strncasecmp(ext, *i, strlen(*i)))
+    {
+      return TRUE;
+    }
+  return FALSE;
+}
+
+dt_imageio_retval_t dt_imageio_open_rawspeed(dt_image_t *img,
+                                             const char *filename,
                                              dt_mipmap_buffer_t *mbuf)
 {
-  if(!img->exif_inited) (void)dt_exif_read(img, filename);
+  if(_ignore_image(filename))
+    return DT_IMAGEIO_UNSUPPORTED_FORMAT;
+
+  if(!img)
+  {
+    dt_print(DT_DEBUG_ALWAYS, "[dt_imageio_open_rawspeed] failed to get dt_image_t for '%s' at %p",
+             filename, mbuf);
+    return DT_IMAGEIO_LOAD_FAILED;
+  }
+
+  if(!img->exif_inited)
+    (void)dt_exif_read(img, filename);
 
   char filen[PATH_MAX] = { 0 };
   snprintf(filen, sizeof(filen), "%s", filename);
   FileReader f(filen);
-
-  std::unique_ptr<RawDecoder> d;
-  std::unique_ptr<const Buffer> m;
 
   try
   {
     dt_rawspeed_load_meta();
 
     dt_pthread_mutex_lock(&darktable.readFile_mutex);
-    m = f.readFile();
+    auto [storage, storageBuf] = f.readFile();
     dt_pthread_mutex_unlock(&darktable.readFile_mutex);
 
-    RawParser t(m.get());
-    d = t.getDecoder(meta);
+    RawParser t(storageBuf);
+    std::unique_ptr<RawDecoder> d = t.getDecoder(meta);
 
-    if(!d.get()) return DT_IMAGEIO_FILE_CORRUPTED;
+    if(!d.get()) return DT_IMAGEIO_UNSUPPORTED_FORMAT;
 
     d->failOnUnknown = true;
     d->checkSupport(meta);
@@ -142,7 +211,8 @@ dt_imageio_retval_t dt_imageio_open_rawspeed(dt_image_t *img, const char *filena
     RawImage r = d->mRaw;
 
     const auto errors = r->getErrors();
-    for(const auto &error : errors) fprintf(stderr, "[rawspeed] (%s) %s\n", img->filename, error.c_str());
+    for(const auto &error : errors)
+      dt_print(DT_DEBUG_ALWAYS, "[rawspeed] (%s) %s", img->filename, error.c_str());
 
     g_strlcpy(img->camera_maker, r->metadata.canonical_make.c_str(), sizeof(img->camera_maker));
     g_strlcpy(img->camera_model, r->metadata.canonical_model.c_str(), sizeof(img->camera_model));
@@ -186,21 +256,26 @@ dt_imageio_retval_t dt_imageio_open_rawspeed(dt_image_t *img, const char *filena
     };
 
     for(uint32_t i = 0; i < (sizeof(legacy_aliases) / sizeof(legacy_aliases[1])); i++)
-      if (!strcmp(legacy_aliases[i].origname, r->metadata.model.c_str())) {
+      if(!strcmp(legacy_aliases[i].origname, r->metadata.model.c_str()))
+      {
         g_strlcpy(img->camera_legacy_makermodel, legacy_aliases[i].mungedname, sizeof(img->camera_legacy_makermodel));
         break;
       }
 
     img->raw_black_level = r->blackLevel;
-    img->raw_white_point = r->whitePoint;
+    img->raw_white_point = r->whitePoint.value_or((1U << 16)-1);
 
-    if(r->blackLevelSeparate[0] == -1 || r->blackLevelSeparate[1] == -1 || r->blackLevelSeparate[2] == -1
-       || r->blackLevelSeparate[3] == -1)
+    // NOTE: while it makes sense to always sample black areas when they exist,
+    // black area handling is broken in rawspeed, so don't do that for now.
+    // https://github.com/darktable-org/rawspeed/issues/389
+    if(!r->blackLevelSeparate)
     {
       r->calculateBlackAreas();
     }
 
-    for(uint8_t i = 0; i < 4; i++) img->raw_black_level_separate[i] = r->blackLevelSeparate[i];
+    const auto bl = *(r->blackLevelSeparate->getAsArray1DRef());
+    for(uint8_t i = 0; i < 4; i++)
+      img->raw_black_level_separate[i] = bl(i);
 
     if(r->blackLevel == -1)
     {
@@ -211,7 +286,7 @@ dt_imageio_retval_t dt_imageio_open_rawspeed(dt_image_t *img, const char *filena
       }
       black /= 4.0f;
 
-      img->raw_black_level = CLAMP(black, 0, UINT16_MAX);
+      img->raw_black_level = CLAMP(roundf(black), 0, UINT16_MAX);
     }
 
     /*
@@ -222,89 +297,122 @@ dt_imageio_retval_t dt_imageio_open_rawspeed(dt_image_t *img, const char *filena
 
     /* free auto pointers on spot */
     d.reset();
-    m.reset();
+    storage.reset();
 
     // Grab the WB
-    for(int i = 0; i < 4; i++) img->wb_coeffs[i] = r->metadata.wbCoeffs[i];
-
-    // Get DefaultUserCrop
-    if (img->flags & DT_IMAGE_HAS_USERCROP)
-      dt_img_check_usercrop(img, filename);
-
-    img->buf_dsc.filters = 0u;
-    if(!r->isCFA)
+    if(r->metadata.wbCoeffs) 
     {
-      dt_imageio_retval_t ret = dt_imageio_open_rawspeed_sraw(img, r, mbuf);
-      return ret;
+      for(int i = 0; i < 4; i++)
+        img->wb_coeffs[i] = (*r->metadata.wbCoeffs)[i];
+    } 
+    else 
+    {
+      for(int i = 0; i < 4; i++)
+        img->wb_coeffs[i] = 0.0;
     }
 
-    if((r->getDataType() != TYPE_USHORT16) && (r->getDataType() != TYPE_FLOAT32)) return DT_IMAGEIO_FILE_CORRUPTED;
+    // Grab the Adobe coeffs
+    const int msize = r->metadata.colorMatrix.size();
+    for(int k = 0; k < 4; k++)
+      for(int i = 0; i < 3; i++)
+      {
+        const int idx = k*3 + i;
+        if(idx < msize)
+          img->adobe_XYZ_to_CAM[k][i] = float(r->metadata.colorMatrix[idx]);
+        else
+          img->adobe_XYZ_to_CAM[k][i] = 0.0f;
+      }
 
-    if((r->getBpp() != sizeof(uint16_t)) && (r->getBpp() != sizeof(float))) return DT_IMAGEIO_FILE_CORRUPTED;
+    // Get additional exif tags that are not cached in the database
+    dt_exif_img_check_additional_tags(img, filename);
 
-    if((r->getDataType() == TYPE_USHORT16) && (r->getBpp() != sizeof(uint16_t))) return DT_IMAGEIO_FILE_CORRUPTED;
-
-    if((r->getDataType() == TYPE_FLOAT32) && (r->getBpp() != sizeof(float))) return DT_IMAGEIO_FILE_CORRUPTED;
-
-    const float cpp = r->getCpp();
-    if(cpp != 1) return DT_IMAGEIO_FILE_CORRUPTED;
-
-    img->buf_dsc.channels = 1;
-
-    switch(r->getBpp())
+    if(r->getDataType() == TYPE_FLOAT32)
     {
-      case sizeof(uint16_t):
-        img->buf_dsc.datatype = TYPE_UINT16;
-        break;
-      case sizeof(float):
-        img->buf_dsc.datatype = TYPE_FLOAT;
-        break;
-      default:
-        return DT_IMAGEIO_FILE_CORRUPTED;
+      img->flags |= DT_IMAGE_HDR;
+
+      // We assume that float images should already be normalized.
+      // Also consider 1.0f in binary32 (legacy dt HDR files) as white point magic value;
+      // otherwise (e.g. HDRMerge files), let rawprepare normalize as usual.
+      if(r->whitePoint == 0x3F800000) img->raw_white_point = 1;
+      if(img->raw_white_point == 1)
+        for(int k = 0; k < 4; k++) img->dsc.processed_maximum[k] = 1.0f;
     }
+
+    img->dsc.filters = 0u;
 
     // dimensions of uncropped image
-    iPoint2D dimUncropped = r->getUncroppedDim();
+    const iPoint2D dimUncropped = r->getUncroppedDim();
     img->width = dimUncropped.x;
     img->height = dimUncropped.y;
 
     // dimensions of cropped image
-    iPoint2D dimCropped = r->dim;
+    const iPoint2D dimCropped = r->dim;
 
     // crop - Top,Left corner
-    iPoint2D cropTL = r->getCropOffset();
+    const iPoint2D cropTL = r->getCropOffset();
     img->crop_x = cropTL.x;
     img->crop_y = cropTL.y;
 
     // crop - Bottom,Right corner
-    iPoint2D cropBR = dimUncropped - dimCropped - cropTL;
+    const iPoint2D cropBR = dimUncropped - dimCropped - cropTL;
     img->crop_width = cropBR.x;
     img->crop_height = cropBR.y;
+    img->p_width = img->width - img->crop_x - img->crop_width;
+    img->p_height = img->height - img->crop_y - img->crop_height;
 
     img->fuji_rotation_pos = r->metadata.fujiRotationPos;
     img->pixel_aspect_ratio = (float)r->metadata.pixelAspectRatio;
 
+    if(!r->isCFA)
+    {
+      const dt_imageio_retval_t ret = dt_imageio_open_rawspeed_sraw(img, r, mbuf);
+      return ret;
+    }
+
+    if((r->getDataType() != TYPE_USHORT16) && (r->getDataType() != TYPE_FLOAT32))
+      return DT_IMAGEIO_UNSUPPORTED_FEATURE;
+
+    if((r->getBpp() != sizeof(uint16_t)) && (r->getBpp() != sizeof(float)))
+      return DT_IMAGEIO_UNSUPPORTED_FEATURE;
+
+    if((r->getDataType() == TYPE_USHORT16) && (r->getBpp() != sizeof(uint16_t)))
+      return DT_IMAGEIO_UNSUPPORTED_FEATURE;
+
+    if((r->getDataType() == TYPE_FLOAT32) && (r->getBpp() != sizeof(float)))
+      return DT_IMAGEIO_UNSUPPORTED_FEATURE;
+
+    const float cpp = r->getCpp();
+    if(cpp != 1) return DT_IMAGEIO_LOAD_FAILED;
+
+    img->dsc.channels = 1;
+
+    switch(r->getBpp())
+    {
+      case sizeof(uint16_t):
+        img->dsc.datatype = TYPE_UINT16;
+        img->dsc.bpp = sizeof(uint16_t);
+        break;
+      case sizeof(float):
+        img->dsc.datatype = TYPE_FLOAT;
+        img->dsc.bpp = sizeof(float);
+        break;
+      default:
+        return DT_IMAGEIO_UNSUPPORTED_FEATURE;
+    }
+
     // as the X-Trans filters comments later on states, these are for
     // cropped image, so we need to uncrop them.
-    img->buf_dsc.filters = dt_rawspeed_crop_dcraw_filters(r->cfa.getDcrawFilter(), cropTL.x, cropTL.y);
+    img->dsc.filters = dt_rawspeed_crop_dcraw_filters(r->cfa.getDcrawFilter(), cropTL.x, cropTL.y);
 
-    if(FILTERS_ARE_4BAYER(img->buf_dsc.filters)) img->flags |= DT_IMAGE_4BAYER;
+    if(FILTERS_ARE_4BAYER(img->dsc.filters)) img->flags |= DT_IMAGE_4BAYER;
 
-    if(img->buf_dsc.filters)
+    if(img->dsc.filters)
     {
       img->flags &= ~DT_IMAGE_LDR;
       img->flags |= DT_IMAGE_RAW;
-      if(r->getDataType() == TYPE_FLOAT32)
-      {
-        img->flags |= DT_IMAGE_HDR;
-
-        // we assume that image is normalized before.
-        // FIXME: not true for hdrmerge DNG's.
-        for(int k = 0; k < 4; k++) img->buf_dsc.processed_maximum[k] = 1.0f;
-      }
 
       // special handling for x-trans sensors
-      if(img->buf_dsc.filters == 9u)
+      if(img->dsc.filters == 9u)
       {
         // get 6x6 CFA offset from top left of cropped image
         // NOTE: This is different from how things are done with Bayer
@@ -315,15 +423,20 @@ dt_imageio_retval_t dt_imageio_open_rawspeed(dt_image_t *img, const char *filena
         for(int i = 0; i < 6; ++i)
           for(int j = 0; j < 6; ++j)
           {
-            img->buf_dsc.xtrans[j][i] = r->cfa.getColorAt(i % 6, j % 6);
+            img->dsc.xtrans[j][i] = (uint8_t)r->cfa.getColorAt(i % 6, j % 6);
           }
       }
     }
     // if buf is NULL, we quit the fct here
-    if(!mbuf) return DT_IMAGEIO_OK;
+    if(!mbuf)
+    {
+      img->dsc.cst = IOP_CS_RAW;
+      img->loader = LOADER_RAWSPEED;
+      return DT_IMAGEIO_OK;
+    }
 
     void *buf = dt_mipmap_cache_alloc(mbuf, img);
-    if(!buf) return DT_IMAGEIO_CACHE_FULL;
+    if(IS_NULL_PTR(buf)) return DT_IMAGEIO_CACHE_FULL;
 
     /*
      * since we do not want to crop black borders at this stage,
@@ -337,17 +450,75 @@ dt_imageio_retval_t dt_imageio_open_rawspeed(dt_image_t *img, const char *filena
     const size_t bufSize_rawspeed = (size_t)r->pitch * dimUncropped.y;
     if(bufSize_mipmap == bufSize_rawspeed)
     {
-      memcpy(buf, r->getDataUncropped(0, 0), bufSize_mipmap);
+      memcpy(buf, (char *)(&(r->getByteDataAsUncroppedArray2DRef()(0, 0))), bufSize_mipmap);
     }
     else
     {
-      dt_imageio_flip_buffers((char *)buf, (char *)r->getDataUncropped(0, 0), r->getBpp(), dimUncropped.x,
-                              dimUncropped.y, dimUncropped.x, dimUncropped.y, r->pitch, ORIENTATION_NONE);
+      dt_imageio_flip_buffers((char *)buf, (char *)(&(r->getByteDataAsUncroppedArray2DRef()(0, 0))), r->getBpp(),
+                              dimUncropped.x, dimUncropped.y, dimUncropped.x, dimUncropped.y, r->pitch,
+                              ORIENTATION_NONE);
     }
+
+    //  Check if the camera is missing samples
+    const Camera *cam = meta->getCamera(r->metadata.make.c_str(),
+                                        r->metadata.model.c_str(),
+                                        r->metadata.mode.c_str());
+
+    if(cam && cam->supportStatus == Camera::SupportStatus::SupportedNoSamples)
+      img->camera_missing_sample = TRUE;
+  }
+  catch(const rawspeed::IOException &exc)
+  {
+    dt_print(DT_DEBUG_ALWAYS, "[rawspeed] (%s) I/O error: %s", img->filename, exc.what());
+    return DT_IMAGEIO_IOERROR;
+  }
+  catch(const rawspeed::FileIOException &exc)
+  {
+    dt_print(DT_DEBUG_ALWAYS, "[rawspeed] (%s) File I/O error: %s", img->filename, exc.what());
+    return DT_IMAGEIO_IOERROR;
+  }
+  catch(const rawspeed::RawDecoderException &exc)
+  {
+    const char *msg = exc.what();
+    // FIXME FIXME
+    // The following is a nasty hack which will break if exception messages change.
+    // The proper way to handle this is to add two new exception types to Rawspeed and
+    // have them throw the appropriate ones on encountering an unsupported camera model
+    // or unsupported feature (e.g. bit depth, compression, aspect ratio mode, ...)
+    if(msg && (strstr(msg, "Camera not supported") || strstr(msg, "not supported, and not allowed to guess")))
+    {
+      dt_print(DT_DEBUG_ALWAYS, "[rawspeed] Unsupported camera model for %s", img->filename);
+      return DT_IMAGEIO_UNSUPPORTED_CAMERA;
+    }
+    else if (msg && strstr(msg, "supported"))
+    {
+      dt_print(DT_DEBUG_ALWAYS, "[rawspeed] (%s) %s", img->filename, msg);
+      return DT_IMAGEIO_UNSUPPORTED_FEATURE;
+    }
+    else
+    {
+      dt_print(DT_DEBUG_ALWAYS, "[rawspeed] %s corrupt: %s", img->filename, exc.what());
+      // We can end up here if the loader is called on what is actually
+      // a TIFF file, which mistakenly contains the signature of a raw
+      // format in a TIFF container. So it is very important that the
+      // return code from here directs the execution path through the
+      // fallback loader chain.
+      return DT_IMAGEIO_UNSUPPORTED_FORMAT;
+    }
+  }
+  catch(const rawspeed::RawParserException &exc)
+  {
+    dt_print(DT_DEBUG_ALWAYS, "[rawspeed] (%s) CIFF/FIFF error: %s", img->filename, exc.what());
+    return DT_IMAGEIO_UNSUPPORTED_FORMAT;
+  }
+  catch(const rawspeed::CameraMetadataException &exc)
+  {
+    dt_print(DT_DEBUG_ALWAYS, "[rawspeed] (%s) metadata error: %s", img->filename, exc.what());
+    return DT_IMAGEIO_UNSUPPORTED_FEATURE;
   }
   catch(const std::exception &exc)
   {
-    printf("[rawspeed] (%s) %s\n", img->filename, exc.what());
+    dt_print(DT_DEBUG_ALWAYS, "[rawspeed] (%s) %s", img->filename, exc.what());
 
     /* if an exception is raised lets not retry or handle the
      specific ones, consider the file as corrupted */
@@ -355,106 +526,151 @@ dt_imageio_retval_t dt_imageio_open_rawspeed(dt_image_t *img, const char *filena
   }
   catch(...)
   {
-    printf("Unhandled exception in imageio_rawspeed\n");
+    dt_print(DT_DEBUG_ALWAYS, "[rawspeed] unhandled exception in imageio_rawspeed");
     return DT_IMAGEIO_FILE_CORRUPTED;
   }
+
+  img->dsc.cst = IOP_CS_RAW;
+  img->loader = LOADER_RAWSPEED;
 
   return DT_IMAGEIO_OK;
 }
 
-dt_imageio_retval_t dt_imageio_open_rawspeed_sraw(dt_image_t *img, RawImage r, dt_mipmap_buffer_t *mbuf)
+dt_imageio_retval_t dt_imageio_open_rawspeed_sraw(dt_image_t *img,
+                                                  const RawImage r,
+                                                  dt_mipmap_buffer_t *mbuf)
 {
   // sraw aren't real raw, but not ldr either (need white balance and stuff)
   img->flags &= ~DT_IMAGE_LDR;
   img->flags &= ~DT_IMAGE_RAW;
-
-  img->width = r->dim.x;
-  img->height = r->dim.y;
+  img->flags |= DT_IMAGE_S_RAW;
 
   // actually we want to store full floats here:
-  img->buf_dsc.channels = 4;
-  img->buf_dsc.datatype = TYPE_FLOAT;
+  img->dsc.channels = 4;
+  img->dsc.datatype = TYPE_FLOAT;
+  img->dsc.bpp = 4 * sizeof(float);
 
-  if(r->getDataType() != TYPE_USHORT16) return DT_IMAGEIO_FILE_CORRUPTED;
+  if(r->getDataType() != TYPE_USHORT16 && r->getDataType() != TYPE_FLOAT32)
+    return DT_IMAGEIO_UNSUPPORTED_FEATURE;
 
   const uint32_t cpp = r->getCpp();
   if(cpp != 1 && cpp != 3 && cpp != 4) return DT_IMAGEIO_FILE_CORRUPTED;
 
   // if buf is NULL, we quit the fct here
-  if(!mbuf) return DT_IMAGEIO_OK;
+  if(!mbuf)
+  {
+    img->dsc.cst = IOP_CS_RAW;
+    img->loader = LOADER_RAWSPEED;
+    return DT_IMAGEIO_OK;
+  }
 
-  // We test for monochrome before allocating the mipmap cache 
-  // We set the flag and add the tag only once. 
-  if((cpp == 1) && !(img->flags & DT_IMAGE_MONOCHROME))
-    {
-      guint tagid = 0;
-      char tagname[64];
-      snprintf(tagname, sizeof(tagname), "darktable|mode|monochrome");
-      dt_tag_new(tagname, &tagid);
-      dt_tag_attach(tagid, img->id);
-      img->flags |= DT_IMAGE_MONOCHROME;
-    }
+  if(cpp == 1) img->flags |= DT_IMAGE_MONOCHROME;
+
   void *buf = dt_mipmap_cache_alloc(mbuf, img);
-  if(!buf) return DT_IMAGEIO_CACHE_FULL;
+  if(IS_NULL_PTR(buf)) return DT_IMAGEIO_CACHE_FULL;
+
+  const int height = img->height;
+  const int width = img->width;
 
   if(cpp == 1)
   {
-/*
- * monochrome image (e.g. Leica M9 monochrom),
- * we need to copy data from only channel to each of 3 channels
- */
+    /*
+     * monochrome image (e.g. Leica M9 monochrom),
+     * we need to copy data from only channel to each of 3 channels
+     */
 
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-    schedule(static) \
-    dt_omp_firstprivate(cpp) \
-    shared(r, img, buf)
-#endif
-    for(int j = 0; j < img->height; j++)
+    if(r->getDataType() == TYPE_USHORT16)
     {
-      const uint16_t *in = (uint16_t *) r->getData(0, j);
-      float *out = ((float *)buf) + (size_t)4 * j * img->width;
-
-      for(int i = 0; i < img->width; i++, in += cpp, out += 4)
+      __OMP_PARALLEL_FOR_CPP__(shared(r) firstprivate(height, width, buf, cpp))
+      for(int j = 0; j < height; j++)
       {
-        for(int k = 0; k < 3; k++)
+        const Array2DRef<uint16_t> in = r->getU16DataAsUncroppedArray2DRef();
+        float *out = ((float *)buf) + (size_t)4 * j * width;
+
+        for(int i = 0; i < width; i++, out += 4)
         {
-          out[k] = (float)*in / (float)UINT16_MAX;
+          out[0] = out[1] = out[2] = (float)in(j, cpp * i) / (float)UINT16_MAX;
+          out[3] = 0.0f;
         }
       }
+      
+    }
+    else // r->getDataType() == TYPE_FLOAT32
+    {
+      __OMP_PARALLEL_FOR_CPP__(shared(r) firstprivate(height, width, buf, cpp))
+      for(int j = 0; j < height; j++)
+      {
+        const Array2DRef<float> in = r->getF32DataAsUncroppedArray2DRef();
+        float *out = ((float *)buf) + (size_t)4 * j * width;
+
+        for(int i = 0; i < width; i++, out += 4)
+        {
+          out[0] = out[1] = out[2] = in(j, cpp * i);
+          out[3] = 0.0f;
+        }
+      }
+      
     }
   }
   else // case cpp == 3 or 4
   {
-/*
- * standard 3-ch image
- * just copy 3 ch to 3 ch
- */
+    /*
+     * standard 3-ch image
+     * just copy 3 ch to 3 ch
+     */
 
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-    schedule(static) \
-    dt_omp_firstprivate(cpp) \
-    shared(r, img, buf)
-#endif
-    for(int j = 0; j < img->height; j++)
+    if(r->getDataType() == TYPE_USHORT16)
     {
-      const uint16_t *in = (uint16_t *) r->getData(0, j);
-      float *out = ((float *)buf) + (size_t)4 * j * img->width;
-
-      for(int i = 0; i < img->width; i++, in += cpp, out += 4)
+      __OMP_PARALLEL_FOR_CPP__(shared(r) firstprivate(height, width, buf, cpp))
+      for(int j = 0; j < height; j++)
       {
-        for(int k = 0; k < 3; k++)
+        const Array2DRef<uint16_t> in = r->getU16DataAsUncroppedArray2DRef();
+        float *out = ((float *)buf) + (size_t)4 * j * width;
+
+        for(int i = 0; i < width; i++, out += 4)
         {
-          out[k] = (float)in[k] / (float)UINT16_MAX;
+          for(int k = 0; k < 3; k++)
+            out[k] = (float)in(j, cpp * i + k) / (float)UINT16_MAX;
+          out[3] = 0.0f;
         }
       }
+      
+    }
+    else // r->getDataType() == TYPE_FLOAT32
+    {
+      __OMP_PARALLEL_FOR_CPP__(shared(r) firstprivate(height, width, buf, cpp))
+      for(int j = 0; j < height; j++)
+      {
+        const Array2DRef<float> in = r->getF32DataAsUncroppedArray2DRef();
+        float *out = ((float *)buf) + (size_t)4 * j * width;
+
+        for(int i = 0; i < width; i++, out += 4)
+        {
+          for(int k = 0; k < 3; k++)
+            out[k] = in(j, cpp * i + k);
+          out[3] = 0.0f;
+        }
+      }
+      
     }
   }
+
+  img->dsc.cst = IOP_CS_RGB;
+  img->loader = LOADER_RAWSPEED;
+
+  //  Check if the camera is missing samples
+  const Camera *cam = meta->getCamera(r->metadata.make.c_str(),
+                                      r->metadata.model.c_str(),
+                                      r->metadata.mode.c_str());
+
+  if(cam && cam->supportStatus == Camera::SupportStatus::SupportedNoSamples)
+    img->camera_missing_sample = TRUE;
 
   return DT_IMAGEIO_OK;
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

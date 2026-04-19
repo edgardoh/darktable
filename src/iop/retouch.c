@@ -1,23 +1,46 @@
 /*
     This file is part of darktable,
-    copyright (c) 2011 johannes hanika.
-    copyright (c) 2017 edgardo hoszowski.
-
+    Copyright (C) 2017-2019 Edgardo Hoszowski.
+    Copyright (C) 2018 Alexandre Prokoudine.
+    Copyright (C) 2018-2020, 2023-2026 Aurélien PIERRE.
+    Copyright (C) 2018-2022 Pascal Obry.
+    Copyright (C) 2018 rawfiner.
+    Copyright (C) 2019-2022 Aldric Renaudin.
+    Copyright (C) 2019 Andreas Schneider.
+    Copyright (C) 2019-2020, 2022 Diederik Ter Rahe.
+    Copyright (C) 2019 emeikei.
+    Copyright (C) 2019 luzpaz.
+    Copyright (C) 2019 Tobias Ellinghaus.
+    Copyright (C) 2020 Chris Elston.
+    Copyright (C) 2020-2021 Hubert Kowalski.
+    Copyright (C) 2020 Marco.
+    Copyright (C) 2020 Mark-64.
+    Copyright (C) 2020-2021 Ralf Brown.
+    Copyright (C) 2020 Ulrich Pegelow.
+    Copyright (C) 2021 Dan Torop.
+    Copyright (C) 2021 lhietal.
+    Copyright (C) 2022 Hanno Schwalm.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 Philipp Lutz.
+    Copyright (C) 2023 Alynx Zhou.
+    Copyright (C) 2025-2026 Guillaume Stutin.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
 #ifdef HAVE_CONFIG_H
+#include "common/darktable.h"
 #include "config.h"
 #endif
 #include "bauhaus/bauhaus.h"
@@ -27,19 +50,23 @@
 #include "common/dwt.h"
 #include "common/gaussian.h"
 #include "common/heal.h"
+#include "common/imagebuf.h"
 #include "common/opencl.h"
 #include "develop/blend.h"
 #include "develop/imageop_math.h"
+#include "develop/imageop_gui.h"
 #include "develop/masks.h"
+#include "develop/tiling.h"
+#include "gui/actions/menu.h"
 #include "iop/iop_api.h"
 #include "dtgtk/drawingarea.h"
-#include "gui/accelerators.h"
+
 #include "gui/color_picker_proxy.h"
 #include <stdlib.h>
 
 // this is the version of the modules parameters,
 // and includes version information about compile-time dt
-DT_MODULE_INTROSPECTION(1, dt_iop_retouch_params_t)
+DT_MODULE_INTROSPECTION(3, dt_iop_retouch_params_t)
 
 #define RETOUCH_NO_FORMS 300
 #define RETOUCH_MAX_SCALES 15
@@ -51,46 +78,46 @@ DT_MODULE_INTROSPECTION(1, dt_iop_retouch_params_t)
 typedef enum dt_iop_retouch_drag_types_t {
   DT_IOP_RETOUCH_WDBAR_DRAG_TOP = 1,
   DT_IOP_RETOUCH_WDBAR_DRAG_BOTTOM = 2,
-  DT_IOP_RETOUCH_LVLBAR_DRAG_LEFT = 3,
-  DT_IOP_RETOUCH_LVLBAR_DRAG_MIDDLE = 4,
-  DT_IOP_RETOUCH_LVLBAR_DRAG_RIGHT = 5
 } dt_iop_retouch_drag_types_t;
 
 typedef enum dt_iop_retouch_fill_modes_t {
-  DT_IOP_RETOUCH_FILL_ERASE = 0,
-  DT_IOP_RETOUCH_FILL_COLOR = 1
+  DT_IOP_RETOUCH_FILL_ERASE = 0, // $DESCRIPTION: "erase"
+  DT_IOP_RETOUCH_FILL_COLOR = 1  // $DESCRIPTION: "color"
 } dt_iop_retouch_fill_modes_t;
 
 typedef enum dt_iop_retouch_blur_types_t {
-  DT_IOP_RETOUCH_BLUR_GAUSSIAN = 0,
-  DT_IOP_RETOUCH_BLUR_BILATERAL = 1
+  DT_IOP_RETOUCH_BLUR_GAUSSIAN = 0, // $DESCRIPTION: "gaussian"
+  DT_IOP_RETOUCH_BLUR_BILATERAL = 1 // $DESCRIPTION: "bilateral"
 } dt_iop_retouch_blur_types_t;
 
 typedef enum dt_iop_retouch_algo_type_t {
-  DT_IOP_RETOUCH_CLONE = 1,
-  DT_IOP_RETOUCH_HEAL = 2,
-  DT_IOP_RETOUCH_BLUR = 3,
-  DT_IOP_RETOUCH_FILL = 4
+  DT_IOP_RETOUCH_NONE = 0,  // $DESCRIPTION: "unused"
+  DT_IOP_RETOUCH_CLONE = 1, // $DESCRIPTION: "clone"
+  DT_IOP_RETOUCH_HEAL = 2,  // $DESCRIPTION: "heal"
+  DT_IOP_RETOUCH_BLUR = 3,  // $DESCRIPTION: "blur"
+  DT_IOP_RETOUCH_FILL = 4   // $DESCRIPTION: "fill"
 } dt_iop_retouch_algo_type_t;
 
 typedef struct dt_iop_retouch_form_data_t
 {
   int formid; // from masks, form->formid
   int scale;  // 0==original image; 1..RETOUCH_MAX_SCALES==scale; RETOUCH_MAX_SCALES+1==residual
-  dt_iop_retouch_algo_type_t algorithm; // clone, heal, blur, fill
+  dt_iop_retouch_algo_type_t algorithm;  // clone, heal, blur, fill
 
-  int blur_type;     // gaussian, bilateral
-  float blur_radius; // radius for blur algorithm
+  dt_iop_retouch_blur_types_t blur_type; // gaussian, bilateral
+  float blur_radius;                     // radius for blur algorithm
 
-  int fill_mode;         // mode for fill algorithm, erase or fill with color
-  float fill_color[3];   // color for fill algorithm
-  float fill_brightness; // value to be added to the color
+  dt_iop_retouch_fill_modes_t fill_mode; // mode for fill algorithm, erase or fill with color
+  float fill_color[3];                   // color for fill algorithm
+  float fill_brightness;                 // value to be added to the color
+  int distort_mode; // module v1 => 1, otherwise 2. mode 1 as issues if there's distortion before this module
 } dt_iop_retouch_form_data_t;
 
 typedef struct retouch_user_data_t
 {
   dt_iop_module_t *self;
-  dt_dev_pixelpipe_iop_t *piece;
+  const dt_dev_pixelpipe_t *pipe;
+  const dt_dev_pixelpipe_iop_t *piece;
   dt_iop_roi_t roi;
   int display_scale;
   int mask_display;
@@ -101,26 +128,25 @@ typedef struct dt_iop_retouch_params_t
 {
   dt_iop_retouch_form_data_t rt_forms[RETOUCH_NO_FORMS]; // array of masks index and additional data
 
-  dt_iop_retouch_algo_type_t algorithm; // clone, heal, blur, fill
+  dt_iop_retouch_algo_type_t algorithm; // $DEFAULT: DT_IOP_RETOUCH_HEAL clone, heal, blur, fill
 
-  int num_scales; // number of wavelets scales
-  int curr_scale; // current wavelet scale
-  int merge_from_scale;
+  int num_scales;       // $DEFAULT: 0 number of wavelets scales
+  int curr_scale;       // $DEFAULT: 0 current wavelet scale
+  int merge_from_scale; // $DEFAULT: 0
 
   float preview_levels[3];
 
-  int blur_type;     // gaussian, bilateral
-  float blur_radius; // radius for blur algorithm
+  dt_iop_retouch_blur_types_t blur_type; // $DEFAULT: DT_IOP_RETOUCH_BLUR_GAUSSIAN $DESCRIPTION: "blur type" gaussian, bilateral
+  float blur_radius; // $MIN: 0.1 $MAX: 200.0 $DEFAULT: 10.0 $DESCRIPTION: "blur radius" radius for blur algorithm
 
-  int fill_mode;         // mode for fill algorithm, erase or fill with color
-  float fill_color[3];   // color for fill algorithm
-  float fill_brightness; // value to be added to the color
+  dt_iop_retouch_fill_modes_t fill_mode; // $DEFAULT: DT_IOP_RETOUCH_FILL_ERASE $DESCRIPTION: "fill mode" mode for fill algorithm, erase or fill with color
+  float fill_color[3];   // $DEFAULT: 0.0 color for fill algorithm
+  float fill_brightness; // $MIN: -1.0 $MAX: 1.0 $DESCRIPTION: "brightness" value to be added to the color
+  int max_heal_iter;     // $DEFAULT: 2000 $DESCRIPTION: "max_iter" numbe of iteration for heal algorithm
 } dt_iop_retouch_params_t;
 
 typedef struct dt_iop_retouch_gui_data_t
 {
-  dt_pthread_mutex_t lock;
-
   int copied_scale; // scale to be copied to another scale
   int mask_display; // should we expose masks?
   int suppress_mask;         // do not process masks
@@ -130,18 +156,23 @@ typedef struct dt_iop_retouch_gui_data_t
   float preview_levels[3];   // values for the levels
   int first_scale_visible;   // 1st scale visible at current zoom level
 
-  GtkLabel *label_form;                                                   // display number of forms
-  GtkLabel *label_form_selected;                                          // display number of forms selected
-  GtkWidget *bt_edit_masks, *bt_path, *bt_circle, *bt_ellipse, *bt_brush; // shapes
-  GtkWidget *bt_clone, *bt_heal, *bt_blur, *bt_fill;                      // algorithms
-  GtkWidget *bt_showmask, *bt_suppress;                                   // suppress & show masks
+  GtkLabel *label_form;                                                      // display number of forms
+  GtkLabel *label_form_selected;                                             // display number of forms selected
+  GtkWidget *bt_edit_masks, *bt_polygon, *bt_circle, *bt_ellipse, *bt_brush; // shapes
+  GtkWidget *bt_clone, *bt_heal, *bt_blur, *bt_fill;                         // algorithms
+  GtkWidget *bt_showmask, *bt_suppress;                                      // suppress & show masks
 
   GtkWidget *wd_bar; // wavelet decompose bar
   GtkLabel *lbl_num_scales;
   GtkLabel *lbl_curr_scale;
   GtkLabel *lbl_merge_from_scale;
   float wdbar_mouse_x, wdbar_mouse_y;
+  int curr_scale; // scale box under mouse
   gboolean is_dragging;
+  gboolean upper_cursor; // mouse on merge from scale cursor
+  gboolean lower_cursor; // mouse on num scales cursor
+  gboolean upper_margin; // mouse on the upper band
+  gboolean lower_margin; // mouse on the lower band
 
   GtkWidget *bt_display_wavelet_scale; // show decomposed scale
 
@@ -149,8 +180,9 @@ typedef struct dt_iop_retouch_gui_data_t
   GtkWidget *bt_paste_scale;
 
   GtkWidget *vbox_preview_scale;
-  GtkWidget *preview_levels_bar;
-  float lvlbar_mouse_x, lvlbar_mouse_y;
+
+  GtkDarktableGradientSlider *preview_levels_gslider;
+
   GtkWidget *bt_auto_levels;
 
   GtkWidget *vbox_blur;
@@ -159,15 +191,13 @@ typedef struct dt_iop_retouch_gui_data_t
 
   GtkWidget *vbox_fill;
   GtkWidget *hbox_color_pick;
-  GtkWidget *colorpick;          // select a specific color
-  GtkToggleButton *colorpicker; // pick a color from the picture
+  GtkWidget *colorpick;   // select a specific color
+  GtkWidget *colorpicker; // pick a color from the picture
 
   GtkWidget *cmb_fill_mode;
   GtkWidget *sl_fill_brightness;
 
   GtkWidget *sl_mask_opacity; // draw mask opacity
-
-  dt_iop_color_picker_t color_picker;
 } dt_iop_retouch_gui_data_t;
 
 typedef struct dt_iop_retouch_params_t dt_iop_retouch_data_t;
@@ -190,265 +220,157 @@ typedef struct dt_iop_retouch_global_data_t
 // this returns a translatable name
 const char *name()
 {
-  return _("retouch");
+  return _("re_touch");
+}
+
+const char *aliases()
+{
+  return _("split-frequency|healing|cloning|stamp");
+}
+
+
+const char **description(struct dt_iop_module_t *self)
+{
+  return dt_iop_set_description(self, _("remove and clone spots, perform split-frequency skin editing"),
+                                      _("corrective"),
+                                      _("linear, RGB, scene-referred"),
+                                      _("geometric and frequential, RGB"),
+                                      _("linear, RGB, scene-referred"));
 }
 
 int default_group()
 {
-  return IOP_GROUP_CORRECT;
+  return IOP_GROUP_REPAIR;
 }
 
 int flags()
 {
-  return IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_NO_MASKS;
+  return IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_NO_MASKS | IOP_FLAGS_INTERNAL_MASKS;
 }
 
-int default_colorspace(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
+int default_colorspace(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece)
 {
-  return iop_cs_rgb;
+  return IOP_CS_RGB;
 }
 
-//---------------------------------------------------------------------------------
-// draw buttons
-//---------------------------------------------------------------------------------
+static int rt_shape_is_being_added(dt_iop_module_t *self, const int shape_type);
 
-#define PREAMBLE                                                                                                  \
-  cairo_save(cr);                                                                                                 \
-  const gint s = MIN(w, h);                                                                                       \
-  cairo_translate(cr, x + (w / 2.0) - (s / 2.0), y + (h / 2.0) - (s / 2.0));                                      \
-  cairo_scale(cr, s, s);                                                                                          \
-  cairo_push_group(cr);                                                                                           \
-  cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 1.0);                                                                  \
-  cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);                                                                   \
-  cairo_set_line_width(cr, 0.1);
-
-#define POSTAMBLE                                                                                                 \
-  cairo_pop_group_to_source(cr);                                                                                  \
-  cairo_paint_with_alpha(cr, flags &CPF_ACTIVE ? 1.0 : 0.5);                                                      \
-  cairo_restore(cr);
-
-static void _retouch_cairo_paint_tool_clone(cairo_t *cr, const gint x, const gint y, const gint w, const gint h,
-                                            const gint flags, void *data)
+int legacy_params(dt_iop_module_t *self, const void *const old_params, const int old_version, void *new_params,
+                  const int new_version)
 {
-  PREAMBLE;
-
-  cairo_arc(cr, 0.65, 0.35, 0.35, 0, 2 * M_PI);
-  cairo_stroke(cr);
-
-  cairo_arc(cr, 0.35, 0.65, 0.35, 0, 2 * M_PI);
-  cairo_stroke(cr);
-
-  POSTAMBLE;
-}
-
-static void _retouch_cairo_paint_tool_heal(cairo_t *cr, const gint x, const gint y, const gint w, const gint h,
-                                           const gint flags, void *data)
-{
-  PREAMBLE;
-
-  cairo_rectangle(cr, 0., 0., 1., 1.);
-  cairo_fill(cr);
-
-  cairo_set_source_rgba(cr, .74, 0.13, 0.13, 1.0);
-  cairo_set_line_width(cr, 0.3);
-
-  cairo_move_to(cr, 0.5, 0.18);
-  cairo_line_to(cr, 0.5, 0.82);
-  cairo_move_to(cr, 0.18, 0.5);
-  cairo_line_to(cr, 0.82, 0.5);
-  cairo_stroke(cr);
-
-  POSTAMBLE;
-}
-
-static void _retouch_cairo_paint_tool_fill(cairo_t *cr, const gint x, const gint y, const gint w, const gint h,
-                                           const gint flags, void *data)
-{
-  PREAMBLE;
-
-  cairo_move_to(cr, 0.1, 0.1);
-  cairo_line_to(cr, 0.2, 0.1);
-  cairo_line_to(cr, 0.2, 0.9);
-  cairo_line_to(cr, 0.8, 0.9);
-  cairo_line_to(cr, 0.8, 0.1);
-  cairo_line_to(cr, 0.9, 0.1);
-  cairo_stroke(cr);
-  cairo_rectangle(cr, 0.2, 0.4, .6, .5);
-  cairo_fill(cr);
-  cairo_stroke(cr);
-
-  POSTAMBLE;
-}
-
-static void _retouch_cairo_paint_tool_blur(cairo_t *cr, gint x, gint y, gint w, gint h, gint flags, void *data)
-{
-  PREAMBLE;
-
-  cairo_pattern_t *pat = NULL;
-  pat = cairo_pattern_create_radial(.5, .5, 0.005, .5, .5, .5);
-  cairo_pattern_add_color_stop_rgba(pat, 0.0, 1, 1, 1, 1);
-  cairo_pattern_add_color_stop_rgba(pat, 1.0, 1, 1, 1, 0.1);
-  cairo_set_source(cr, pat);
-
-  cairo_set_line_width(cr, 0.125);
-  cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-  cairo_arc(cr, 0.5, 0.5, 0.45, 0, 2 * M_PI);
-  cairo_fill(cr);
-
-  cairo_pattern_destroy(pat);
-
-  POSTAMBLE;
-}
-
-static void _retouch_cairo_paint_paste_forms(cairo_t *cr, const gint x, const gint y, const gint w, const gint h,
-                                             const gint flags, void *data)
-{
-  PREAMBLE;
-
-  if(flags & CPF_ACTIVE)
+  if(old_version == 1 && new_version == 3)
   {
-    cairo_set_source_rgba(cr, .75, 0.75, 0.75, 1.0);
-    cairo_arc(cr, 0.5, 0.5, 0.40, 0, 2 * M_PI);
-    cairo_fill(cr);
-  }
-  else
-  {
-    cairo_move_to(cr, 0.1, 0.5);
-    cairo_line_to(cr, 0.9, 0.5);
-    cairo_line_to(cr, 0.5, 0.9);
-    cairo_line_to(cr, 0.1, 0.5);
-    cairo_stroke(cr);
-    cairo_move_to(cr, 0.1, 0.5);
-    cairo_line_to(cr, 0.9, 0.5);
-    cairo_line_to(cr, 0.5, 0.9);
-    cairo_line_to(cr, 0.1, 0.5);
-    cairo_fill(cr);
-
-    cairo_move_to(cr, 0.4, 0.1);
-    cairo_line_to(cr, 0.6, 0.1);
-    cairo_line_to(cr, 0.6, 0.5);
-    cairo_line_to(cr, 0.4, 0.5);
-    cairo_stroke(cr);
-    cairo_move_to(cr, 0.4, 0.1);
-    cairo_line_to(cr, 0.6, 0.1);
-    cairo_line_to(cr, 0.6, 0.5);
-    cairo_line_to(cr, 0.4, 0.5);
-    cairo_fill(cr);
-  }
-
-  POSTAMBLE;
-}
-
-static void _retouch_cairo_paint_cut_forms(cairo_t *cr, const gint x, const gint y, const gint w, const gint h,
-                                           const gint flags, void *data)
-{
-  PREAMBLE;
-
-  if(flags & CPF_ACTIVE)
-  {
-    cairo_move_to(cr, 0.11, 0.25);
-    cairo_line_to(cr, 0.89, 0.75);
-    cairo_move_to(cr, 0.25, 0.11);
-    cairo_line_to(cr, 0.75, 0.89);
-    cairo_stroke(cr);
-
-    cairo_arc(cr, 0.89, 0.53, 0.17, 0, 2 * M_PI);
-    cairo_stroke(cr);
-
-    cairo_arc(cr, 0.53, 0.89, 0.17, 0, 2 * M_PI);
-    cairo_stroke(cr);
-  }
-  else
-  {
-    cairo_move_to(cr, 0.01, 0.35);
-    cairo_line_to(cr, 0.99, 0.65);
-    cairo_move_to(cr, 0.35, 0.01);
-    cairo_line_to(cr, 0.65, 0.99);
-    cairo_stroke(cr);
-
-    cairo_arc(cr, 0.89, 0.53, 0.17, 0, 2 * M_PI);
-    cairo_stroke(cr);
-
-    cairo_arc(cr, 0.53, 0.89, 0.17, 0, 2 * M_PI);
-    cairo_stroke(cr);
-  }
-
-  POSTAMBLE;
-}
-
-static void _retouch_cairo_paint_display_wavelet_scale(cairo_t *cr, const gint x, const gint y, const gint w,
-                                                       const gint h, const gint flags, void *data)
-{
-  PREAMBLE;
-
-  if(flags & CPF_ACTIVE)
-  {
-    float x1 = 0.2f;
-    float y1 = 1.f;
-
-    cairo_move_to(cr, x1, y1);
-
-    const int steps = 4;
-    const float delta = 1. / (float)steps;
-    for(int i = 0; i < steps; i++)
+    typedef struct dt_iop_retouch_form_data_v1_t
     {
-      y1 -= delta;
-      cairo_line_to(cr, x1, y1);
-      x1 += delta;
-      if(x1 > .9) x1 = .9;
-      cairo_line_to(cr, x1, y1);
+      int formid; // from masks, form->formid
+      int scale;  // 0==original image; 1..RETOUCH_MAX_SCALES==scale; RETOUCH_MAX_SCALES+1==residual
+      dt_iop_retouch_algo_type_t algorithm; // clone, heal, blur, fill
+
+      dt_iop_retouch_blur_types_t blur_type; // gaussian, bilateral
+      float blur_radius;                     // radius for blur algorithm
+
+      dt_iop_retouch_fill_modes_t fill_mode; // mode for fill algorithm, erase or fill with color
+      float fill_color[3];                   // color for fill algorithm
+      float fill_brightness;                 // value to be added to the color
+    } dt_iop_retouch_form_data_v1_t;
+    typedef struct dt_iop_retouch_params_v1_t
+    {
+      dt_iop_retouch_form_data_v1_t rt_forms[RETOUCH_NO_FORMS]; // array of masks index and additional data
+
+      dt_iop_retouch_algo_type_t algorithm; // $DEFAULT: DT_IOP_RETOUCH_HEAL clone, heal, blur, fill
+
+      int num_scales;       // $DEFAULT: 0 number of wavelets scales
+      int curr_scale;       // $DEFAULT: 0 current wavelet scale
+      int merge_from_scale; // $DEFAULT: 0
+
+      float preview_levels[3];
+
+      dt_iop_retouch_blur_types_t blur_type; // $DEFAULT: DT_IOP_RETOUCH_BLUR_GAUSSIAN $DESCRIPTION: "blur type"
+                                             // gaussian, bilateral
+      float blur_radius; // $MIN: 0.1 $MAX: 200.0 $DEFAULT: 10.0 $DESCRIPTION: "blur radius" radius for blur
+                         // algorithm
+
+      dt_iop_retouch_fill_modes_t fill_mode; // $DEFAULT: DT_IOP_RETOUCH_FILL_ERASE $DESCRIPTION: "fill mode" mode
+                                             // for fill algorithm, erase or fill with color
+      float fill_color[3];                   // $DEFAULT: 0.0 color for fill algorithm
+      float fill_brightness; // $MIN: -1.0 $MAX: 1.0 $DESCRIPTION: "brightness" value to be added to the color
+    } dt_iop_retouch_params_v1_t;
+
+    dt_iop_retouch_params_v1_t *o = (dt_iop_retouch_params_v1_t *)old_params;
+    dt_iop_retouch_params_t *n = (dt_iop_retouch_params_t *)new_params;
+    dt_iop_retouch_params_t *d = (dt_iop_retouch_params_t *)self->default_params;
+
+    *n = *d; // start with a fresh copy of default parameters
+    for(int i = 0; i < RETOUCH_NO_FORMS; i++)
+    {
+      dt_iop_retouch_form_data_v1_t of = o->rt_forms[i];
+      n->rt_forms[i].algorithm = of.algorithm;
+      n->rt_forms[i].blur_radius = of.blur_radius;
+      n->rt_forms[i].blur_type = of.blur_type;
+      n->rt_forms[i].distort_mode = 1;
+      n->rt_forms[i].fill_brightness = of.fill_brightness;
+      n->rt_forms[i].fill_color[0] = of.fill_color[0];
+      n->rt_forms[i].fill_color[1] = of.fill_color[1];
+      n->rt_forms[i].fill_color[2] = of.fill_color[2];
+      n->rt_forms[i].fill_mode = of.fill_mode;
+      n->rt_forms[i].formid = of.formid;
+      n->rt_forms[i].scale = of.scale;
     }
-    cairo_stroke(cr);
+    n->algorithm = o->algorithm;
+    n->blur_radius = o->blur_radius;
+    n->blur_type = o->blur_type;
+    n->curr_scale = o->curr_scale;
+    n->fill_brightness = o->fill_brightness;
+    n->fill_color[0] = o->fill_color[0];
+    n->fill_color[1] = o->fill_color[1];
+    n->fill_color[2] = o->fill_color[2];
+    n->fill_mode = o->fill_mode;
+    n->merge_from_scale = o->merge_from_scale;
+    n->num_scales = o->num_scales;
+    n->preview_levels[0] = o->preview_levels[0];
+    n->preview_levels[1] = o->preview_levels[1];
+    n->preview_levels[2] = o->preview_levels[2];
 
-    cairo_set_line_width(cr, 0.1);
-    cairo_rectangle(cr, 0., 0., 1., 1.);
-    cairo_stroke(cr);
+    n->max_heal_iter = 1000;
+
+    return 0;
   }
-  else
+  if(old_version == 2 && new_version == 3)
   {
-    cairo_move_to(cr, 0.08, 1.);
-    cairo_curve_to(cr, 0.4, 0.05, 0.6, 0.05, 1., 1.);
-    cairo_line_to(cr, 0.08, 1.);
-    cairo_fill(cr);
+    typedef struct dt_iop_retouch_params_v2_t
+    {
+      dt_iop_retouch_form_data_t rt_forms[RETOUCH_NO_FORMS]; // array of masks index and additional data
 
-    cairo_set_line_width(cr, 0.1);
-    cairo_rectangle(cr, 0., 0., 1., 1.);
-    cairo_stroke(cr);
+      dt_iop_retouch_algo_type_t algorithm; // $DEFAULT: DT_IOP_RETOUCH_HEAL clone, heal, blur, fill
+
+      int num_scales;       // $DEFAULT: 0 number of wavelets scales
+      int curr_scale;       // $DEFAULT: 0 current wavelet scale
+      int merge_from_scale; // $DEFAULT: 0
+
+      float preview_levels[3];
+
+      dt_iop_retouch_blur_types_t blur_type; // $DEFAULT: DT_IOP_RETOUCH_BLUR_GAUSSIAN $DESCRIPTION: "blur type" gaussian, bilateral
+      float blur_radius; // $MIN: 0.1 $MAX: 200.0 $DEFAULT: 10.0 $DESCRIPTION: "blur radius" radius for blur algorithm
+
+      dt_iop_retouch_fill_modes_t fill_mode; // $DEFAULT: DT_IOP_RETOUCH_FILL_ERASE $DESCRIPTION: "fill mode" mode for fill algorithm, erase or fill with color
+      float fill_color[3];   // $DEFAULT: 0.0 color for fill algorithm
+      float fill_brightness; // $MIN: -1.0 $MAX: 1.0 $DESCRIPTION: "brightness" value to be added to the color
+    } dt_iop_retouch_params_v2_t;
+
+    dt_iop_retouch_params_v2_t *o = (dt_iop_retouch_params_v2_t *)old_params;
+    dt_iop_retouch_params_t *n = (dt_iop_retouch_params_t *)new_params;
+    dt_iop_retouch_params_t *d = (dt_iop_retouch_params_t *)self->default_params;
+
+    *n = *d; // start with a fresh copy of default parameters
+
+    memcpy(n, o, sizeof(dt_iop_retouch_params_v2_t));
+
+    n->max_heal_iter = 1000;
+
+    return 0;
   }
-
-  POSTAMBLE;
+  return 1;
 }
-
-static void _retouch_cairo_paint_auto_levels(cairo_t *cr, const gint x, const gint y, const gint w, const gint h,
-                                             const gint flags, void *data)
-{
-  PREAMBLE;
-
-  cairo_move_to(cr, .1, 0.3);
-  cairo_line_to(cr, .1, 1.);
-  cairo_stroke(cr);
-
-  cairo_move_to(cr, .5, 0.1);
-  cairo_line_to(cr, .5, 1.);
-  cairo_stroke(cr);
-
-  cairo_move_to(cr, .9, 0.3);
-  cairo_line_to(cr, .9, 1.);
-  cairo_stroke(cr);
-
-  cairo_move_to(cr, 0., 1.0);
-  cairo_line_to(cr, 1.0, 1.0);
-  cairo_stroke(cr);
-
-  POSTAMBLE;
-}
-
-#undef PREAMBLE
-#undef POSTAMBLE
-
-//---------------------------------------------------------------------------------
-// shape selection
-//---------------------------------------------------------------------------------
 
 static int rt_get_index_from_formid(dt_iop_retouch_params_t *p, const int formid)
 {
@@ -466,47 +388,37 @@ static int rt_get_index_from_formid(dt_iop_retouch_params_t *p, const int formid
   return index;
 }
 
-static dt_iop_retouch_algo_type_t rt_get_algorithm_from_formid(dt_iop_retouch_params_t *p, const int formid)
+static int rt_get_selected_shape_id(const dt_iop_module_t *self)
 {
-  dt_iop_retouch_algo_type_t algo = 0;
-  if(formid > 0)
-  {
-    int i = 0;
+  if(IS_NULL_PTR(self) || IS_NULL_PTR(self->dev)) return 0;
 
-    while(algo == 0 && i < RETOUCH_NO_FORMS)
-    {
-      if(p->rt_forms[i].formid == formid) algo = p->rt_forms[i].algorithm;
-      i++;
-    }
-  }
-  return algo;
+  const dt_masks_form_gui_t *gui = self->dev->form_gui;
+  const dt_masks_form_t *visible_form = dt_masks_get_visible_form(self->dev);
+  if(IS_NULL_PTR(gui) || IS_NULL_PTR(visible_form) || !(visible_form->type & DT_MASKS_GROUP)) return 0;
+
+  const dt_masks_form_group_t *selected_group_entry
+      = dt_masks_form_get_selected_group_live(visible_form, gui);
+  return selected_group_entry ? selected_group_entry->formid : 0;
 }
 
-static int rt_get_selected_shape_id()
+static dt_masks_form_group_t *rt_get_mask_point_group(dt_iop_module_t *self, int formid)
 {
-  return darktable.develop->mask_form_selected_id;
-}
-
-static dt_masks_point_group_t *rt_get_mask_point_group(dt_iop_module_t *self, int formid)
-{
-  dt_masks_point_group_t *form_point_group = NULL;
+  dt_masks_form_group_t *form_point_group = NULL;
 
   const dt_develop_blend_params_t *bp = self->blend_params;
-  if(!bp) return form_point_group;
+  if(IS_NULL_PTR(bp)) return form_point_group;
 
   const dt_masks_form_t *grp = dt_masks_get_from_id(self->dev, bp->mask_id);
-  if(grp && (grp->type & DT_MASKS_GROUP))
+  if(!IS_NULL_PTR(grp) && (grp->type & DT_MASKS_GROUP))
   {
-    GList *forms = g_list_first(grp->points);
-    while(forms)
+    for(const GList *forms = grp->points; forms; forms = g_list_next(forms))
     {
-      dt_masks_point_group_t *grpt = (dt_masks_point_group_t *)forms->data;
+      dt_masks_form_group_t *grpt = (dt_masks_form_group_t *)forms->data;
       if(grpt->formid == formid)
       {
         form_point_group = grpt;
         break;
       }
-      forms = g_list_next(forms);
     }
   }
 
@@ -517,7 +429,7 @@ static float rt_get_shape_opacity(dt_iop_module_t *self, const int formid)
 {
   float opacity = 0.f;
 
-  dt_masks_point_group_t *grpt = rt_get_mask_point_group(self, formid);
+  dt_masks_form_group_t *grpt = rt_get_mask_point_group(self, formid);
   if(grpt) opacity = grpt->opacity;
 
   return opacity;
@@ -530,53 +442,58 @@ static void rt_display_selected_fill_color(dt_iop_retouch_gui_data_t *g, dt_iop_
   gtk_color_chooser_set_rgba(GTK_COLOR_CHOOSER(g->colorpick), &c);
 }
 
-static void rt_show_hide_controls(const dt_iop_module_t *self, const dt_iop_retouch_gui_data_t *d,
-                                  dt_iop_retouch_params_t *p, dt_iop_retouch_gui_data_t *g)
+static void rt_show_hide_controls(const dt_iop_module_t *self)
 {
-  const int creation_continuous = (darktable.develop->form_gui && darktable.develop->form_gui->creation_continuous
-                                   && darktable.develop->form_gui->creation_continuous_module == self);
+  dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
+  dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
 
   switch(p->algorithm)
   {
     case DT_IOP_RETOUCH_HEAL:
-      gtk_widget_hide(GTK_WIDGET(d->vbox_blur));
-      gtk_widget_hide(GTK_WIDGET(d->vbox_fill));
+      gtk_widget_hide(GTK_WIDGET(g->vbox_blur));
+      gtk_widget_hide(GTK_WIDGET(g->vbox_fill));
       break;
     case DT_IOP_RETOUCH_BLUR:
-      gtk_widget_show(GTK_WIDGET(d->vbox_blur));
-      gtk_widget_hide(GTK_WIDGET(d->vbox_fill));
+      gtk_widget_show(GTK_WIDGET(g->vbox_blur));
+      gtk_widget_hide(GTK_WIDGET(g->vbox_fill));
       break;
     case DT_IOP_RETOUCH_FILL:
-      gtk_widget_hide(GTK_WIDGET(d->vbox_blur));
-      gtk_widget_show(GTK_WIDGET(d->vbox_fill));
+      gtk_widget_hide(GTK_WIDGET(g->vbox_blur));
+      gtk_widget_show(GTK_WIDGET(g->vbox_fill));
       if(p->fill_mode == DT_IOP_RETOUCH_FILL_COLOR)
-        gtk_widget_show(GTK_WIDGET(d->hbox_color_pick));
+        gtk_widget_show(GTK_WIDGET(g->hbox_color_pick));
       else
-        gtk_widget_hide(GTK_WIDGET(d->hbox_color_pick));
+        gtk_widget_hide(GTK_WIDGET(g->hbox_color_pick));
       break;
     case DT_IOP_RETOUCH_CLONE:
     default:
-      gtk_widget_hide(GTK_WIDGET(d->vbox_blur));
-      gtk_widget_hide(GTK_WIDGET(d->vbox_fill));
+      gtk_widget_hide(GTK_WIDGET(g->vbox_blur));
+      gtk_widget_hide(GTK_WIDGET(g->vbox_fill));
       break;
   }
 
   if(g->display_wavelet_scale)
-    gtk_widget_show(GTK_WIDGET(d->vbox_preview_scale));
+    gtk_widget_show(GTK_WIDGET(g->vbox_preview_scale));
   else
-    gtk_widget_hide(GTK_WIDGET(d->vbox_preview_scale));
+    gtk_widget_hide(GTK_WIDGET(g->vbox_preview_scale));
 
-  const dt_masks_form_t *form = dt_masks_get_from_id(darktable.develop, rt_get_selected_shape_id());
-  if(form && !creation_continuous)
-    gtk_widget_show(GTK_WIDGET(d->sl_mask_opacity));
+  const dt_masks_form_t *form = NULL;
+  const int selected_formid = rt_get_selected_shape_id(self);
+  if(selected_formid > 0)
+    form = dt_masks_get_from_id(self->dev, selected_formid);
+  if(!IS_NULL_PTR(form))
+    gtk_widget_show(GTK_WIDGET(g->sl_mask_opacity));
   else
-    gtk_widget_hide(GTK_WIDGET(d->sl_mask_opacity));
+    gtk_widget_hide(GTK_WIDGET(g->sl_mask_opacity));
 }
 
 static void rt_display_selected_shapes_lbl(dt_iop_retouch_gui_data_t *g)
 {
-  const dt_masks_form_t *form = dt_masks_get_from_id(darktable.develop, rt_get_selected_shape_id());
-  if(form)
+  const int selected_formid = rt_get_selected_shape_id(darktable.develop->gui_module);
+  const dt_masks_form_t *form = selected_formid > 0
+                                ? dt_masks_get_from_id(darktable.develop, selected_formid)
+                                : NULL;
+  if(!IS_NULL_PTR(form))
     gtk_label_set_text(g->label_form_selected, form->name);
   else
     gtk_label_set_text(g->label_form_selected, _("none"));
@@ -584,7 +501,8 @@ static void rt_display_selected_shapes_lbl(dt_iop_retouch_gui_data_t *g)
 
 static int rt_get_selected_shape_index(dt_iop_retouch_params_t *p)
 {
-  return rt_get_index_from_formid(p, rt_get_selected_shape_id());
+  const int selected_formid = rt_get_selected_shape_id(darktable.develop->gui_module);
+  return rt_get_index_from_formid(p, selected_formid);
 }
 
 static void rt_shape_selection_changed(dt_iop_module_t *self)
@@ -592,69 +510,67 @@ static void rt_shape_selection_changed(dt_iop_module_t *self)
   dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
   dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
 
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
+  ++darktable.gui->reset;
 
-  int selection_changed = 0;
+  gboolean selection_changed = FALSE;
 
   const int index = rt_get_selected_shape_index(p);
   if(index >= 0)
   {
-    dt_bauhaus_slider_set(g->sl_mask_opacity, rt_get_shape_opacity(self, p->rt_forms[index].formid));
+    const dt_iop_retouch_form_data_t *const selected_form = &p->rt_forms[index];
+    dt_bauhaus_slider_set(g->sl_mask_opacity, rt_get_shape_opacity(self, selected_form->formid));
 
-    if(p->rt_forms[index].algorithm == DT_IOP_RETOUCH_BLUR)
+    if(selected_form->algorithm == DT_IOP_RETOUCH_BLUR)
     {
-      p->blur_type = p->rt_forms[index].blur_type;
-      p->blur_radius = p->rt_forms[index].blur_radius;
+      p->blur_type = selected_form->blur_type;
+      p->blur_radius = selected_form->blur_radius;
 
       dt_bauhaus_combobox_set(g->cmb_blur_type, p->blur_type);
       dt_bauhaus_slider_set(g->sl_blur_radius, p->blur_radius);
 
-      selection_changed = 1;
+      selection_changed = TRUE;
     }
-    else if(p->rt_forms[index].algorithm == DT_IOP_RETOUCH_FILL)
+    else if(selected_form->algorithm == DT_IOP_RETOUCH_FILL)
     {
-      p->fill_mode = p->rt_forms[index].fill_mode;
-      p->fill_brightness = p->rt_forms[index].fill_brightness;
-      p->fill_color[0] = p->rt_forms[index].fill_color[0];
-      p->fill_color[1] = p->rt_forms[index].fill_color[1];
-      p->fill_color[2] = p->rt_forms[index].fill_color[2];
+      p->fill_mode = selected_form->fill_mode;
+      p->fill_brightness = selected_form->fill_brightness;
+      p->fill_color[0] = selected_form->fill_color[0];
+      p->fill_color[1] = selected_form->fill_color[1];
+      p->fill_color[2] = selected_form->fill_color[2];
 
       dt_bauhaus_slider_set(g->sl_fill_brightness, p->fill_brightness);
       dt_bauhaus_combobox_set(g->cmb_fill_mode, p->fill_mode);
       rt_display_selected_fill_color(g, p);
 
-      selection_changed = 1;
+      selection_changed = TRUE;
     }
 
-    if(p->algorithm != p->rt_forms[index].algorithm)
+    if(p->algorithm != selected_form->algorithm)
     {
-      p->algorithm = p->rt_forms[index].algorithm;
+      p->algorithm = selected_form->algorithm;
 
       gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_clone), (p->algorithm == DT_IOP_RETOUCH_CLONE));
       gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_heal), (p->algorithm == DT_IOP_RETOUCH_HEAL));
       gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_blur), (p->algorithm == DT_IOP_RETOUCH_BLUR));
       gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_fill), (p->algorithm == DT_IOP_RETOUCH_FILL));
 
-      selection_changed = 1;
+      selection_changed = TRUE;
     }
-
-    if(selection_changed) rt_show_hide_controls(self, g, p, g);
   }
+
+  if(selection_changed) rt_show_hide_controls(self);
+
 
   rt_display_selected_shapes_lbl(g);
 
-  const int creation_continuous = (darktable.develop->form_gui && darktable.develop->form_gui->creation_continuous
-                                   && darktable.develop->form_gui->creation_continuous_module == self);
-
-  if(index >= 0 && !creation_continuous)
+  if(index >= 0)
     gtk_widget_show(GTK_WIDGET(g->sl_mask_opacity));
   else
     gtk_widget_hide(GTK_WIDGET(g->sl_mask_opacity));
 
-  darktable.gui->reset = reset;
+  --darktable.gui->reset;
 
-  if(selection_changed) dt_dev_add_history_item(darktable.develop, self, TRUE);
+  if(selection_changed) dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
 }
 
 //---------------------------------------------------------------------------------
@@ -663,21 +579,20 @@ static void rt_shape_selection_changed(dt_iop_module_t *self)
 
 static void rt_masks_form_change_opacity(dt_iop_module_t *self, int formid, float opacity)
 {
-  if(opacity < 0.f || opacity > 1.f) return;
-
-  dt_masks_point_group_t *grpt = rt_get_mask_point_group(self, formid);
-  if(grpt)
+  dt_masks_form_group_t *grpt = rt_get_mask_point_group(self, formid);
+  if(!IS_NULL_PTR(grpt))
   {
-    grpt->opacity = opacity;
+    grpt->opacity = CLAMP(opacity, 0.05f, 1.0f);
+    dt_conf_set_float("plugins/darkroom/masks/opacity", grpt->opacity);
 
-    dt_dev_add_masks_history_item(darktable.develop, self, TRUE);
+    dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
   }
 }
 
 static float rt_masks_form_get_opacity(dt_iop_module_t *self, int formid)
 {
-  dt_masks_point_group_t *grpt = rt_get_mask_point_group(self, formid);
-  if(grpt)
+  dt_masks_form_group_t *grpt = rt_get_mask_point_group(self, formid);
+  if(!IS_NULL_PTR(grpt))
     return grpt->opacity;
   else
     return 1.0f;
@@ -699,7 +614,7 @@ static int rt_allow_create_form(dt_iop_module_t *self)
   int allow = 1;
 
   dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
-  if(p)
+  if(!IS_NULL_PTR(p))
   {
     allow = (p->rt_forms[RETOUCH_NO_FORMS - 1].formid == 0);
   }
@@ -710,18 +625,16 @@ static void rt_reset_form_creation(GtkWidget *widget, dt_iop_module_t *self)
 {
   const dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
 
-  if(gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->bt_path))
+  if(gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->bt_polygon))
      || gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->bt_circle))
      || gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->bt_ellipse))
      || gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->bt_brush)))
   {
     // we unset the creation mode
     dt_masks_change_form_gui(NULL);
-    darktable.develop->form_gui->creation_continuous = FALSE;
-    darktable.develop->form_gui->creation_continuous_module = NULL;
   }
 
-  if(widget != g->bt_path) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_path), FALSE);
+  if(widget != g->bt_polygon) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_polygon), FALSE);
   if(widget != g->bt_circle) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_circle), FALSE);
   if(widget != g->bt_ellipse) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_ellipse), FALSE);
   if(widget != g->bt_brush) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_brush), FALSE);
@@ -729,28 +642,30 @@ static void rt_reset_form_creation(GtkWidget *widget, dt_iop_module_t *self)
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_edit_masks), FALSE);
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_showmask), FALSE);
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_suppress), FALSE);
-  gtk_toggle_button_set_active(g->colorpicker, FALSE);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->colorpicker), FALSE);
 }
 
 static void rt_show_forms_for_current_scale(dt_iop_module_t *self)
 {
-  if(!self->enabled || darktable.develop->gui_module != self || darktable.develop->form_gui->creation
-     || darktable.develop->form_gui->creation_continuous)
+  if(!self->enabled || self->dev->gui_module != self || self->dev->form_gui->creation)
     return;
 
   dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
   dt_iop_gui_blend_data_t *bd = (dt_iop_gui_blend_data_t *)self->blend_data;
   dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
-  if(bd == NULL) return;
+  if(IS_NULL_PTR(bd)) return;
 
   const int scale = p->curr_scale;
   int count = 0;
 
-  // check if there is a shape on this scale
+  // Check if there is at least one shape on this scale
   for(int i = 0; i < RETOUCH_NO_FORMS && count == 0; i++)
   {
     if(p->rt_forms[i].formid != 0 && p->rt_forms[i].scale == scale) count++;
   }
+
+  // If a shape was found on this scale, make the cut shapes button sensitive
+  gtk_widget_set_sensitive(g->bt_copy_scale, count > 0);
 
   // if no shapes on this scale, we hide all
   if(bd->masks_shown == DT_MASKS_EDIT_OFF || count == 0)
@@ -760,7 +675,7 @@ static void rt_show_forms_for_current_scale(dt_iop_module_t *self)
     if(g)
       gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_edit_masks),
                                    (bd->masks_shown != DT_MASKS_EDIT_OFF)
-                                       && (darktable.develop->gui_module == self));
+                                       && (self->dev->gui_module == self));
 
     dt_control_queue_redraw_center();
     return;
@@ -768,22 +683,22 @@ static void rt_show_forms_for_current_scale(dt_iop_module_t *self)
 
   // else, we create a new from group with the shapes and display it
   dt_masks_form_t *grp = dt_masks_create_ext(DT_MASKS_GROUP);
+  const int grid = self->blend_params->mask_id;
+
   for(int i = 0; i < RETOUCH_NO_FORMS; i++)
   {
     if(p->rt_forms[i].scale == scale)
     {
-      const int grid = self->blend_params->mask_id;
       const int formid = p->rt_forms[i].formid;
       dt_masks_form_t *form = dt_masks_get_from_id(darktable.develop, formid);
-      if(form)
-      {
-        dt_masks_point_group_t *fpt = (dt_masks_point_group_t *)malloc(sizeof(dt_masks_point_group_t));
-        fpt->formid = formid;
-        fpt->parentid = grid;
-        fpt->state = DT_MASKS_STATE_USE;
-        fpt->opacity = 1.0f;
-        grp->points = g_list_append(grp->points, fpt);
-      }
+      if(IS_NULL_PTR(form)) continue;
+      
+      dt_masks_form_group_t *fpt = (dt_masks_form_group_t *)malloc(sizeof(dt_masks_form_group_t));
+      fpt->formid = formid;
+      fpt->parentid = grid;
+      fpt->state = DT_MASKS_STATE_USE | DT_MASKS_STATE_UNION;
+      fpt->opacity = 1.0f;
+      grp->points = g_list_append(grp->points, fpt);
     }
   }
 
@@ -791,11 +706,11 @@ static void rt_show_forms_for_current_scale(dt_iop_module_t *self)
   grp2->formid = 0;
   dt_masks_group_ungroup(grp2, grp);
   dt_masks_change_form_gui(grp2);
-  darktable.develop->form_gui->edit_mode = bd->masks_shown;
+  self->dev->form_gui->edit_mode = bd->masks_shown;
 
   if(g)
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_edit_masks),
-                                 (bd->masks_shown != DT_MASKS_EDIT_OFF) && (darktable.develop->gui_module == self));
+                                 (bd->masks_shown != DT_MASKS_EDIT_OFF) && (self->dev->gui_module == self));
 
   dt_control_queue_redraw_center();
 }
@@ -806,66 +721,62 @@ static void rt_resynch_params(struct dt_iop_module_t *self)
   dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
   dt_develop_blend_params_t *bp = self->blend_params;
 
+  // Create a temporary array to store form data and initialize it to zero
   dt_iop_retouch_form_data_t forms_d[RETOUCH_NO_FORMS];
   memset(forms_d, 0, sizeof(dt_iop_retouch_form_data_t) * RETOUCH_NO_FORMS);
 
   // we go through all forms in blend params
   dt_masks_form_t *grp = dt_masks_get_from_id(darktable.develop, bp->mask_id);
-  if(grp && (grp->type & DT_MASKS_GROUP))
+  if(IS_NULL_PTR(grp) || !(grp->type & DT_MASKS_GROUP))
+    return;
+  
+  int new_form_index = 0;
+  // For each form in the group, we search if it already exists in the params array,
+  // if it does we copy it, if not we add it to the end of the array
+  for(GList *forms = grp->points; (new_form_index < RETOUCH_NO_FORMS) && forms; forms = g_list_next(forms))
   {
-    GList *forms = g_list_first(grp->points);
-    int new_form_index = 0;
-    while((new_form_index < RETOUCH_NO_FORMS) && forms)
+    dt_masks_form_group_t *grpt = (dt_masks_form_group_t *)forms->data;
+    if(IS_NULL_PTR(grpt)) return;
+    
+    const int formid = grpt->formid;
+
+    // search for the form index in the shapes array
+    const int form_index = rt_get_index_from_formid(p, formid);
+
+    // if it exists, copy it to the new array
+    if(form_index >= 0)
     {
-      dt_masks_point_group_t *grpt = (dt_masks_point_group_t *)forms->data;
-      if(grpt)
-      {
-        const int formid = grpt->formid;
-
-        // search for the form on the shapes array
-        const int form_index = rt_get_index_from_formid(p, formid);
-
-        // if it exists copy it to the new array
-        if(form_index >= 0)
-        {
-          forms_d[new_form_index] = p->rt_forms[form_index];
-
-          new_form_index++;
-        }
-        else
-        {
-          // if it does not exists add it to the new array
-          const dt_masks_form_t *parent_form = dt_masks_get_from_id(darktable.develop, formid);
-          if(parent_form)
-          {
-            forms_d[new_form_index].formid = formid;
-            forms_d[new_form_index].scale = p->curr_scale;
-            forms_d[new_form_index].algorithm = p->algorithm;
-
-            switch(forms_d[new_form_index].algorithm)
-            {
-              case DT_IOP_RETOUCH_BLUR:
-                forms_d[new_form_index].blur_type = p->blur_type;
-                forms_d[new_form_index].blur_radius = p->blur_radius;
-                break;
-              case DT_IOP_RETOUCH_FILL:
-                forms_d[new_form_index].fill_mode = p->fill_mode;
-                forms_d[new_form_index].fill_color[0] = p->fill_color[0];
-                forms_d[new_form_index].fill_color[1] = p->fill_color[1];
-                forms_d[new_form_index].fill_color[2] = p->fill_color[2];
-                forms_d[new_form_index].fill_brightness = p->fill_brightness;
-                break;
-              default:
-                break;
-            }
-
-            new_form_index++;
-          }
-        }
-      }
-
-      forms = g_list_next(forms);
+      forms_d[new_form_index] = p->rt_forms[form_index];
     }
+    else
+    {
+      // if it does not exists, add it to the new array
+      const dt_masks_form_t *parent_form = dt_masks_get_from_id(darktable.develop, formid);
+      if(IS_NULL_PTR(parent_form)) continue;
+      
+      forms_d[new_form_index].formid = formid;
+      forms_d[new_form_index].scale = p->curr_scale;
+      forms_d[new_form_index].algorithm = p->algorithm;
+      forms_d[new_form_index].distort_mode = 2;
+
+      switch(forms_d[new_form_index].algorithm)
+      {
+        case DT_IOP_RETOUCH_BLUR:
+          forms_d[new_form_index].blur_type = p->blur_type;
+          forms_d[new_form_index].blur_radius = p->blur_radius;
+          break;
+        case DT_IOP_RETOUCH_FILL:
+          forms_d[new_form_index].fill_mode = p->fill_mode;
+          forms_d[new_form_index].fill_color[0] = p->fill_color[0];
+          forms_d[new_form_index].fill_color[1] = p->fill_color[1];
+          forms_d[new_form_index].fill_color[2] = p->fill_color[2];
+          forms_d[new_form_index].fill_brightness = p->fill_brightness;
+          break;
+        default:
+          break;
+      }
+    }
+    new_form_index++; 
   }
 
   // we reaffect params
@@ -875,14 +786,55 @@ static void rt_resynch_params(struct dt_iop_module_t *self)
   }
 }
 
-static gboolean rt_masks_form_is_in_roi(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-                                        dt_masks_form_t *form, const dt_iop_roi_t *roi_in,
+void post_history_commit(dt_iop_module_t *self)
+{
+  // When drawing events are finished, they commit the shapes to dev->forms
+  // then commit to history, where dev->forms is are copied to hist->forms.
+  // This is where we need to catch the new masks
+  // to sync them with our params here.
+
+  // TODO: share this code with gui_update()
+  rt_resynch_params(self);
+
+  dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
+  if(IS_NULL_PTR(g)) return;
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_circle), rt_shape_is_being_added(self, DT_MASKS_CIRCLE));
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_polygon), rt_shape_is_being_added(self, DT_MASKS_POLYGON));
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_ellipse), rt_shape_is_being_added(self, DT_MASKS_ELLIPSE));
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_brush), rt_shape_is_being_added(self, DT_MASKS_BRUSH));
+
+  const dt_masks_form_t *grp = dt_masks_get_from_id(self->dev, self->blend_params->mask_id);
+  guint nb = 0;
+  if(grp && (grp->type & DT_MASKS_GROUP)) nb = g_list_length(grp->points);
+  gchar *str = g_strdup_printf("%d", nb);
+  gtk_label_set_text(g->label_form, str);
+  dt_free(str);
+
+  // update edit shapes status
+  dt_iop_gui_blend_data_t *bd = (dt_iop_gui_blend_data_t *)self->blend_data;
+
+  //only toggle shape show button if shapes exist
+  if(!IS_NULL_PTR(grp) && (grp->type & DT_MASKS_GROUP) && grp->points)
+  {
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_edit_masks),
+                                 (bd->masks_shown != DT_MASKS_EDIT_OFF) && (self->dev->gui_module == self));
+  }
+  else
+  {
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_edit_masks), FALSE);
+  }
+
+}
+
+static gboolean rt_masks_form_is_in_roi(dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe,
+                                        const dt_dev_pixelpipe_iop_t *piece, dt_masks_form_t *form, const dt_iop_roi_t *roi_in,
                                         const dt_iop_roi_t *roi_out)
 {
   // we get the area for the form
   int fl, ft, fw, fh;
+  dt_dev_pixelpipe_iop_t piece_copy = *piece;
 
-  if(!dt_masks_get_area(self, piece, form, &fw, &fh, &fl, &ft)) return FALSE;
+  if(dt_masks_get_area(self, (dt_dev_pixelpipe_t *)pipe, &piece_copy, form, &fw, &fh, &fl, &ft) != 0) return FALSE;
 
   // is the form outside of the roi?
   fw *= roi_in->scale, fh *= roi_in->scale, fl *= roi_in->scale, ft *= roi_in->scale;
@@ -893,10 +845,11 @@ static gboolean rt_masks_form_is_in_roi(dt_iop_module_t *self, dt_dev_pixelpipe_
   return TRUE;
 }
 
-static void rt_masks_point_denormalize(dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *roi, const float *points,
+static void rt_masks_point_denormalize(const dt_dev_pixelpipe_t *pipe, const dt_iop_roi_t *roi,
+                                       const float *points,
                                        size_t points_count, float *new)
 {
-  const float scalex = piece->pipe->iwidth * roi->scale, scaley = piece->pipe->iheight * roi->scale;
+  const float scalex = pipe->iwidth * roi->scale, scaley = pipe->iheight * roi->scale;
 
   for(size_t i = 0; i < points_count * 2; i += 2)
   {
@@ -905,57 +858,87 @@ static void rt_masks_point_denormalize(dt_dev_pixelpipe_iop_t *piece, const dt_i
   }
 }
 
-static int rt_masks_point_calc_delta(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *roi,
-                                     const float *target, const float *source, int *dx, int *dy)
+static int rt_masks_point_calc_delta(dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe,
+                                     const dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *roi,
+                                     const float *target, const float *source, float *dx, float *dy,
+                                     const int distort_mode)
 {
-  float points[4];
-  rt_masks_point_denormalize(piece, roi, target, 1, points);
-  rt_masks_point_denormalize(piece, roi, source, 1, points + 2);
+  // if distort_mode==1 we don't scale at the right place, hence false positions if there's distortion before this
+  // module. we keep it for backward compatibility only. all new forms have distort_mode==2
+  dt_boundingbox_t points;
+  if(distort_mode == 1)
+  {
+    rt_masks_point_denormalize(pipe, roi, target, 1, points);
+    rt_masks_point_denormalize(pipe, roi, source, 1, points + 2);
+  }
+  else
+  {
+    points[0] = target[0] * pipe->iwidth;
+    points[1] = target[1] * pipe->iheight;
+    points[2] = source[0] * pipe->iwidth;
+    points[3] = source[1] * pipe->iheight;
+  }
 
-  int res = dt_dev_distort_transform_plus(self->dev, piece->pipe, self->iop_order, DT_DEV_TRANSFORM_DIR_BACK_INCL, points, 2);
+  const int res = dt_dev_distort_transform_plus(self->dev, pipe, self->iop_order, DT_DEV_TRANSFORM_DIR_BACK_INCL,
+                                                points, 2);
   if(!res) return res;
 
-  *dx = points[0] - points[2];
-  *dy = points[1] - points[3];
+  if(distort_mode == 1)
+  {
+    *dx = points[0] - points[2];
+    *dy = points[1] - points[3];
+  }
+  else
+  {
+    *dx = (points[0] - points[2]) * roi->scale;
+    *dy = (points[1] - points[3]) * roi->scale;
+  }
 
   return res;
 }
 
 /* returns (dx dy) to get from the source to the destination */
-static int rt_masks_get_delta_to_destination(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *roi,
-                                             dt_masks_form_t *form, int *dx, int *dy)
+static int rt_masks_get_delta_to_destination(dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe,
+                                             const dt_dev_pixelpipe_iop_t *piece,
+                                             const dt_iop_roi_t *roi, dt_masks_form_t *form, float *dx, float *dy,
+                                             const int distort_mode)
 {
+  if(IS_NULL_PTR(form) || IS_NULL_PTR(form->points)) return 0;
   int res = 0;
 
-  if(form->type & DT_MASKS_PATH)
+  if(form->type & DT_MASKS_POLYGON)
   {
-    const dt_masks_point_path_t *pt = (dt_masks_point_path_t *)form->points->data;
+    const dt_masks_node_polygon_t *pt = (dt_masks_node_polygon_t *)form->points->data;
+    if(IS_NULL_PTR(pt)) return 0;
 
-    res = rt_masks_point_calc_delta(self, piece, roi, pt->corner, form->source, dx, dy);
+    res = rt_masks_point_calc_delta(self, pipe, piece, roi, pt->node, form->source, dx, dy, distort_mode);
   }
   else if(form->type & DT_MASKS_CIRCLE)
   {
-    const dt_masks_point_circle_t *pt = (dt_masks_point_circle_t *)form->points->data;
+    const dt_masks_node_circle_t *pt = (dt_masks_node_circle_t *)form->points->data;
+    if(IS_NULL_PTR(pt)) return 0;
 
-    res = rt_masks_point_calc_delta(self, piece, roi, pt->center, form->source, dx, dy);
+    res = rt_masks_point_calc_delta(self, pipe, piece, roi, pt->center, form->source, dx, dy, distort_mode);
   }
   else if(form->type & DT_MASKS_ELLIPSE)
   {
-    const dt_masks_point_ellipse_t *pt = (dt_masks_point_ellipse_t *)form->points->data;
+    const dt_masks_node_ellipse_t *pt = (dt_masks_node_ellipse_t *)form->points->data;
+    if(IS_NULL_PTR(pt)) return 0;
 
-    res = rt_masks_point_calc_delta(self, piece, roi, pt->center, form->source, dx, dy);
+    res = rt_masks_point_calc_delta(self, pipe, piece, roi, pt->center, form->source, dx, dy, distort_mode);
   }
   else if(form->type & DT_MASKS_BRUSH)
   {
-    const dt_masks_point_brush_t *pt = (dt_masks_point_brush_t *)form->points->data;
+    const dt_masks_node_brush_t *pt = (dt_masks_node_brush_t *)form->points->data;
+    if(IS_NULL_PTR(pt)) return 0;
 
-    res = rt_masks_point_calc_delta(self, piece, roi, pt->corner, form->source, dx, dy);
+    res = rt_masks_point_calc_delta(self, pipe, piece, roi, pt->node, form->source, dx, dy, distort_mode);
   }
 
   return res;
 }
 
-static void rt_clamp_minmax(float levels_old[3], float levels_new[3])
+static inline __attribute__((always_inline)) void rt_clamp_minmax(float levels_old[3], float levels_new[3])
 {
   // left or right has changed
   if((levels_old[0] != levels_new[0] || levels_old[2] != levels_new[2]) && levels_old[1] == levels_new[1])
@@ -999,35 +982,41 @@ static void rt_clamp_minmax(float levels_old[3], float levels_new[3])
   }
 }
 
-static int rt_shape_is_beign_added(dt_iop_module_t *self, const int shape_type)
+static int rt_shape_is_being_added(dt_iop_module_t *self, const int shape_type)
 {
   int being_added = 0;
 
-  if(self->dev->form_gui && self->dev->form_visible
-     && ((self->dev->form_gui->creation && self->dev->form_gui->creation_module == self)
-         || (self->dev->form_gui->creation_continuous && self->dev->form_gui->creation_continuous_module == self)))
+  if(self->dev->form_gui && dt_masks_get_visible_form(self->dev)
+     && (self->dev->form_gui->creation && self->dev->form_gui->creation_module == self))
   {
-    if(self->dev->form_visible->type & DT_MASKS_GROUP)
+    if(dt_masks_get_visible_form(self->dev)->type & DT_MASKS_GROUP)
     {
-      GList *forms = g_list_first(self->dev->form_visible->points);
-      if(forms)
-      {
-        dt_masks_point_group_t *grpt = (dt_masks_point_group_t *)forms->data;
-        if(grpt)
-        {
-          const dt_masks_form_t *form = dt_masks_get_from_id(darktable.develop, grpt->formid);
-          if(form) being_added = (form->type & shape_type);
-        }
-      }
+      GList *forms = dt_masks_get_visible_form(self->dev)->points;
+      if(IS_NULL_PTR(forms)) goto end;
+      
+      dt_masks_form_group_t *grpt = (dt_masks_form_group_t *)forms->data;
+      if(IS_NULL_PTR(grpt)) goto end;
+      
+      const dt_masks_form_t *form = dt_masks_get_from_id(darktable.develop, grpt->formid);
+      if(!IS_NULL_PTR(form)) being_added = (form->type & shape_type);
     }
     else
-      being_added = (self->dev->form_visible->type & shape_type);
+      being_added = (dt_masks_get_visible_form(self->dev)->type & shape_type);
   }
+
+  end:
   return being_added;
 }
 
-static gboolean rt_add_shape(GtkWidget *widget, const int creation_continuous, dt_iop_module_t *self)
+static gboolean rt_add_shape(GtkWidget *widget, dt_iop_module_t *self)
 {
+  //turn module on (else shape creation won't work)
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(self->off), TRUE);
+
+  //switch mask edit mode off
+  dt_iop_gui_blend_data_t *bd = (dt_iop_gui_blend_data_t *)self->blend_data;
+  if(bd) bd->masks_shown = DT_MASKS_EDIT_OFF;
+
   const int allow = rt_allow_create_form(self);
   if(allow)
   {
@@ -1047,8 +1036,8 @@ static gboolean rt_add_shape(GtkWidget *widget, const int creation_continuous, d
     dt_iop_request_focus(self);
 
     dt_masks_type_t type = DT_MASKS_CIRCLE;
-    if(widget == g->bt_path)
-      type = DT_MASKS_PATH;
+    if(widget == g->bt_polygon)
+      type = DT_MASKS_POLYGON;
     else if(widget == g->bt_circle)
       type = DT_MASKS_CIRCLE;
     else if(widget == g->bt_ellipse)
@@ -1057,26 +1046,13 @@ static gboolean rt_add_shape(GtkWidget *widget, const int creation_continuous, d
       type = DT_MASKS_BRUSH;
 
     // we create the new form
-    dt_masks_form_t *spot = NULL;
+    dt_masks_type_t masks_type = DT_MASKS_NONE;
     if(p->algorithm == DT_IOP_RETOUCH_CLONE || p->algorithm == DT_IOP_RETOUCH_HEAL)
-      spot = dt_masks_create(type | DT_MASKS_CLONE);
+      masks_type = (type | DT_MASKS_CLONE);
     else
-      spot = dt_masks_create(type | DT_MASKS_NON_CLONE);
+      masks_type = (type | DT_MASKS_NON_CLONE);
 
-    dt_masks_change_form_gui(spot);
-    darktable.develop->form_gui->creation = TRUE;
-    darktable.develop->form_gui->creation_module = self;
-
-    if(creation_continuous)
-    {
-      darktable.develop->form_gui->creation_continuous = TRUE;
-      darktable.develop->form_gui->creation_continuous_module = self;
-    }
-    else
-    {
-      darktable.develop->form_gui->creation_continuous = FALSE;
-      darktable.develop->form_gui->creation_continuous_module = NULL;
-    }
+    dt_masks_creation_mode(self, masks_type);
 
     dt_control_queue_redraw_center();
   }
@@ -1092,7 +1068,7 @@ static gboolean rt_add_shape(GtkWidget *widget, const int creation_continuous, d
 
 static void rt_colorpick_color_set_callback(GtkColorButton *widget, dt_iop_module_t *self)
 {
-  if(self->dt->gui->reset) return;
+  if(darktable.gui->reset) return;
   dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
 
   // turn off the other color picker
@@ -1116,45 +1092,12 @@ static void rt_colorpick_color_set_callback(GtkColorButton *widget, dt_iop_modul
     }
   }
 
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
 }
 
 // wavelet decompose bar
-
-#define RT_WDBAR_INSET DT_PIXEL_APPLY_DPI(5)
-
-static inline int rt_mouse_x_to_wdbar_box(const float mouse_x, const float width)
-{
-  return (mouse_x / (width / (float)RETOUCH_NO_SCALES));
-}
-
-static inline float rt_get_middle_wdbar_box(const float box_number, const float width)
-{
-  return (width / (float)RETOUCH_NO_SCALES) * box_number + (width / (float)RETOUCH_NO_SCALES) * .5f;
-}
-
-static inline int rt_mouse_over_bottom_wdbar(const float mouse_y, const float height)
-{
-  const float arrw = DT_PIXEL_APPLY_DPI(7.0f) * .5f;
-
-  return (height - arrw < mouse_y && height + arrw > mouse_y);
-}
-
-static inline int rt_mouse_over_top_wdbar(const float mouse_y)
-{
-  const float arrw = DT_PIXEL_APPLY_DPI(7.0f) * .5f;
-
-  return (-arrw < mouse_y && arrw > mouse_y);
-}
-
-// this assumes that the mouse is over the top/bottom (use rt_mouse_over_top_wdbar()/rt_mouse_over_bottom_wdbar())
-static inline int rt_mouse_over_arrow_wdbar(const float box_number, const float mouse_x, const float width)
-{
-  const float arrw = DT_PIXEL_APPLY_DPI(7.0f) * .5f;
-  const float middle = rt_get_middle_wdbar_box(box_number, width);
-
-  return (mouse_x > middle - arrw && mouse_x < middle + arrw);
-}
+#define RT_WDBAR_INSET 0.2f
+#define lw DT_PIXEL_APPLY_DPI(1.0f)
 
 static void rt_update_wd_bar_labels(dt_iop_retouch_params_t *p, dt_iop_retouch_gui_data_t *g)
 {
@@ -1185,9 +1128,8 @@ static void rt_num_scales_update(const int _num_scales, dt_iop_module_t *self)
   if(p->num_scales < p->merge_from_scale) p->merge_from_scale = p->num_scales;
 
   rt_update_wd_bar_labels(p, g);
-  gtk_widget_queue_draw(g->wd_bar);
 
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
 }
 
 static void rt_curr_scale_update(const int _curr_scale, dt_iop_module_t *self)
@@ -1207,7 +1149,7 @@ static void rt_curr_scale_update(const int _curr_scale, dt_iop_module_t *self)
   // compute auto levels only the first time display wavelet scale is used,
   // only if levels values are the default
   // and a detail scale is displayed
-  dt_pthread_mutex_lock(&g->lock);
+  dt_iop_gui_enter_critical_section(self);
   if(g->displayed_wavelet_scale == 0 && p->preview_levels[0] == RETOUCH_PREVIEW_LVL_MIN
      && p->preview_levels[1] == 0.f && p->preview_levels[2] == RETOUCH_PREVIEW_LVL_MAX
      && g->preview_auto_levels == 0 && p->curr_scale > 0 && p->curr_scale <= p->num_scales)
@@ -1215,12 +1157,11 @@ static void rt_curr_scale_update(const int _curr_scale, dt_iop_module_t *self)
     g->preview_auto_levels = 1;
     g->displayed_wavelet_scale = 1;
   }
-  dt_pthread_mutex_unlock(&g->lock);
+  dt_iop_gui_leave_critical_section(self);
 
   rt_update_wd_bar_labels(p, g);
-  gtk_widget_queue_draw(g->wd_bar);
 
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
 }
 
 static void rt_merge_from_scale_update(const int _merge_from_scale, dt_iop_module_t *self)
@@ -1236,20 +1177,20 @@ static void rt_merge_from_scale_update(const int _merge_from_scale, dt_iop_modul
   p->merge_from_scale = merge_from_scale;
 
   rt_update_wd_bar_labels(p, g);
-  gtk_widget_queue_draw(g->wd_bar);
 
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
 }
 
 static gboolean rt_wdbar_leave_notify(GtkWidget *widget, GdkEventCrossing *event, dt_iop_module_t *self)
 {
   dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
 
-  g->wdbar_mouse_x = -1;
-  g->wdbar_mouse_y = -1;
+  g->wdbar_mouse_x = g->wdbar_mouse_y = -1;
+  g->curr_scale = -1;
+  g->lower_cursor = g->upper_cursor = FALSE;
+  g->lower_margin = g->upper_margin = FALSE;
 
   gtk_widget_queue_draw(g->wd_bar);
-
   return TRUE;
 }
 
@@ -1259,147 +1200,111 @@ static gboolean rt_wdbar_button_press(GtkWidget *widget, GdkEventButton *event, 
 
   dt_iop_request_focus(self);
 
-  dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
   dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
-
-  const int inset = RT_WDBAR_INSET;
-
   GtkAllocation allocation;
   gtk_widget_get_allocation(widget, &allocation);
-  const float width = allocation.width - 2 * inset;
-  const float height = allocation.height - 2 * inset;
+  const int inset = round(RT_WDBAR_INSET * allocation.height);
+  const float box_w = (allocation.width - 2.0f * inset) / (float)RETOUCH_NO_SCALES;
 
   if(event->button == 1)
   {
-    // bottom slider
-    if(rt_mouse_over_bottom_wdbar(g->wdbar_mouse_y, height))
+    if(g->lower_margin) // bottom slider
     {
-      // is over the arrow?
-      if(rt_mouse_over_arrow_wdbar((float)p->num_scales, g->wdbar_mouse_x, width))
-      {
+      if(g->lower_cursor) // is over the arrow?
         g->is_dragging = DT_IOP_RETOUCH_WDBAR_DRAG_BOTTOM;
-      }
       else
-      {
-        const int num_scales = rt_mouse_x_to_wdbar_box(g->wdbar_mouse_x, width);
-        rt_num_scales_update(num_scales, self);
-      }
+        rt_num_scales_update(g->wdbar_mouse_x / box_w, self);
     }
-    // top slider
-    else if(rt_mouse_over_top_wdbar(g->wdbar_mouse_y))
+    else if(g->upper_margin) // top slider
     {
-      // is over the arrow?
-      if(rt_mouse_over_arrow_wdbar((float)p->merge_from_scale, g->wdbar_mouse_x, width))
-      {
+      if(g->upper_cursor) // is over the arrow?
         g->is_dragging = DT_IOP_RETOUCH_WDBAR_DRAG_TOP;
-      }
       else
-      {
-        const int merge_from_scale = rt_mouse_x_to_wdbar_box(g->wdbar_mouse_x, width);
-        rt_merge_from_scale_update(merge_from_scale, self);
-      }
+        rt_merge_from_scale_update(g->wdbar_mouse_x / box_w, self);
     }
-    else
-    {
-      const int curr_scale = rt_mouse_x_to_wdbar_box(g->wdbar_mouse_x, width);
-      rt_curr_scale_update(curr_scale, self);
-    }
+    else if (g->curr_scale >= 0)
+      rt_curr_scale_update(g->curr_scale, self);
   }
 
+  gtk_widget_queue_draw(g->wd_bar);
   return TRUE;
 }
 
 static gboolean rt_wdbar_button_release(GtkWidget *widget, GdkEventButton *event, dt_iop_module_t *self)
 {
   dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
-  if(event->button == 1)
-  {
-    g->is_dragging = 0;
-  }
+
+  if(event->button == 1) g->is_dragging = 0;
+
+  gtk_widget_queue_draw(g->wd_bar);
   return TRUE;
 }
 
 static gboolean rt_wdbar_scrolled(GtkWidget *widget, GdkEventScroll *event, dt_iop_module_t *self)
 {
-   if(((event->state & gtk_accelerator_get_default_mod_mask()) == darktable.gui->sidebar_scroll_mask) != dt_conf_get_bool("darkroom/ui/sidebar_scroll_default")) return FALSE;
- if(darktable.gui->reset) return TRUE;
+  if(darktable.gui->reset) return TRUE;
+
+  dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
+  dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
 
   dt_iop_request_focus(self);
 
   int delta_y;
   if(dt_gui_get_scroll_unit_deltas(event, NULL, &delta_y))
   {
-    dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
-    dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
-
-    const int inset = RT_WDBAR_INSET;
-
-    GtkAllocation allocation;
-    gtk_widget_get_allocation(widget, &allocation);
-    const float height = allocation.height - 2 * inset;
-
-    gboolean is_under_mouse = 0;
-
-    if(!is_under_mouse)
-    {
-      is_under_mouse = rt_mouse_over_bottom_wdbar(g->wdbar_mouse_y, height);
-      if(is_under_mouse)
-      {
-        const int num_scales = (p->num_scales - delta_y);
-        rt_num_scales_update(num_scales, self);
-      }
-    }
-
-    if(!is_under_mouse)
-    {
-      is_under_mouse = rt_mouse_over_top_wdbar(g->wdbar_mouse_y);
-      if(is_under_mouse)
-      {
-        const int merge_from_scale = (p->merge_from_scale - delta_y);
-        rt_merge_from_scale_update(merge_from_scale, self);
-      }
-    }
-
-    if(!is_under_mouse)
-    {
-      is_under_mouse = 1;
-      const int curr_scale = (p->curr_scale - delta_y);
-      rt_curr_scale_update(curr_scale, self);
-    }
+    if(g->lower_margin) // bottom slider
+      rt_num_scales_update(p->num_scales - delta_y, self);
+    else if(g->upper_margin) // top slider
+      rt_merge_from_scale_update(p->merge_from_scale - delta_y, self);
+    else if (g->curr_scale >= 0)
+      rt_curr_scale_update(p->curr_scale - delta_y, self);
   }
 
+  gtk_widget_queue_draw(g->wd_bar);
   return TRUE;
 }
 
 static gboolean rt_wdbar_motion_notify(GtkWidget *widget, GdkEventMotion *event, dt_iop_module_t *self)
 {
   dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
-
-  const int inset = RT_WDBAR_INSET;
+  dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
 
   GtkAllocation allocation;
   gtk_widget_get_allocation(widget, &allocation);
-  const float width = allocation.width - 2 * inset;
-  const float height = allocation.height - 2 * inset;
+  const int inset = round(RT_WDBAR_INSET * allocation.height);
+  const float box_w = (allocation.width - 2.0f * inset) / (float)RETOUCH_NO_SCALES;
+  const float sh = 3.0f * lw + inset;
+
 
   /* record mouse position within control */
-  g->wdbar_mouse_x = CLAMP(event->x - inset, 0, width);
-  g->wdbar_mouse_y = CLAMP(event->y - inset, 0, height);
+  g->wdbar_mouse_x = CLAMP(event->x - inset, 0, allocation.width - 2.0f * inset - 1.0f);
+  g->wdbar_mouse_y = event->y;
+
+  g->curr_scale = g->wdbar_mouse_x / box_w;
+  g->lower_cursor = g->upper_cursor = FALSE;
+  g->lower_margin = g->upper_margin = FALSE;
+  if(g->wdbar_mouse_y <= sh)
+  {
+    g->upper_margin = TRUE;
+    float middle = box_w * (0.5f + (float)p->merge_from_scale);
+    g->upper_cursor = (g->wdbar_mouse_x >= (middle - inset)) && (g->wdbar_mouse_x <= (middle + inset));
+    if (!(g->is_dragging)) g->curr_scale = -1;
+  }
+  else if (g->wdbar_mouse_y >= allocation.height - sh)
+  {
+    g->lower_margin = TRUE;
+    float middle = box_w * (0.5f + (float)p->num_scales);
+    g->lower_cursor = (g->wdbar_mouse_x >= (middle - inset)) && (g->wdbar_mouse_x <= (middle + inset));
+    if (!(g->is_dragging)) g->curr_scale = -1;
+  }
 
   if(g->is_dragging == DT_IOP_RETOUCH_WDBAR_DRAG_BOTTOM)
-  {
-    const int num_scales = rt_mouse_x_to_wdbar_box(g->wdbar_mouse_x, width);
-    rt_num_scales_update(num_scales, self);
-  }
+    rt_num_scales_update(g->curr_scale, self);
 
   if(g->is_dragging == DT_IOP_RETOUCH_WDBAR_DRAG_TOP)
-  {
-    const int merge_from_scale = rt_mouse_x_to_wdbar_box(g->wdbar_mouse_x, width);
-    rt_merge_from_scale_update(merge_from_scale, self);
-  }
+    rt_merge_from_scale_update(g->curr_scale, self);
 
   gtk_widget_queue_draw(g->wd_bar);
-
   return TRUE;
 }
 
@@ -1408,9 +1313,7 @@ static int rt_scale_has_shapes(dt_iop_retouch_params_t *p, const int scale)
   int has_shapes = 0;
 
   for(int i = 0; i < RETOUCH_NO_FORMS && has_shapes == 0; i++)
-  {
     has_shapes = (p->rt_forms[i].formid != 0 && p->rt_forms[i].scale == scale);
-  }
 
   return has_shapes;
 }
@@ -1420,142 +1323,137 @@ static gboolean rt_wdbar_draw(GtkWidget *widget, cairo_t *crf, dt_iop_module_t *
   dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
   dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
 
-  const int inset = RT_WDBAR_INSET;
-  const float arrw = DT_PIXEL_APPLY_DPI(7.0f);
+
+  GdkRGBA border      = {0.066, 0.066, 0.066, 1};
+  GdkRGBA original    = {.1, .1, .1, 1};
+  GdkRGBA inactive    = {.15, .15, .15, 1};
+  GdkRGBA active      = {.35, .35, .35, 1};
+  GdkRGBA merge_from  = {.5, .5, .5, 1};
+  GdkRGBA residual    = {.8, .8, .8, 1};
+  GdkRGBA shapes      = {.75, .5, .0, 1};
+  GdkRGBA color;
+
+  float middle;
   const int first_scale_visible = (g->first_scale_visible > 0) ? g->first_scale_visible : RETOUCH_MAX_SCALES;
 
   GtkAllocation allocation;
   gtk_widget_get_allocation(widget, &allocation);
-  float width = allocation.width;
-  float height = allocation.height;
 
-  cairo_surface_t *cst = dt_cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
+  cairo_surface_t *cst = dt_cairo_image_surface_create(CAIRO_FORMAT_ARGB32, allocation.width, allocation.height);
   cairo_t *cr = cairo_create(cst);
 
   // clear background
-  cairo_set_source_rgb(cr, .15, .15, .15);
+  gdk_cairo_set_source_rgba(cr, &inactive);
   cairo_paint(cr);
-
-  // translate and scale
-  width -= 2.f * inset;
-  height -= 2.f * inset;
   cairo_save(cr);
 
-  const float box_w = width / (float)RETOUCH_NO_SCALES;
-  const float box_h = height;
+  // geometry
+  const int inset = round(RT_WDBAR_INSET * allocation.height);
+  const int mk = 2 * inset;
+  const float sh = 3.0f * lw + inset;
+  const float box_w = (allocation.width - 2.0f * inset) / (float)RETOUCH_NO_SCALES;
+  const float box_h = allocation.height - 2.0f * sh;
 
   // render the boxes
   cairo_set_antialias(cr, CAIRO_ANTIALIAS_NONE);
   for(int i = 0; i < RETOUCH_NO_SCALES; i++)
   {
     // draw box background
-    cairo_rectangle(cr, box_w * i + inset, inset, box_w, box_h);
-
     if(i == 0)
-      cairo_set_source_rgb(cr, .1, .1, .1);
+      color = original;
     else if(i == p->num_scales + 1)
-      cairo_set_source_rgb(cr, .9, .9, .9);
+      color = residual;
     else if(i >= p->merge_from_scale && i <= p->num_scales && p->merge_from_scale > 0)
-      cairo_set_source_rgb(cr, .45, .45, .3);
+      color = merge_from;
     else if(i <= p->num_scales)
-      cairo_set_source_rgb(cr, .5, .5, .5);
+      color = active;
     else
-      cairo_set_source_rgb(cr, .15, .15, .15);
+      color = inactive;
 
+    gdk_cairo_set_source_rgba(cr, &color);
+    cairo_rectangle(cr, box_w * i + inset, sh, box_w, box_h);
     cairo_fill(cr);
 
     // if detail scale is visible at current zoom level inform it
     if(i >= first_scale_visible && i <= p->num_scales)
     {
-      cairo_set_source_rgb(cr, .5, .5, .5);
-      cairo_rectangle(cr, box_w * i + inset, 0, box_w, 1);
+      gdk_cairo_set_source_rgba(cr, &merge_from);
+      cairo_rectangle(cr, box_w * i + inset, lw, box_w, 2.0f * lw);
       cairo_fill(cr);
     }
-
-    // draw a border
-    cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(1.));
-    cairo_set_source_rgb(cr, .0, .0, .0);
-    cairo_rectangle(cr, box_w * i + inset, inset, box_w, box_h);
-    cairo_stroke(cr);
 
     // if the scale has shapes inform it
     if(rt_scale_has_shapes(p, i))
     {
-      cairo_set_source_rgb(cr, .1, .8, 0);
-      cairo_rectangle(cr, box_w * i + inset, inset, box_w, 1);
+      cairo_set_line_width(cr, lw);
+      gdk_cairo_set_source_rgba(cr, &shapes);
+      cairo_rectangle(cr, box_w * i + inset + lw / 2.0f, allocation.height - sh, box_w - lw, 2.0f * lw);
       cairo_fill(cr);
     }
+
+    // draw the border
+    cairo_set_line_width(cr, lw);
+    gdk_cairo_set_source_rgba(cr, &border);
+    cairo_rectangle(cr, box_w * i + inset, sh, box_w, box_h);
+    cairo_stroke(cr);
   }
 
   cairo_set_antialias(cr, CAIRO_ANTIALIAS_DEFAULT);
   cairo_restore(cr);
 
-  // red box for the current scale
+  // dot for the current scale
+  if(p->curr_scale >= p->merge_from_scale && p->curr_scale <= p->num_scales && p->merge_from_scale > 0)
+    color = active;
+  else
+    color = merge_from;
+
   if(p->curr_scale >= 0 && p->curr_scale < RETOUCH_NO_SCALES)
   {
-    cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(1.));
-    cairo_set_source_rgb(cr, 0.8, 0, 0);
-    cairo_rectangle(cr, box_w * p->curr_scale + inset + DT_PIXEL_APPLY_DPI(3),
-                    inset + arrw * .5f + DT_PIXEL_APPLY_DPI(1), box_w - 2 * DT_PIXEL_APPLY_DPI(3),
-                    box_h - arrw - 2 * DT_PIXEL_APPLY_DPI(1));
+    cairo_set_line_width(cr, lw);
+    gdk_cairo_set_source_rgba(cr, &color);
+    middle = box_w * (0.5f + (float)p->curr_scale);
+    cairo_arc(cr, middle + inset, 0.5f * box_h + sh, 0.5f * inset, 0, 2.0f * M_PI);
+    cairo_fill(cr);
     cairo_stroke(cr);
   }
 
-  // if mouse is over a box highlight it
-  if(g->wdbar_mouse_y > arrw * .5f && g->wdbar_mouse_y < height - arrw * .5f)
+  // mouse hover on a scale
+  if(g->curr_scale >= 0)
   {
-    const int curr_scale = rt_mouse_x_to_wdbar_box(g->wdbar_mouse_x, width);
-    if(curr_scale >= 0 && curr_scale < RETOUCH_NO_SCALES)
-    {
-      cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(1.));
-      if(curr_scale == p->num_scales + 1)
-        cairo_set_source_rgb(cr, 0.25, 0.25, 0.25);
-      else
-        cairo_set_source_rgb(cr, 0.75, 0.75, 0.75);
-      cairo_rectangle(cr, box_w * curr_scale + inset + DT_PIXEL_APPLY_DPI(1), inset + DT_PIXEL_APPLY_DPI(1),
-                      box_w - 2 * DT_PIXEL_APPLY_DPI(1), box_h - 2 * DT_PIXEL_APPLY_DPI(1));
-      cairo_stroke(cr);
-    }
+    cairo_set_line_width(cr, lw);
+    if(g->curr_scale == p->num_scales + 1) color = inactive;
+    else color = residual;
+    gdk_cairo_set_source_rgba(cr, &color);
+    cairo_rectangle(cr, box_w * g->curr_scale + inset + lw, sh + lw, box_w - 2.0f * lw, box_h - 2.0f * lw);
+    cairo_stroke(cr);
   }
 
   /* render control points handles */
-  cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
-  cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(1.));
 
   // draw number of scales arrow (bottom arrow)
+  middle = box_w * (0.5f + (float)p->num_scales);
+  if(g->lower_cursor || g->is_dragging == DT_IOP_RETOUCH_WDBAR_DRAG_BOTTOM)
   {
-    const float middle = rt_get_middle_wdbar_box((float)p->num_scales, width);
-    gboolean is_under_mouse = rt_mouse_over_arrow_wdbar((float)p->num_scales, g->wdbar_mouse_x, width);
-    is_under_mouse &= rt_mouse_over_bottom_wdbar(g->wdbar_mouse_y, height);
-
-    cairo_move_to(cr, inset + middle, box_h + (2 * inset) - 1);
-    cairo_rel_line_to(cr, -arrw * .5f, 0);
-    cairo_rel_line_to(cr, arrw * .5f, -arrw);
-    cairo_rel_line_to(cr, arrw * .5f, arrw);
-    cairo_close_path(cr);
-
-    if(is_under_mouse || g->is_dragging == DT_IOP_RETOUCH_WDBAR_DRAG_BOTTOM)
-      cairo_fill(cr);
-    else
-      cairo_stroke(cr);
+    cairo_set_source_rgb(cr, 0.67, 0.67, 0.67);
+    dtgtk_cairo_paint_solid_triangle(cr, middle, box_h + 5.0f * lw, mk, mk, CPF_DIRECTION_UP, NULL);
+  }
+  else
+  {
+    cairo_set_source_rgb(cr, 0.54, 0.54, 0.54);
+    dtgtk_cairo_paint_triangle(cr, middle, box_h + 5.0f * lw, mk, mk, CPF_DIRECTION_UP, NULL);
   }
 
   // draw merge scales arrow (top arrow)
+  middle = box_w * (0.5f + (float)p->merge_from_scale);
+  if(g->upper_cursor || g->is_dragging == DT_IOP_RETOUCH_WDBAR_DRAG_TOP)
   {
-    const float middle = rt_get_middle_wdbar_box((float)p->merge_from_scale, width);
-    gboolean is_under_mouse = rt_mouse_over_arrow_wdbar((float)p->merge_from_scale, g->wdbar_mouse_x, width);
-    is_under_mouse &= rt_mouse_over_top_wdbar(g->wdbar_mouse_y);
-
-    cairo_move_to(cr, inset + middle, 1);
-    cairo_rel_line_to(cr, -arrw * .5f, 0);
-    cairo_rel_line_to(cr, arrw * .5f, arrw);
-    cairo_rel_line_to(cr, arrw * .5f, -arrw);
-    cairo_close_path(cr);
-
-    if(is_under_mouse || g->is_dragging == DT_IOP_RETOUCH_WDBAR_DRAG_TOP)
-      cairo_fill(cr);
-    else
-      cairo_stroke(cr);
+    cairo_set_source_rgb(cr, 0.67, 0.67, 0.67);
+    dtgtk_cairo_paint_solid_triangle(cr, middle, 3.0f * lw, mk, mk, CPF_DIRECTION_DOWN, NULL);
+  }
+  else
+  {
+    cairo_set_source_rgb(cr, 0.54, 0.54, 0.54);
+    dtgtk_cairo_paint_triangle(cr, middle, 3.0f * lw, mk, mk, CPF_DIRECTION_DOWN, NULL);
   }
 
   /* push mem surface into widget */
@@ -1567,293 +1465,42 @@ static gboolean rt_wdbar_draw(GtkWidget *widget, cairo_t *crf, dt_iop_module_t *
   return TRUE;
 }
 
-// preview levels bar
-
-#define RT_LVLBAR_INSET DT_PIXEL_APPLY_DPI(5)
-
-static float rt_mouse_x_to_levels(const float mouse_x, const float width)
+static float rt_gslider_scale_callback(GtkWidget *self, float inval, int dir)
 {
-  return (mouse_x * ((RETOUCH_PREVIEW_LVL_MAX - RETOUCH_PREVIEW_LVL_MIN) / width)) + RETOUCH_PREVIEW_LVL_MIN;
+  float outval;
+  switch(dir)
+  {
+    case GRADIENT_SLIDER_SET:
+      outval = (inval - RETOUCH_PREVIEW_LVL_MIN) / (RETOUCH_PREVIEW_LVL_MAX - RETOUCH_PREVIEW_LVL_MIN);
+      break;
+    case GRADIENT_SLIDER_GET:
+      outval = (RETOUCH_PREVIEW_LVL_MAX - RETOUCH_PREVIEW_LVL_MIN) * inval + RETOUCH_PREVIEW_LVL_MIN;
+      break;
+    default:
+      outval = inval;
+  }
+  return outval;
 }
 
-static float rt_levels_to_mouse_x(const float levels, const float width)
+
+static void rt_gslider_changed(GtkDarktableGradientSlider *gslider, dt_iop_module_t *self)
 {
-  return ((levels - RETOUCH_PREVIEW_LVL_MIN) * (width / (RETOUCH_PREVIEW_LVL_MAX - RETOUCH_PREVIEW_LVL_MIN)));
-}
+  dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
 
-static int rt_mouse_x_is_over_levels(const float mouse_x, const float levels, const float width)
-{
-  const float arrw = DT_PIXEL_APPLY_DPI(7.0f) * .5f;
-  const float middle = rt_levels_to_mouse_x(levels, width);
+  double dlevels[3];
 
-  return (mouse_x > middle - arrw && mouse_x < middle + arrw);
-}
-
-static int rt_mouse_x_to_levels_index(const float mouse_x, const float levels[3], const float width)
-{
-  int levels_index = -1;
-
-  const float mouse_x_left = rt_levels_to_mouse_x(levels[0], width);
-  const float mouse_x_middle = rt_levels_to_mouse_x(levels[1], width);
-  const float mouse_x_right = rt_levels_to_mouse_x(levels[2], width);
-
-  if(mouse_x <= mouse_x_left + (mouse_x_middle - mouse_x_left) / 2.f)
-    levels_index = 0;
-  else if(mouse_x <= mouse_x_middle + (mouse_x_right - mouse_x_middle) / 2.f)
-    levels_index = 1;
-  else
-    levels_index = 2;
-
-  return levels_index;
-}
-
-static void rt_preview_levels_update(const float levels[3], dt_iop_module_t *self)
-{
   if(darktable.gui->reset) return;
 
-  dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
-  dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
+  dtgtk_gradient_slider_multivalue_get_values(gslider, dlevels);
 
-  float levels_old[3] = { p->preview_levels[0], p->preview_levels[1], p->preview_levels[2] };
+  for (int i = 0; i < 3; i++) p->preview_levels[i] = dlevels[i];
 
-  p->preview_levels[0] = levels[0];
-  p->preview_levels[1] = levels[1];
-  p->preview_levels[2] = levels[2];
+  dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
 
-  rt_clamp_minmax(levels_old, p->preview_levels);
-
-  gtk_widget_queue_draw(g->preview_levels_bar);
-
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
 }
 
-static gboolean rt_levelsbar_leave_notify(GtkWidget *widget, GdkEventCrossing *event, dt_iop_module_t *self)
-{
-  dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
 
-  g->lvlbar_mouse_x = -1;
-  g->lvlbar_mouse_y = -1;
-
-  gtk_widget_queue_draw(g->preview_levels_bar);
-
-  return TRUE;
-}
-
-static gboolean rt_levelsbar_button_press(GtkWidget *widget, GdkEventButton *event, dt_iop_module_t *self)
-{
-  if(darktable.gui->reset) return TRUE;
-
-  dt_iop_request_focus(self);
-
-  dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
-  dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
-
-  const int inset = RT_LVLBAR_INSET;
-
-  GtkAllocation allocation;
-  gtk_widget_get_allocation(widget, &allocation);
-  const float width = allocation.width - 2 * inset;
-
-  if(event->button == 1 && event->type == GDK_2BUTTON_PRESS)
-  {
-    // reset values
-    const float levels[3] = { RETOUCH_PREVIEW_LVL_MIN, 0.f, RETOUCH_PREVIEW_LVL_MAX };
-    rt_preview_levels_update(levels, self);
-  }
-  else if(event->button == 1)
-  {
-    // left slider
-    if(rt_mouse_x_is_over_levels(g->lvlbar_mouse_x, p->preview_levels[0], width))
-    {
-      g->is_dragging = DT_IOP_RETOUCH_LVLBAR_DRAG_LEFT;
-    }
-    // middle slider
-    else if(rt_mouse_x_is_over_levels(g->lvlbar_mouse_x, p->preview_levels[1], width))
-    {
-      g->is_dragging = DT_IOP_RETOUCH_LVLBAR_DRAG_MIDDLE;
-    }
-    // right slider
-    else if(rt_mouse_x_is_over_levels(g->lvlbar_mouse_x, p->preview_levels[2], width))
-    {
-      g->is_dragging = DT_IOP_RETOUCH_LVLBAR_DRAG_RIGHT;
-    }
-    else
-    {
-      const int lvl_idx = rt_mouse_x_to_levels_index(g->lvlbar_mouse_x, p->preview_levels, width);
-      if(lvl_idx >= 0)
-      {
-        float levels[3] = { p->preview_levels[0], p->preview_levels[1], p->preview_levels[2] };
-        levels[lvl_idx] = rt_mouse_x_to_levels(g->lvlbar_mouse_x, width);
-        rt_preview_levels_update(levels, self);
-      }
-    }
-  }
-
-  return TRUE;
-}
-
-static gboolean rt_levelsbar_button_release(GtkWidget *widget, GdkEventButton *event, dt_iop_module_t *self)
-{
-  dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
-  if(event->button == 1)
-  {
-    g->is_dragging = 0;
-  }
-  return TRUE;
-}
-
-static gboolean rt_levelsbar_scrolled(GtkWidget *widget, GdkEventScroll *event, dt_iop_module_t *self)
-{
-  if(darktable.gui->reset) return TRUE;
-
-  dt_iop_request_focus(self);
-
-  int delta_y;
-  if(dt_gui_get_scroll_unit_deltas(event, NULL, &delta_y))
-  {
-    dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
-    dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
-
-    const int inset = RT_LVLBAR_INSET;
-
-    GtkAllocation allocation;
-    gtk_widget_get_allocation(widget, &allocation);
-    const float width = allocation.width - 2 * inset;
-
-    const int lvl_idx = rt_mouse_x_to_levels_index(g->lvlbar_mouse_x, p->preview_levels, width);
-    if(lvl_idx >= 0)
-    {
-      float levels[3] = { p->preview_levels[0], p->preview_levels[1], p->preview_levels[2] };
-      levels[lvl_idx]
-          = CLAMP(levels[lvl_idx] - (0.05 * delta_y), RETOUCH_PREVIEW_LVL_MIN, RETOUCH_PREVIEW_LVL_MAX);
-      rt_preview_levels_update(levels, self);
-    }
-  }
-
-  return TRUE;
-}
-
-static gboolean rt_levelsbar_motion_notify(GtkWidget *widget, GdkEventMotion *event, dt_iop_module_t *self)
-{
-  dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
-  dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
-
-  const int inset = RT_LVLBAR_INSET;
-
-  GtkAllocation allocation;
-  gtk_widget_get_allocation(widget, &allocation);
-  const float width = allocation.width - 2 * inset;
-  const float height = allocation.height - 2 * inset;
-
-  /* record mouse position within control */
-  g->lvlbar_mouse_x = CLAMP(event->x - inset, 0, width);
-  g->lvlbar_mouse_y = CLAMP(event->y - inset, 0, height);
-
-  float levels[3] = { p->preview_levels[0], p->preview_levels[1], p->preview_levels[2] };
-
-  if(g->is_dragging == DT_IOP_RETOUCH_LVLBAR_DRAG_LEFT)
-  {
-    levels[0] = rt_mouse_x_to_levels(g->lvlbar_mouse_x, width);
-    rt_preview_levels_update(levels, self);
-  }
-  else if(g->is_dragging == DT_IOP_RETOUCH_LVLBAR_DRAG_MIDDLE)
-  {
-    levels[1] = rt_mouse_x_to_levels(g->lvlbar_mouse_x, width);
-    rt_preview_levels_update(levels, self);
-  }
-  else if(g->is_dragging == DT_IOP_RETOUCH_LVLBAR_DRAG_RIGHT)
-  {
-    levels[2] = rt_mouse_x_to_levels(g->lvlbar_mouse_x, width);
-    rt_preview_levels_update(levels, self);
-  }
-
-  gtk_widget_queue_draw(g->preview_levels_bar);
-
-  return TRUE;
-}
-
-static gboolean rt_levelsbar_draw(GtkWidget *widget, cairo_t *crf, dt_iop_module_t *self)
-{
-  dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
-  dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
-
-  const int inset = RT_LVLBAR_INSET;
-  const float arrw = DT_PIXEL_APPLY_DPI(7.0f);
-
-  GdkRGBA color;
-  GtkStyleContext *context = gtk_widget_get_style_context(widget);
-  gtk_style_context_get_color(context, gtk_widget_get_state_flags(widget), &color);
-
-  GtkAllocation allocation;
-  gtk_widget_get_allocation(widget, &allocation);
-  float width = allocation.width;
-  float height = allocation.height;
-
-  cairo_surface_t *cst = dt_cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
-  cairo_t *cr = cairo_create(cst);
-
-  // translate and scale
-  width -= 2.f * inset;
-  height -= 2.f * inset;
-  cairo_save(cr);
-
-  // draw backgrownd
-  cairo_pattern_t *gradient = NULL;
-  gradient = cairo_pattern_create_linear(0, 0, width, height);
-  if(gradient != NULL)
-  {
-    cairo_pattern_add_color_stop_rgb(gradient, 0, 0., 0., 0.);
-    cairo_pattern_add_color_stop_rgb(gradient, 1, .5, .5, .5);
-
-    cairo_set_line_width(cr, 0.1);
-    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-    cairo_set_source(cr, gradient);
-    cairo_rectangle(cr, inset, inset - DT_PIXEL_APPLY_DPI(2), width, height + 2. * DT_PIXEL_APPLY_DPI(2));
-    cairo_fill(cr);
-    cairo_stroke(cr);
-    cairo_pattern_destroy(gradient);
-  }
-
-  cairo_set_antialias(cr, CAIRO_ANTIALIAS_DEFAULT);
-  cairo_restore(cr);
-
-  /* render control points handles */
-  cairo_set_source_rgba(cr, color.red, color.green, color.blue, 1.);
-  cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(1.));
-
-  // draw arrows
-  for(int i = 0; i < 3; i++)
-  {
-    const float levels_value = p->preview_levels[i];
-    const float middle = rt_levels_to_mouse_x(levels_value, width);
-    const gboolean is_under_mouse
-        = g->lvlbar_mouse_x >= 0.f && rt_mouse_x_to_levels_index(g->lvlbar_mouse_x, p->preview_levels, width) == i;
-    const int is_dragging = (g->is_dragging == DT_IOP_RETOUCH_LVLBAR_DRAG_LEFT && i == 0)
-                            || (g->is_dragging == DT_IOP_RETOUCH_LVLBAR_DRAG_MIDDLE && i == 1)
-                            || (g->is_dragging == DT_IOP_RETOUCH_LVLBAR_DRAG_RIGHT && i == 2);
-
-    cairo_move_to(cr, inset + middle, height + (2 * inset) - 1);
-    cairo_rel_line_to(cr, -arrw * .5f, 0);
-    cairo_rel_line_to(cr, arrw * .5f, -arrw);
-    cairo_rel_line_to(cr, arrw * .5f, arrw);
-    cairo_close_path(cr);
-
-    if(is_under_mouse || is_dragging)
-      cairo_fill(cr);
-    else
-      cairo_stroke(cr);
-  }
-
-  /* push mem surface into widget */
-  cairo_destroy(cr);
-  cairo_set_source_surface(crf, cst, 0, 0);
-  cairo_paint(crf);
-  cairo_surface_destroy(cst);
-
-  return TRUE;
-}
-
-static void _iop_color_picker_apply(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece)
+void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
   dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
   dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
@@ -1883,17 +1530,17 @@ static void _iop_color_picker_apply(dt_iop_module_t *self, dt_dev_pixelpipe_iop_
 
   rt_display_selected_fill_color(g, p);
 
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
 }
 
-static void rt_copypaste_scale_callback(GtkToggleButton *togglebutton, dt_iop_module_t *self)
+static gboolean rt_copypaste_scale_callback(GtkToggleButton *togglebutton, GdkEventButton *event, dt_iop_module_t *self)
 {
-  if(darktable.gui->reset) return;
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
+  if(darktable.gui->reset) return TRUE;
+
+  ++darktable.gui->reset;
 
   int scale_copied = 0;
-  const int active = gtk_toggle_button_get_active(togglebutton);
+  const int active = !gtk_toggle_button_get_active(togglebutton);
   dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
   dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
 
@@ -1911,16 +1558,19 @@ static void rt_copypaste_scale_callback(GtkToggleButton *togglebutton, dt_iop_mo
   }
 
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_copy_scale), g->copied_scale >= 0);
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_paste_scale), g->copied_scale < 0);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_paste_scale), g->copied_scale >= 0);
+  gtk_widget_set_sensitive(g->bt_paste_scale, g->copied_scale >= 0);
 
-  darktable.gui->reset = reset;
+  --darktable.gui->reset;
 
-  if(scale_copied) dt_dev_add_history_item(darktable.develop, self, TRUE);
+  if(scale_copied) dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
+
+  return TRUE;
 }
 
-static void rt_display_wavelet_scale_callback(GtkToggleButton *togglebutton, dt_iop_module_t *self)
+static gboolean rt_display_wavelet_scale_callback(GtkToggleButton *togglebutton, GdkEventButton *event, dt_iop_module_t *self)
 {
-  if(darktable.gui->reset) return;
+  if(darktable.gui->reset) return TRUE;
 
   dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
   dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
@@ -1930,24 +1580,23 @@ static void rt_display_wavelet_scale_callback(GtkToggleButton *togglebutton, dt_
   {
     dt_control_log(_("cannot display scales when the blending mask is displayed"));
 
-    const int reset = darktable.gui->reset;
-    darktable.gui->reset = 1;
+    ++darktable.gui->reset;
     gtk_toggle_button_set_active(togglebutton, FALSE);
-    darktable.gui->reset = reset;
-    return;
+    --darktable.gui->reset;
+    return TRUE;
   }
 
   if(self->off) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(self->off), 1);
   dt_iop_request_focus(self);
 
-  g->display_wavelet_scale = gtk_toggle_button_get_active(togglebutton);
+  g->display_wavelet_scale = !gtk_toggle_button_get_active(togglebutton);
 
-  rt_show_hide_controls(self, g, p, g);
+  rt_show_hide_controls(self);
 
   // compute auto levels only the first time display wavelet scale is used,
   // only if levels values are the default
   // and a detail scale is displayed
-  dt_pthread_mutex_lock(&g->lock);
+  dt_iop_gui_enter_critical_section(self);
   if(g->displayed_wavelet_scale == 0 && p->preview_levels[0] == RETOUCH_PREVIEW_LVL_MIN
      && p->preview_levels[1] == 0.f && p->preview_levels[2] == RETOUCH_PREVIEW_LVL_MAX
      && g->preview_auto_levels == 0 && p->curr_scale > 0 && p->curr_scale <= p->num_scales)
@@ -1955,9 +1604,12 @@ static void rt_display_wavelet_scale_callback(GtkToggleButton *togglebutton, dt_
     g->preview_auto_levels = 1;
     g->displayed_wavelet_scale = 1;
   }
-  dt_pthread_mutex_unlock(&g->lock);
+  dt_iop_gui_leave_critical_section(self);
 
-  dt_dev_reprocess_all(self->dev);
+  dt_dev_pixelpipe_update_history_main(self->dev);
+
+  gtk_toggle_button_set_active(togglebutton, g->display_wavelet_scale);
+  return TRUE;
 }
 
 static void rt_develop_ui_pipe_finished_callback(gpointer instance, gpointer user_data)
@@ -1968,66 +1620,69 @@ static void rt_develop_ui_pipe_finished_callback(gpointer instance, gpointer use
 
   // FIXME: this doesn't seems the right place to update params and GUI ...
   // update auto levels
-  dt_pthread_mutex_lock(&g->lock);
+  dt_iop_gui_enter_critical_section(self);
   if(g->preview_auto_levels == 2)
   {
     g->preview_auto_levels = -1;
 
-    dt_pthread_mutex_unlock(&g->lock);
+    dt_iop_gui_leave_critical_section(self);
 
     for(int i = 0; i < 3; i++) p->preview_levels[i] = g->preview_levels[i];
 
-    dt_dev_add_history_item(darktable.develop, self, TRUE);
+    dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
 
-    dt_pthread_mutex_lock(&g->lock);
+    dt_iop_gui_enter_critical_section(self);
+
+    // update the gradient slider
+    double dlevels[3];
+    for(int i = 0; i < 3; i++) dlevels[i] = p->preview_levels[i];
+
+    ++darktable.gui->reset;
+    dtgtk_gradient_slider_multivalue_set_values(g->preview_levels_gslider, dlevels);
+    --darktable.gui->reset;
 
     g->preview_auto_levels = 0;
-
-    dt_pthread_mutex_unlock(&g->lock);
-
-    gtk_widget_queue_draw(GTK_WIDGET(g->preview_levels_bar));
   }
-  else
-  {
-    dt_pthread_mutex_unlock(&g->lock);
-  }
+  dt_iop_gui_leave_critical_section(self);
 
   // just in case zoom level has changed
   gtk_widget_queue_draw(GTK_WIDGET(g->wd_bar));
 }
 
-static void rt_auto_levels_callback(GtkToggleButton *togglebutton, dt_iop_module_t *self)
+static gboolean rt_auto_levels_callback(GtkToggleButton *togglebutton, GdkEventButton *event, dt_iop_module_t *self)
 {
-  if(darktable.gui->reset) return;
+  if(darktable.gui->reset) return FALSE;
 
   dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
 
   if(self->off) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(self->off), 1);
   dt_iop_request_focus(self);
 
-  dt_pthread_mutex_lock(&g->lock);
+  dt_iop_gui_enter_critical_section(self);
   if(g->preview_auto_levels == 0)
   {
     g->preview_auto_levels = 1;
   }
-  dt_pthread_mutex_unlock(&g->lock);
+  dt_iop_gui_leave_critical_section(self);
 
-  gtk_toggle_button_set_active(togglebutton, FALSE);
+  dt_dev_pixelpipe_update_history_main(self->dev);
 
-  dt_dev_reprocess_all(self->dev);
+  return TRUE;
 }
 
 static void rt_mask_opacity_callback(GtkWidget *slider, dt_iop_module_t *self)
 {
   if(darktable.gui->reset) return;
 
-  if(rt_get_selected_shape_id() > 0)
+  const int shape_id = rt_get_selected_shape_id(self);
+
+  if(shape_id > 0)
   {
-    float opacity = dt_bauhaus_slider_get(slider);
-    rt_masks_form_change_opacity(self, rt_get_selected_shape_id(), opacity);
+    const float opacity = dt_bauhaus_slider_get(slider);
+    rt_masks_form_change_opacity(self, shape_id, opacity);
   }
 
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
 }
 
 void gui_post_expose (struct dt_iop_module_t *self,
@@ -2039,12 +1694,13 @@ void gui_post_expose (struct dt_iop_module_t *self,
 {
   dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
 
-  if(rt_get_selected_shape_id() > 0)
+  const int shape_id = rt_get_selected_shape_id(self);
+
+  if(shape_id > 0)
   {
-    const int reset = darktable.gui->reset;
-    darktable.gui->reset = 1;
-    dt_bauhaus_slider_set(g->sl_mask_opacity, rt_masks_form_get_opacity(self, rt_get_selected_shape_id()));
-    darktable.gui->reset = reset;
+    ++darktable.gui->reset;
+    dt_bauhaus_slider_set(g->sl_mask_opacity, rt_masks_form_get_opacity(self, shape_id));
+    --darktable.gui->reset;
   }
 }
 
@@ -2053,39 +1709,34 @@ static gboolean rt_edit_masks_callback(GtkWidget *widget, GdkEventButton *event,
   if(darktable.gui->reset) return FALSE;
 
   // if we don't have the focus, request for it and quit, gui_focus() do the rest
-  if(darktable.develop->gui_module != self)
+  if(self->dev->gui_module != self)
   {
     dt_iop_request_focus(self);
     return FALSE;
   }
 
-  // if a shape is beign created do not display masks
-  if(darktable.develop->form_gui != NULL && darktable.develop->form_gui->creation)
-  {
-    const int reset = darktable.gui->reset;
-    darktable.gui->reset = 1;
-
-    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(widget), FALSE);
-
-    darktable.gui->reset = reset;
-
-    return TRUE;
-  }
-
   dt_iop_gui_blend_data_t *bd = (dt_iop_gui_blend_data_t *)self->blend_data;
   dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
 
+  //hide all shapes and free if some are in creation
+  if(self->dev->form_gui->creation && self->dev->form_gui->creation_module == self)
+    dt_masks_change_form_gui(NULL);
+
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_polygon), FALSE);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_circle), FALSE);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_ellipse), FALSE);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_brush), FALSE);
+
   if(event->button == 1)
   {
-    const int reset = darktable.gui->reset;
-    darktable.gui->reset = 1;
+    ++darktable.gui->reset;
 
     dt_iop_color_picker_reset(self, TRUE);
 
     dt_masks_form_t *grp = dt_masks_get_from_id(darktable.develop, self->blend_params->mask_id);
-    if(grp && (grp->type & DT_MASKS_GROUP) && g_list_length(grp->points) > 0)
+    if(!IS_NULL_PTR(grp) && (grp->type & DT_MASKS_GROUP) && grp->points)
     {
-      const int control_button_pressed = event->state & GDK_CONTROL_MASK;
+      const gboolean control_button_pressed = dt_modifier_is(event->state, GDK_CONTROL_MASK);
 
       switch(bd->masks_shown)
       {
@@ -2109,24 +1760,41 @@ static gboolean rt_edit_masks_callback(GtkWidget *widget, GdkEventButton *event,
     rt_show_forms_for_current_scale(self);
 
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_edit_masks),
-                                 (bd->masks_shown != DT_MASKS_EDIT_OFF) && (darktable.develop->gui_module == self));
+                                 (bd->masks_shown != DT_MASKS_EDIT_OFF) && (self->dev->gui_module == self));
 
-    darktable.gui->reset = reset;
+    --darktable.gui->reset;
 
     return TRUE;
   }
 
-  return FALSE;
+  return TRUE;
 }
 
 static gboolean rt_add_shape_callback(GtkWidget *widget, GdkEventButton *e, dt_iop_module_t *self)
 {
+  dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
+
   if(darktable.gui->reset) return FALSE;
 
-  GdkModifierType modifiers = gtk_accelerator_get_default_mod_mask();
-  const int creation_continuous = !((e->state & modifiers) == GDK_CONTROL_MASK);
+  dt_iop_color_picker_reset(self, TRUE);
 
-  return rt_add_shape(widget, creation_continuous, self);
+  rt_add_shape(widget, self);
+
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_circle), rt_shape_is_being_added(self, DT_MASKS_CIRCLE));
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_polygon), rt_shape_is_being_added(self, DT_MASKS_POLYGON));
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_ellipse), rt_shape_is_being_added(self, DT_MASKS_ELLIPSE));
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_brush), rt_shape_is_being_added(self, DT_MASKS_BRUSH));
+
+  return TRUE;
+}
+
+static gboolean rt_algo_pair_compatible(const dt_iop_retouch_algo_type_t from,
+                                        const dt_iop_retouch_algo_type_t to)
+{
+  return ((from == DT_IOP_RETOUCH_CLONE && to == DT_IOP_RETOUCH_HEAL)
+          || (from == DT_IOP_RETOUCH_HEAL && to == DT_IOP_RETOUCH_CLONE)
+          || (from == DT_IOP_RETOUCH_BLUR && to == DT_IOP_RETOUCH_FILL)
+          || (from == DT_IOP_RETOUCH_FILL && to == DT_IOP_RETOUCH_BLUR));
 }
 
 static gboolean rt_select_algorithm_callback(GtkToggleButton *togglebutton, GdkEventButton *e,
@@ -2134,8 +1802,7 @@ static gboolean rt_select_algorithm_callback(GtkToggleButton *togglebutton, GdkE
 {
   if(darktable.gui->reset) return FALSE;
 
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
+  ++darktable.gui->reset;
 
   dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
   dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
@@ -2155,20 +1822,10 @@ static gboolean rt_select_algorithm_callback(GtkToggleButton *togglebutton, GdkE
   gboolean accept = TRUE;
 
   const int index = rt_get_selected_shape_index(p);
-  GdkModifierType modifiers = gtk_accelerator_get_default_mod_mask();
-  if(index >= 0 && ((e->state & modifiers) == GDK_CONTROL_MASK))
+  if(index >= 0 && dt_modifier_is(e->state, GDK_CONTROL_MASK))
   {
-    if(new_algo != p->rt_forms[index].algorithm)
-    {
-      // we restrict changes to clone<->heal and blur<->fill
-      if((new_algo == DT_IOP_RETOUCH_CLONE && p->rt_forms[index].algorithm != DT_IOP_RETOUCH_HEAL)
-         || (new_algo == DT_IOP_RETOUCH_HEAL && p->rt_forms[index].algorithm != DT_IOP_RETOUCH_CLONE)
-         || (new_algo == DT_IOP_RETOUCH_BLUR && p->rt_forms[index].algorithm != DT_IOP_RETOUCH_FILL)
-         || (new_algo == DT_IOP_RETOUCH_FILL && p->rt_forms[index].algorithm != DT_IOP_RETOUCH_BLUR))
-      {
-        accept = FALSE;
-      }
-    }
+    const dt_iop_retouch_algo_type_t current_algo = p->rt_forms[index].algorithm;
+    accept = (new_algo != current_algo && !rt_algo_pair_compatible(current_algo, new_algo));
   }
 
   if(accept) p->algorithm = new_algo;
@@ -2178,15 +1835,15 @@ static gboolean rt_select_algorithm_callback(GtkToggleButton *togglebutton, GdkE
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_blur), (p->algorithm == DT_IOP_RETOUCH_BLUR));
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_fill), (p->algorithm == DT_IOP_RETOUCH_FILL));
 
-  rt_show_hide_controls(self, g, p, g);
+  rt_show_hide_controls(self);
 
   if(!accept)
   {
-    darktable.gui->reset = reset;
+    --darktable.gui->reset;
     return FALSE;
   }
 
-  if(index >= 0 && ((e->state & modifiers) == GDK_CONTROL_MASK))
+  if(index >= 0 && dt_modifier_is(e->state, GDK_CONTROL_MASK))
   {
     if(p->algorithm != p->rt_forms[index].algorithm)
     {
@@ -2194,13 +1851,13 @@ static gboolean rt_select_algorithm_callback(GtkToggleButton *togglebutton, GdkE
       dt_control_queue_redraw_center();
     }
   }
-  else if(darktable.develop->form_gui->creation && (darktable.develop->form_gui->creation_module == self))
+  else if(self->dev->form_gui->creation && (self->dev->form_gui->creation_module == self))
   {
     dt_iop_request_focus(self);
 
     dt_masks_type_t type = DT_MASKS_CIRCLE;
-    if(gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->bt_path)))
-      type = DT_MASKS_PATH;
+    if(gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->bt_polygon)))
+      type = DT_MASKS_POLYGON;
     else if(gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->bt_circle)))
       type = DT_MASKS_CIRCLE;
     else if(gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->bt_ellipse)))
@@ -2208,27 +1865,42 @@ static gboolean rt_select_algorithm_callback(GtkToggleButton *togglebutton, GdkE
     else if(gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->bt_brush)))
       type = DT_MASKS_BRUSH;
 
-    dt_masks_form_t *spot = NULL;
+    dt_masks_type_t masks_type = DT_MASKS_NONE;
     if(p->algorithm == DT_IOP_RETOUCH_CLONE || p->algorithm == DT_IOP_RETOUCH_HEAL)
-      spot = dt_masks_create(type | DT_MASKS_CLONE);
+      masks_type = (type | DT_MASKS_CLONE);
     else
-      spot = dt_masks_create(type | DT_MASKS_NON_CLONE);
-    dt_masks_change_form_gui(spot);
+      masks_type = (type | DT_MASKS_NON_CLONE);
 
-    darktable.develop->form_gui->creation = TRUE;
-    darktable.develop->form_gui->creation_module = self;
+    dt_masks_creation_mode(self, masks_type);
+
     dt_control_queue_redraw_center();
   }
 
-  darktable.gui->reset = reset;
+  --darktable.gui->reset;
 
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
+
+  // if we have the shift key pressed, we set it as default
+  if(dt_modifier_is(e->state, GDK_SHIFT_MASK))
+  {
+    dt_conf_set_int("plugins/darkroom/retouch/default_algo", p->algorithm);
+    // and we show a toat msg to confirm
+    if(p->algorithm == DT_IOP_RETOUCH_CLONE)
+      dt_control_log(N_("default tool changed to %s"), N_("cloning"));
+    else if(p->algorithm == DT_IOP_RETOUCH_HEAL)
+      dt_control_log(N_("default tool changed to %s"), N_("healing"));
+    else if(p->algorithm == DT_IOP_RETOUCH_FILL)
+      dt_control_log(N_("default tool changed to %s"), N_("blur"));
+    else if(p->algorithm == DT_IOP_RETOUCH_BLUR)
+      dt_control_log(N_("default tool changed to %s"), N_("fill"));
+  }
+
   return TRUE;
 }
 
-static void rt_showmask_callback(GtkToggleButton *togglebutton, dt_iop_module_t *module)
+static gboolean rt_showmask_callback(GtkToggleButton *togglebutton, GdkEventButton *event, dt_iop_module_t *module)
 {
-  if(darktable.gui->reset) return;
+  if(darktable.gui->reset) return TRUE;
 
   dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)module->gui_data;
 
@@ -2237,117 +1909,65 @@ static void rt_showmask_callback(GtkToggleButton *togglebutton, dt_iop_module_t 
   {
     dt_control_log(_("cannot display masks when the blending mask is displayed"));
 
-    const int reset = darktable.gui->reset;
-    darktable.gui->reset = 1;
     gtk_toggle_button_set_active(togglebutton, FALSE);
-    darktable.gui->reset = reset;
-    return;
+    return TRUE;
   }
 
-  g->mask_display = gtk_toggle_button_get_active(togglebutton);
+  g->mask_display = !gtk_toggle_button_get_active(togglebutton);
 
   if(module->off) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(module->off), 1);
   dt_iop_request_focus(module);
 
-  dt_dev_reprocess_all(module->dev);
+  dt_dev_pixelpipe_update_history_main(module->dev);
+
+  gtk_toggle_button_set_active(togglebutton, g->mask_display);
+  return TRUE;
 }
 
-static void rt_suppress_callback(GtkToggleButton *togglebutton, dt_iop_module_t *module)
+static gboolean rt_suppress_callback(GtkToggleButton *togglebutton, GdkEventButton *event, dt_iop_module_t *module)
 {
-  if(darktable.gui->reset) return;
+  if(darktable.gui->reset) return TRUE;
 
   dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)module->gui_data;
-  g->suppress_mask = gtk_toggle_button_get_active(togglebutton);
+  g->suppress_mask = !gtk_toggle_button_get_active(togglebutton);
 
   if(module->off) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(module->off), 1);
   dt_iop_request_focus(module);
 
-  dt_dev_reprocess_all(module->dev);
+  dt_dev_pixelpipe_update_history_main(module->dev);
+
+  gtk_toggle_button_set_active(togglebutton, g->suppress_mask);
+  return TRUE;
 }
 
-static void rt_blur_type_callback(GtkComboBox *combo, dt_iop_module_t *self)
+void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
 {
-  if(self->dt->gui->reset) return;
-  dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
-
-  p->blur_type = dt_bauhaus_combobox_get((GtkWidget *)combo);
-
-  const int index = rt_get_selected_shape_index(p);
-  if(index >= 0)
-  {
-    if(p->rt_forms[index].algorithm == DT_IOP_RETOUCH_BLUR)
-    {
-      p->rt_forms[index].blur_type = p->blur_type;
-    }
-  }
-
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-static void rt_blur_radius_callback(GtkWidget *slider, dt_iop_module_t *self)
-{
-  if(darktable.gui->reset) return;
-  dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
-
-  p->blur_radius = dt_bauhaus_slider_get(slider);
-
-  const int index = rt_get_selected_shape_index(p);
-  if(index >= 0)
-  {
-    if(p->rt_forms[index].algorithm == DT_IOP_RETOUCH_BLUR)
-    {
-      p->rt_forms[index].blur_radius = p->blur_radius;
-    }
-  }
-
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-static void rt_fill_mode_callback(GtkComboBox *combo, dt_iop_module_t *self)
-{
-  if(self->dt->gui->reset) return;
-
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-
   dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
   dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
 
-  p->fill_mode = dt_bauhaus_combobox_get((GtkWidget *)combo);
-
-  const int index = rt_get_selected_shape_index(p);
-  if(index >= 0)
+  if(w == g->cmb_fill_mode)
   {
-    if(p->rt_forms[index].algorithm == DT_IOP_RETOUCH_FILL)
+    ++darktable.gui->reset;
+    rt_show_hide_controls(self);
+    --darktable.gui->reset;
+  }
+  else
+  {
+    const int index = rt_get_selected_shape_index(p);
+    if(index >= 0)
     {
-      p->rt_forms[index].fill_mode = p->fill_mode;
+      if(p->rt_forms[index].algorithm == DT_IOP_RETOUCH_BLUR)
+      {
+        p->rt_forms[index].blur_type = p->blur_type;
+        p->rt_forms[index].blur_radius = p->blur_radius;
+      }
+      else if(p->rt_forms[index].algorithm == DT_IOP_RETOUCH_FILL)
+      {
+        p->rt_forms[index].fill_mode = p->fill_mode;
+        p->rt_forms[index].fill_brightness = p->fill_brightness;
+      }
     }
   }
-
-  rt_show_hide_controls(self, g, p, g);
-
-  darktable.gui->reset = reset;
-
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-static void rt_fill_brightness_callback(GtkWidget *slider, dt_iop_module_t *self)
-{
-  if(darktable.gui->reset) return;
-  dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
-
-  p->fill_brightness = dt_bauhaus_slider_get(slider);
-
-  const int index = rt_get_selected_shape_index(p);
-  if(index >= 0)
-  {
-    if(p->rt_forms[index].algorithm == DT_IOP_RETOUCH_FILL)
-    {
-      p->rt_forms[index].fill_brightness = p->fill_brightness;
-    }
-  }
-
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -2357,52 +1977,23 @@ static void rt_fill_brightness_callback(GtkWidget *slider, dt_iop_module_t *self
 void masks_selection_changed(struct dt_iop_module_t *self, const int form_selected_id)
 {
   dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
-  if(!g) return;
+  if(IS_NULL_PTR(g)) return;
 
-  dt_pthread_mutex_lock(&g->lock);
-
+  dt_iop_gui_enter_critical_section(self);
   rt_shape_selection_changed(self);
-
-  dt_pthread_mutex_unlock(&g->lock);
+  dt_iop_gui_leave_critical_section(self);
 }
 
 void init(dt_iop_module_t *module)
 {
-  module->params = calloc(1, sizeof(dt_iop_retouch_params_t));
-  module->default_params = calloc(1, sizeof(dt_iop_retouch_params_t));
-  // our module is disabled by default
-  module->default_enabled = 0;
-  module->params_size = sizeof(dt_iop_retouch_params_t);
-  module->gui_data = NULL;
+  dt_iop_default_init(module);
 
-  // init defaults:
-  dt_iop_retouch_params_t tmp;
-  memset(&tmp, 0, sizeof(tmp));
+  dt_iop_retouch_params_t *d = module->default_params;
 
-  tmp.algorithm = DT_IOP_RETOUCH_HEAL;
-  tmp.num_scales = 0;
-  tmp.curr_scale = 0;
-  tmp.merge_from_scale = 0;
-
-  tmp.preview_levels[0] = RETOUCH_PREVIEW_LVL_MIN;
-  tmp.preview_levels[1] = 0.f;
-  tmp.preview_levels[2] = RETOUCH_PREVIEW_LVL_MAX;
-
-  tmp.blur_type = DT_IOP_RETOUCH_BLUR_GAUSSIAN;
-  tmp.blur_radius = 10.0f;
-
-  tmp.fill_mode = DT_IOP_RETOUCH_FILL_ERASE;
-  tmp.fill_color[0] = tmp.fill_color[1] = tmp.fill_color[2] = 0.f;
-  tmp.fill_brightness = 0.f;
-
-  memcpy(module->params, &tmp, sizeof(dt_iop_retouch_params_t));
-  memcpy(module->default_params, &tmp, sizeof(dt_iop_retouch_params_t));
-}
-
-void cleanup(dt_iop_module_t *module)
-{
-  free(module->params);
-  module->params = NULL;
+  d->preview_levels[0] = RETOUCH_PREVIEW_LVL_MIN;
+  d->preview_levels[1] = 0.f;
+  d->preview_levels[2] = RETOUCH_PREVIEW_LVL_MAX;
+  d->algorithm = dt_conf_get_int("plugins/darkroom/retouch/default_algo");
 }
 
 void init_global(dt_iop_module_so_t *module)
@@ -2439,44 +2030,40 @@ void cleanup_global(dt_iop_module_so_t *module)
   dt_opencl_free_kernel(gd->kernel_retouch_image_lab2rgb);
   dt_opencl_free_kernel(gd->kernel_retouch_copy_mask_to_alpha);
 
-  free(module->data);
-  module->data = NULL;
+  dt_free(module->data);
 }
 
 void gui_focus(struct dt_iop_module_t *self, gboolean in)
 {
-  if(self->enabled && !darktable.develop->image_loading)
+  if(self->enabled)
   {
     dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
 
     if(in)
     {
       dt_iop_gui_blend_data_t *bd = (dt_iop_gui_blend_data_t *)self->blend_data;
-      if(bd)
+      //only show shapes if shapes exist
+      dt_masks_form_t *grp = dt_masks_get_from_id(darktable.develop, self->blend_params->mask_id);
+      if(!IS_NULL_PTR(grp) && (grp->type & DT_MASKS_GROUP) && grp->points)
       {
         // got focus, show all shapes
-        if(bd->masks_shown == DT_MASKS_EDIT_OFF) dt_masks_set_edit_mode(self, DT_MASKS_EDIT_FULL);
+        if(bd->masks_shown == DT_MASKS_EDIT_OFF)
+          dt_masks_set_edit_mode(self, DT_MASKS_EDIT_FULL);
 
         rt_show_forms_for_current_scale(self);
 
         gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_edit_masks),
                                      (bd->masks_shown != DT_MASKS_EDIT_OFF)
-                                         && (darktable.develop->gui_module == self));
+                                         && (self->dev->gui_module == self));
       }
     }
     else
     {
       // lost focus, hide all shapes and free if some are in creation
-      if(darktable.develop->form_gui->creation && darktable.develop->form_gui->creation_module == self)
+      if(self->dev->form_gui->creation && self->dev->form_gui->creation_module == self)
         dt_masks_change_form_gui(NULL);
 
-      if(darktable.develop->form_gui->creation_continuous_module == self)
-      {
-        darktable.develop->form_gui->creation_continuous = FALSE;
-        darktable.develop->form_gui->creation_continuous_module = NULL;
-      }
-
-      gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_path), FALSE);
+      gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_polygon), FALSE);
       gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_circle), FALSE);
       gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_ellipse), FALSE);
       gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_brush), FALSE);
@@ -2485,8 +2072,9 @@ void gui_focus(struct dt_iop_module_t *self, gboolean in)
       dt_masks_set_edit_mode(self, DT_MASKS_EDIT_OFF);
     }
 
-    // if we are switching between display modes we have to reprocess all pipes
-    if(g->display_wavelet_scale || g->mask_display || g->suppress_mask) dt_dev_reprocess_all(self->dev);
+    // if we are switching between display modes we have to reprocess the main image
+    if(g->display_wavelet_scale || g->mask_display || g->suppress_mask)
+      dt_dev_pixelpipe_update_history_main(self->dev);
   }
 }
 
@@ -2497,15 +2085,34 @@ void commit_params(struct dt_iop_module_t *self, dt_iop_params_t *params, dt_dev
   memcpy(piece->data, params, sizeof(dt_iop_retouch_params_t));
 }
 
+void tiling_callback(struct dt_iop_module_t *self, const struct dt_dev_pixelpipe_t *pipe, const struct dt_dev_pixelpipe_iop_t *piece, struct dt_develop_tiling_t *tiling)
+{
+  dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
+  const float require = 2.0f;
+  const float require_cl = 1.0f  // in_retouch
+     + ((p->num_scales > 0) ? 4.0f : 2.0f); // dwt_wavelet_decompose_cl requires 4 buffers, otherwise 2.0f is enough
+  // FIXME the above are worst case values, we might iterate through the dt_iop_retouch_form_data_t to get
+  // the largest bounding box
+
+  tiling->factor = 2.0f + require; // input & output buffers + internal requirements
+  tiling->factor_cl = 2.0f + require_cl;
+  tiling->maxbuf = 1.0f;
+  tiling->maxbuf_cl = 1.0f;
+  tiling->overhead = 0;
+  tiling->overlap = 0;
+  tiling->xalign = 1;
+  tiling->yalign = 1;
+}
+
 void init_pipe(struct dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = malloc(sizeof(dt_iop_retouch_data_t));
-  self->commit_params(self, self->default_params, pipe, piece);
+  piece->data = dt_calloc_align(sizeof(dt_iop_retouch_data_t));
+  piece->data_size = sizeof(dt_iop_retouch_data_t);
 }
 
 void cleanup_pipe(struct dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  free(piece->data);
+  dt_free_align(piece->data);
   piece->data = NULL;
 }
 
@@ -2517,21 +2124,13 @@ void gui_update(dt_iop_module_t *self)
   // check if there is new or deleted forms
   rt_resynch_params(self);
 
-  if(darktable.develop->form_gui->creation_continuous
-     && darktable.develop->form_gui->creation_continuous_module == self && !rt_allow_create_form(self))
-  {
-    dt_masks_change_form_gui(NULL);
-    darktable.develop->form_gui->creation_continuous = FALSE;
-    darktable.develop->form_gui->creation_continuous_module = NULL;
-  }
-
   // update clones count
   const dt_masks_form_t *grp = dt_masks_get_from_id(self->dev, self->blend_params->mask_id);
   guint nb = 0;
   if(grp && (grp->type & DT_MASKS_GROUP)) nb = g_list_length(grp->points);
   gchar *str = g_strdup_printf("%d", nb);
   gtk_label_set_text(g->label_form, str);
-  g_free(str);
+  dt_free(str);
 
   // update wavelet decompose labels
   rt_update_wd_bar_labels(p, g);
@@ -2549,14 +2148,13 @@ void gui_update(dt_iop_module_t *self)
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_fill), p->algorithm == DT_IOP_RETOUCH_FILL);
 
   // enable/disable shapes toolbar
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_circle), rt_shape_is_beign_added(self, DT_MASKS_CIRCLE));
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_path), rt_shape_is_beign_added(self, DT_MASKS_PATH));
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_ellipse), rt_shape_is_beign_added(self, DT_MASKS_ELLIPSE));
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_brush), rt_shape_is_beign_added(self, DT_MASKS_BRUSH));
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_circle), rt_shape_is_being_added(self, DT_MASKS_CIRCLE));
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_polygon), rt_shape_is_being_added(self, DT_MASKS_POLYGON));
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_ellipse), rt_shape_is_being_added(self, DT_MASKS_ELLIPSE));
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_brush), rt_shape_is_being_added(self, DT_MASKS_BRUSH));
 
   // update the rest of the fields
   gtk_widget_queue_draw(GTK_WIDGET(g->wd_bar));
-  gtk_widget_queue_draw(GTK_WIDGET(g->preview_levels_bar));
 
   dt_bauhaus_combobox_set(g->cmb_blur_type, p->blur_type);
   dt_bauhaus_slider_set(g->sl_blur_radius, p->blur_radius);
@@ -2567,28 +2165,36 @@ void gui_update(dt_iop_module_t *self)
 
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_display_wavelet_scale), g->display_wavelet_scale);
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_copy_scale), g->copied_scale >= 0);
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_paste_scale), g->copied_scale < 0);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_paste_scale), g->copied_scale >= 0);
+  gtk_widget_set_sensitive(g->bt_paste_scale, g->copied_scale >= 0);
 
   // show/hide some fields
-  rt_show_hide_controls(self, g, p, g);
+  rt_show_hide_controls(self);
 
   // update edit shapes status
   dt_iop_gui_blend_data_t *bd = (dt_iop_gui_blend_data_t *)self->blend_data;
-  if(bd)
+
+  //only toggle shape show button if shapes exist
+  if(!IS_NULL_PTR(grp) && (grp->type & DT_MASKS_GROUP) && grp->points)
   {
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_edit_masks),
-                                 (bd->masks_shown != DT_MASKS_EDIT_OFF) && (darktable.develop->gui_module == self));
+                                 (bd->masks_shown != DT_MASKS_EDIT_OFF) && (self->dev->gui_module == self));
   }
   else
   {
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_edit_masks), FALSE);
   }
+
+  // update the gradient slider
+  double dlevels[3];
+  for(int i = 0; i < 3; i++) dlevels[i] = p->preview_levels[i];
+  dtgtk_gradient_slider_multivalue_set_values(g->preview_levels_gslider, dlevels);
 }
 
 void change_image(struct dt_iop_module_t *self)
 {
   dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
-  if(g)
+  if(!IS_NULL_PTR(g))
   {
     g->copied_scale = -1;
     g->mask_display = 0;
@@ -2603,236 +2209,159 @@ void change_image(struct dt_iop_module_t *self)
     g->preview_levels[2] = RETOUCH_PREVIEW_LVL_MAX;
 
     g->is_dragging = 0;
-    g->wdbar_mouse_x = -1;
-    g->wdbar_mouse_y = -1;
-    g->lvlbar_mouse_x = -1;
-    g->lvlbar_mouse_y = -1;
+    g->wdbar_mouse_x = g->wdbar_mouse_y = -1;
+    g->curr_scale = -1;
+    g->lower_cursor = g->upper_cursor = FALSE;
+    g->lower_margin = g->upper_margin = FALSE;
   }
 }
 
 void gui_init(dt_iop_module_t *self)
 {
-  const int bs = DT_PIXEL_APPLY_DPI(14);
+  dt_iop_retouch_gui_data_t *g = IOP_GUI_ALLOC(retouch);
+  dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->default_params;
 
-  self->gui_data = malloc(sizeof(dt_iop_retouch_gui_data_t));
-  dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
-  dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
-
-  dt_pthread_mutex_init(&g->lock, NULL);
   change_image(self);
-/*
-  g->copied_scale = -1;
-  g->mask_display = 0;
-  g->suppress_mask = 0;
-  g->display_wavelet_scale = 0;
-  g->displayed_wavelet_scale = 0;
-  g->first_scale_visible = RETOUCH_MAX_SCALES + 1;
-
-  g->preview_auto_levels = 0;
-  g->preview_levels[0] = RETOUCH_PREVIEW_LVL_MIN;
-  g->preview_levels[1] = 0.f;
-  g->preview_levels[2] = RETOUCH_PREVIEW_LVL_MAX;
-
-  g->is_dragging = 0;
-  g->wdbar_mouse_x = -1;
-  g->wdbar_mouse_y = -1;
-  g->lvlbar_mouse_x = -1;
-  g->lvlbar_mouse_y = -1;
-*/
-
-  self->widget = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-  dt_gui_add_help_link(self->widget, dt_get_help_url(self->op));
 
   // shapes toolbar
   GtkWidget *hbox_shapes = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
 
-  GtkWidget *label = gtk_label_new(_("# shapes:"));
-  gtk_box_pack_start(GTK_BOX(hbox_shapes), label, FALSE, TRUE, 0);
+  gtk_box_pack_start(GTK_BOX(hbox_shapes), dt_ui_label_new(_("shapes:")), FALSE, TRUE, 0);
   g->label_form = GTK_LABEL(gtk_label_new("-1"));
   gtk_box_pack_start(GTK_BOX(hbox_shapes), GTK_WIDGET(g->label_form), FALSE, TRUE, DT_PIXEL_APPLY_DPI(5));
-  g_object_set(G_OBJECT(hbox_shapes), "tooltip-text",
+  gtk_widget_set_tooltip_text(hbox_shapes,
                _("to add a shape select an algorithm and a shape type and click on the image.\n"
-                 "shapes are added to the current scale"),
-               (char *)NULL);
+                 "shapes are added to the current scale"));
 
-  g->bt_edit_masks
-      = dtgtk_togglebutton_new(dtgtk_cairo_paint_masks_eye, CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
-  g_signal_connect(G_OBJECT(g->bt_edit_masks), "button-press-event", G_CALLBACK(rt_edit_masks_callback), self);
-  g_object_set(G_OBJECT(g->bt_edit_masks), "tooltip-text", _("show and edit shapes on the current scale"),
-               (char *)NULL);
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_edit_masks), FALSE);
-  gtk_box_pack_end(GTK_BOX(hbox_shapes), g->bt_edit_masks, FALSE, FALSE, 0);
+  g->bt_edit_masks = dt_iop_togglebutton_new(self, N_("editing"), N_("show and edit shapes on the current scale"),
+                                                                  N_("show and edit shapes in restricted mode"),
+                                             G_CALLBACK(rt_edit_masks_callback), TRUE, 0, 0,
+                                             dtgtk_cairo_paint_masks_edit, hbox_shapes);
 
-  g->bt_brush
-      = dtgtk_togglebutton_new(dtgtk_cairo_paint_masks_brush, CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
-  g_signal_connect(G_OBJECT(g->bt_brush), "button-press-event", G_CALLBACK(rt_add_shape_callback), self);
-  g_object_set(G_OBJECT(g->bt_brush), "tooltip-text", _("add brush"), (char *)NULL);
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_brush), FALSE);
-  gtk_box_pack_end(GTK_BOX(hbox_shapes), g->bt_brush, FALSE, FALSE, 0);
+  g->bt_brush = dt_iop_togglebutton_new(self, N_("shapes"), N_("add brush"), N_("add multiple brush strokes"),
+                                        G_CALLBACK(rt_add_shape_callback), TRUE, 0, 0,
+                                        dtgtk_cairo_paint_masks_brush, hbox_shapes);
 
-  g->bt_path = dtgtk_togglebutton_new(dtgtk_cairo_paint_masks_path, CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
-  g_signal_connect(G_OBJECT(g->bt_path), "button-press-event", G_CALLBACK(rt_add_shape_callback), self);
-  g_object_set(G_OBJECT(g->bt_path), "tooltip-text", _("add path"), (char *)NULL);
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_path), FALSE);
-  gtk_box_pack_end(GTK_BOX(hbox_shapes), g->bt_path, FALSE, FALSE, 0);
+  g->bt_polygon = dt_iop_togglebutton_new(self, N_("shapes"), N_("add polygon"), N_("add multiple polygons"),
+                                       G_CALLBACK(rt_add_shape_callback), TRUE, 0, 0,
+                                       dtgtk_cairo_paint_masks_polygon, hbox_shapes);
 
-  g->bt_ellipse
-      = dtgtk_togglebutton_new(dtgtk_cairo_paint_masks_ellipse, CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
-  g_signal_connect(G_OBJECT(g->bt_ellipse), "button-press-event", G_CALLBACK(rt_add_shape_callback), self);
-  g_object_set(G_OBJECT(g->bt_ellipse), "tooltip-text", _("add ellipse"), (char *)NULL);
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_ellipse), FALSE);
-  gtk_box_pack_end(GTK_BOX(hbox_shapes), g->bt_ellipse, FALSE, FALSE, 0);
+  g->bt_ellipse = dt_iop_togglebutton_new(self, N_("shapes"), N_("add ellipse"), N_("add multiple ellipses"),
+                                          G_CALLBACK(rt_add_shape_callback), TRUE, 0, 0,
+                                          dtgtk_cairo_paint_masks_ellipse, hbox_shapes);
 
-  g->bt_circle
-      = dtgtk_togglebutton_new(dtgtk_cairo_paint_masks_circle, CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
-  g_signal_connect(G_OBJECT(g->bt_circle), "button-press-event", G_CALLBACK(rt_add_shape_callback), self);
-  g_object_set(G_OBJECT(g->bt_circle), "tooltip-text", _("add circle"), (char *)NULL);
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_circle), FALSE);
-  gtk_box_pack_end(GTK_BOX(hbox_shapes), g->bt_circle, FALSE, FALSE, 0);
+  g->bt_circle = dt_iop_togglebutton_new(self, N_("shapes"), N_("add circle"), N_("add multiple circles"),
+                                         G_CALLBACK(rt_add_shape_callback), TRUE, 0, 0,
+                                         dtgtk_cairo_paint_masks_circle, hbox_shapes);
 
   // algorithm toolbar
   GtkWidget *hbox_algo = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
 
-  GtkWidget *label2 = gtk_label_new(_("algorithms:"));
-  gtk_box_pack_start(GTK_BOX(hbox_algo), label2, FALSE, TRUE, 0);
+  gtk_box_pack_start(GTK_BOX(hbox_algo), dt_ui_label_new(_("algorithms:")), FALSE, TRUE, 0);
 
-  g->bt_fill
-      = dtgtk_togglebutton_new(_retouch_cairo_paint_tool_fill, CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
-  g_object_set(G_OBJECT(g->bt_fill), "tooltip-text", _("activates fill tool"), (char *)NULL);
-  g_signal_connect(G_OBJECT(g->bt_fill), "button-press-event", G_CALLBACK(rt_select_algorithm_callback), self);
-  gtk_widget_set_size_request(GTK_WIDGET(g->bt_fill), bs, bs);
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_fill), FALSE);
+  g->bt_blur = dt_iop_togglebutton_new(
+      self, N_("tools"), N_("activate blur tool"), N_("change algorithm for current form"),
+      G_CALLBACK(rt_select_algorithm_callback), TRUE, 0, 0, dtgtk_cairo_paint_tool_blur, hbox_algo);
 
-  g->bt_blur
-      = dtgtk_togglebutton_new(_retouch_cairo_paint_tool_blur, CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
-  g_object_set(G_OBJECT(g->bt_blur), "tooltip-text", _("activates blur tool"), (char *)NULL);
-  g_signal_connect(G_OBJECT(g->bt_blur), "button-press-event", G_CALLBACK(rt_select_algorithm_callback), self);
-  gtk_widget_set_size_request(GTK_WIDGET(g->bt_blur), bs, bs);
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_blur), FALSE);
+  g->bt_fill = dt_iop_togglebutton_new(
+      self, N_("tools"), N_("activate fill tool"), N_("change algorithm for current form"),
+      G_CALLBACK(rt_select_algorithm_callback), TRUE, 0, 0, dtgtk_cairo_paint_tool_fill, hbox_algo);
 
-  g->bt_heal
-      = dtgtk_togglebutton_new(_retouch_cairo_paint_tool_heal, CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
-  g_object_set(G_OBJECT(g->bt_heal), "tooltip-text", _("activates healing tool"), (char *)NULL);
-  g_signal_connect(G_OBJECT(g->bt_heal), "button-press-event", G_CALLBACK(rt_select_algorithm_callback), self);
-  gtk_widget_set_size_request(GTK_WIDGET(g->bt_heal), bs, bs);
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_heal), FALSE);
+  g->bt_clone = dt_iop_togglebutton_new(
+      self, N_("tools"), N_("activate cloning tool"), N_("change algorithm for current form"),
+      G_CALLBACK(rt_select_algorithm_callback), TRUE, 0, 0, dtgtk_cairo_paint_tool_clone, hbox_algo);
 
-  g->bt_clone
-      = dtgtk_togglebutton_new(_retouch_cairo_paint_tool_clone, CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
-  g_object_set(G_OBJECT(g->bt_clone), "tooltip-text", _("activates cloning tool"), (char *)NULL);
-  g_signal_connect(G_OBJECT(g->bt_clone), "button-press-event", G_CALLBACK(rt_select_algorithm_callback), self);
-  gtk_widget_set_size_request(GTK_WIDGET(g->bt_clone), bs, bs);
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_clone), FALSE);
+  g->bt_heal = dt_iop_togglebutton_new(
+      self, N_("tools"), N_("activate healing tool"), N_("change algorithm for current form"),
+      G_CALLBACK(rt_select_algorithm_callback), TRUE, 0, 0, dtgtk_cairo_paint_tool_heal, hbox_algo);
 
-  gtk_box_pack_end(GTK_BOX(hbox_algo), g->bt_blur, FALSE, FALSE, 0);
-  gtk_box_pack_end(GTK_BOX(hbox_algo), g->bt_fill, FALSE, FALSE, 0);
-  gtk_box_pack_end(GTK_BOX(hbox_algo), g->bt_clone, FALSE, FALSE, 0);
-  gtk_box_pack_end(GTK_BOX(hbox_algo), g->bt_heal, FALSE, FALSE, 0);
+  // overwrite tooltip ourself to handle shift+click
+  gchar *tt2 = g_strdup_printf("%s\n%s", _("ctrl+click to change tool for current form"),
+                               _("shift+click to set the tool as default"));
+  gchar *tt = g_strdup_printf("%s\n%s", _("activate blur tool"), tt2);
+  gtk_widget_set_tooltip_text(g->bt_blur, tt);
+  dt_free(tt);
+  tt = g_strdup_printf("%s\n%s", _("activate fill tool"), tt2);
+  gtk_widget_set_tooltip_text(g->bt_fill, tt);
+  dt_free(tt);
+  tt = g_strdup_printf("%s\n%s", _("activate cloning tool"), tt2);
+  gtk_widget_set_tooltip_text(g->bt_clone, tt);
+  dt_free(tt);
+  tt = g_strdup_printf("%s\n%s", _("activate healing tool"), tt2);
+  gtk_widget_set_tooltip_text(g->bt_heal, tt);
+  dt_free(tt);
+  dt_free(tt2);
 
   // wavelet decompose bar labels
   GtkWidget *grid_wd_labels = gtk_grid_new();
   gtk_grid_set_column_homogeneous(GTK_GRID(grid_wd_labels), FALSE);
 
-  GtkWidget *lbl_num_scales = gtk_label_new(_("# scales:"));
-  gtk_widget_set_halign(lbl_num_scales, GTK_ALIGN_START);
-  gtk_grid_attach(GTK_GRID(grid_wd_labels), lbl_num_scales, 0, 0, 1, 1);
-
-  g->lbl_num_scales = GTK_LABEL(gtk_label_new(NULL));
-  gtk_widget_set_halign(GTK_WIDGET(g->lbl_num_scales), GTK_ALIGN_START);
+  gtk_grid_attach(GTK_GRID(grid_wd_labels), dt_ui_label_new(_("scales:")), 0, 0, 1, 1);
+  g->lbl_num_scales = GTK_LABEL(dt_ui_label_new(NULL));
   gtk_label_set_width_chars(g->lbl_num_scales, 2);
-  gtk_grid_attach_next_to(GTK_GRID(grid_wd_labels), GTK_WIDGET(g->lbl_num_scales), lbl_num_scales, GTK_POS_RIGHT, 1, 1);
+  gtk_grid_attach(GTK_GRID(grid_wd_labels), GTK_WIDGET(g->lbl_num_scales), 1, 0, 1, 1);
 
-  GtkWidget *lbl_curr_scale = gtk_label_new(_("current:"));
-  gtk_widget_set_halign(lbl_curr_scale, GTK_ALIGN_START);
-  gtk_grid_attach_next_to(GTK_GRID(grid_wd_labels), lbl_curr_scale, lbl_num_scales, GTK_POS_BOTTOM, 1, 1);
-
-  g->lbl_curr_scale = GTK_LABEL(gtk_label_new(NULL));
-  gtk_widget_set_halign(GTK_WIDGET(g->lbl_curr_scale), GTK_ALIGN_START);
+  gtk_grid_attach(GTK_GRID(grid_wd_labels), dt_ui_label_new(_("current:")), 0, 1, 1, 1);
+  g->lbl_curr_scale = GTK_LABEL(dt_ui_label_new(NULL));
   gtk_label_set_width_chars(g->lbl_curr_scale, 2);
-  gtk_grid_attach_next_to(GTK_GRID(grid_wd_labels), GTK_WIDGET(g->lbl_curr_scale), lbl_curr_scale, GTK_POS_RIGHT, 1, 1);
+  gtk_grid_attach(GTK_GRID(grid_wd_labels), GTK_WIDGET(g->lbl_curr_scale), 1, 1, 1, 1);
 
-  GtkWidget *lbl_merge_from_scale = gtk_label_new(_("merge from:"));
-  gtk_widget_set_halign(lbl_merge_from_scale, GTK_ALIGN_START);
-  gtk_grid_attach_next_to(GTK_GRID(grid_wd_labels), lbl_merge_from_scale, lbl_curr_scale, GTK_POS_BOTTOM, 1, 1);
-
-  g->lbl_merge_from_scale = GTK_LABEL(gtk_label_new(NULL));
-  gtk_widget_set_halign(GTK_WIDGET(g->lbl_merge_from_scale), GTK_ALIGN_START);
+  gtk_grid_attach(GTK_GRID(grid_wd_labels), dt_ui_label_new(_("merge from:")), 0, 2, 1, 1);
+  g->lbl_merge_from_scale = GTK_LABEL(dt_ui_label_new(NULL));
   gtk_label_set_width_chars(g->lbl_merge_from_scale, 2);
-  gtk_grid_attach_next_to(GTK_GRID(grid_wd_labels), GTK_WIDGET(g->lbl_merge_from_scale), lbl_merge_from_scale,
-                          GTK_POS_RIGHT, 1, 1);
+  gtk_grid_attach(GTK_GRID(grid_wd_labels), GTK_WIDGET(g->lbl_merge_from_scale), 1, 2, 1, 1);
 
   // wavelet decompose bar
   g->wd_bar = gtk_drawing_area_new();
 
   gtk_widget_set_tooltip_text(g->wd_bar, _("top slider adjusts where the merge scales start\n"
                                            "bottom slider adjusts the number of scales\n"
-                                           "red box indicates the current scale\n"
-                                           "green line indicates that the scale has shapes on it"));
+                                           "dot indicates the current scale\n"
+                                           "top line indicates that the scale is visible at current zoom level\n"
+                                           "bottom line indicates that the scale has shapes on it"));
   g_signal_connect(G_OBJECT(g->wd_bar), "draw", G_CALLBACK(rt_wdbar_draw), self);
   g_signal_connect(G_OBJECT(g->wd_bar), "motion-notify-event", G_CALLBACK(rt_wdbar_motion_notify), self);
   g_signal_connect(G_OBJECT(g->wd_bar), "leave-notify-event", G_CALLBACK(rt_wdbar_leave_notify), self);
   g_signal_connect(G_OBJECT(g->wd_bar), "button-press-event", G_CALLBACK(rt_wdbar_button_press), self);
   g_signal_connect(G_OBJECT(g->wd_bar), "button-release-event", G_CALLBACK(rt_wdbar_button_release), self);
   g_signal_connect(G_OBJECT(g->wd_bar), "scroll-event", G_CALLBACK(rt_wdbar_scrolled), self);
-  gtk_widget_add_events(GTK_WIDGET(g->wd_bar), GDK_POINTER_MOTION_MASK | GDK_POINTER_MOTION_HINT_MASK
+  gtk_widget_add_events(GTK_WIDGET(g->wd_bar), GDK_POINTER_MOTION_MASK
                                                    | GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK
-                                                   | GDK_LEAVE_NOTIFY_MASK | GDK_SCROLL_MASK
-                                                   | GDK_SMOOTH_SCROLL_MASK);
+                                                   | GDK_LEAVE_NOTIFY_MASK | darktable.gui->scroll_mask);
   gtk_widget_set_size_request(g->wd_bar, -1, DT_PIXEL_APPLY_DPI(40));
 
   // toolbar display current scale / cut&paste / suppress&display masks
   GtkWidget *hbox_scale = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
 
   // display & suppress masks
-  g->bt_showmask
-      = dtgtk_togglebutton_new(dtgtk_cairo_paint_showmask, CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
-  g_object_set(G_OBJECT(g->bt_showmask), "tooltip-text", _("display masks"), (char *)NULL);
-  g_signal_connect(G_OBJECT(g->bt_showmask), "toggled", G_CALLBACK(rt_showmask_callback), self);
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_showmask), FALSE);
+  g->bt_showmask = dt_iop_togglebutton_new(self, N_("editing"), N_("display masks"), NULL,
+                                           G_CALLBACK(rt_showmask_callback), TRUE, 0, 0,
+                                           dtgtk_cairo_paint_showmask, hbox_scale);
+  dt_gui_add_class(g->bt_showmask, "dt_transparent_background");
 
-  g->bt_suppress
-      = dtgtk_togglebutton_new(dtgtk_cairo_paint_eye_toggle, CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
-  g_object_set(G_OBJECT(g->bt_suppress), "tooltip-text", _("temporarily switch off shapes"), (char *)NULL);
-  g_signal_connect(G_OBJECT(g->bt_suppress), "toggled", G_CALLBACK(rt_suppress_callback), self);
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_suppress), FALSE);
+  g->bt_suppress = dt_iop_togglebutton_new(self, N_("editing"), N_("temporarily switch off shapes"), NULL,
+                                           G_CALLBACK(rt_suppress_callback), TRUE, 0, 0,
+                                           dtgtk_cairo_paint_eye_toggle, hbox_scale);
+  dt_gui_add_class(g->bt_suppress, "dt_transparent_background");
 
-  // display final image/current scale
-  g->bt_display_wavelet_scale = dtgtk_togglebutton_new(_retouch_cairo_paint_display_wavelet_scale,
-                                                       CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
-  g_object_set(G_OBJECT(g->bt_display_wavelet_scale), "tooltip-text", _("display wavelet scale"), (char *)NULL);
-  g_signal_connect(G_OBJECT(g->bt_display_wavelet_scale), "toggled", G_CALLBACK(rt_display_wavelet_scale_callback),
-                   self);
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_display_wavelet_scale), FALSE);
+  gtk_box_pack_end(GTK_BOX(hbox_scale), gtk_grid_new(), TRUE, TRUE, 0);
 
   // copy/paste shapes
-  g->bt_copy_scale
-      = dtgtk_togglebutton_new(_retouch_cairo_paint_cut_forms, CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
-  g_object_set(G_OBJECT(g->bt_copy_scale), "tooltip-text", _("cut shapes from current scale"), (char *)NULL);
-  g_signal_connect(G_OBJECT(g->bt_copy_scale), "toggled", G_CALLBACK(rt_copypaste_scale_callback), self);
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_copy_scale), FALSE);
+  g->bt_paste_scale = dt_iop_togglebutton_new(self, N_("editing"), N_("paste cut shapes to current scale"), NULL,
+                                              G_CALLBACK(rt_copypaste_scale_callback), TRUE, 0, 0,
+                                              dtgtk_cairo_paint_paste_forms, hbox_scale);
 
-  g->bt_paste_scale
-      = dtgtk_togglebutton_new(_retouch_cairo_paint_paste_forms, CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
-  g_object_set(G_OBJECT(g->bt_paste_scale), "tooltip-text", _("paste cut shapes to current scale"),
-               (char *)NULL);
-  g_signal_connect(G_OBJECT(g->bt_paste_scale), "toggled", G_CALLBACK(rt_copypaste_scale_callback), self);
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_paste_scale), FALSE);
+  g->bt_copy_scale = dt_iop_togglebutton_new(self, N_("editing"), N_("cut shapes from current scale"), NULL,
+                                             G_CALLBACK(rt_copypaste_scale_callback), TRUE, 0, 0,
+                                             dtgtk_cairo_paint_cut_forms, hbox_scale);
 
-  gtk_box_pack_end(GTK_BOX(hbox_scale), g->bt_showmask, FALSE, FALSE, 0);
-  gtk_box_pack_end(GTK_BOX(hbox_scale), g->bt_suppress, FALSE, FALSE, 0);
+  gtk_box_pack_end(GTK_BOX(hbox_scale), gtk_grid_new(), TRUE, TRUE, 0);
 
-  GtkWidget *lbl_scale_sep = gtk_label_new(NULL);
-  gtk_label_set_width_chars(GTK_LABEL(lbl_scale_sep), 1);
-  gtk_box_pack_end(GTK_BOX(hbox_scale), GTK_WIDGET(lbl_scale_sep), FALSE, FALSE, 0);
-
-  gtk_box_pack_end(GTK_BOX(hbox_scale), g->bt_paste_scale, FALSE, FALSE, 0);
-  gtk_box_pack_end(GTK_BOX(hbox_scale), g->bt_copy_scale, FALSE, FALSE, 0);
-
-  GtkWidget *lbl_scale_sep1 = gtk_label_new(NULL);
-  gtk_label_set_width_chars(GTK_LABEL(lbl_scale_sep1), 1);
-  gtk_box_pack_end(GTK_BOX(hbox_scale), GTK_WIDGET(lbl_scale_sep1), FALSE, FALSE, 0);
-
-  gtk_box_pack_end(GTK_BOX(hbox_scale), g->bt_display_wavelet_scale, FALSE, FALSE, 0);
+  // display final image/current scale
+  g->bt_display_wavelet_scale = dt_iop_togglebutton_new(self, N_("editing"), N_("display wavelet scale"), NULL,
+                                                        G_CALLBACK(rt_display_wavelet_scale_callback), TRUE, 0, 0,
+                                                        dtgtk_cairo_paint_display_wavelet_scale, hbox_scale);
+  dt_gui_add_class(g->bt_display_wavelet_scale, "dt_transparent_background");
 
   // preview single scale
   g->vbox_preview_scale = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
@@ -2842,117 +2371,95 @@ void gui_init(dt_iop_module_t *self)
 
   GtkWidget *prev_lvl = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
 
-  g->preview_levels_bar = gtk_drawing_area_new();
+  // gradient slider
+  #define NEUTRAL_GRAY 0.5
+  static const GdkRGBA _gradient_L[]
+      = { { 0, 0, 0, 1.0 }, { NEUTRAL_GRAY, NEUTRAL_GRAY, NEUTRAL_GRAY, 1.0 } };
+  g->preview_levels_gslider = DTGTK_GRADIENT_SLIDER_MULTIVALUE(
+      dtgtk_gradient_slider_multivalue_new_with_color_and_name(_gradient_L[0], _gradient_L[1], 3, "preview-levels"));
+  gtk_widget_set_tooltip_text(GTK_WIDGET(g->preview_levels_gslider), _("adjust preview levels"));
+  dtgtk_gradient_slider_multivalue_set_marker(g->preview_levels_gslider, GRADIENT_SLIDER_MARKER_LOWER_OPEN_BIG, 0);
+  dtgtk_gradient_slider_multivalue_set_marker(g->preview_levels_gslider, GRADIENT_SLIDER_MARKER_LOWER_FILLED_BIG, 1);
+  dtgtk_gradient_slider_multivalue_set_marker(g->preview_levels_gslider, GRADIENT_SLIDER_MARKER_LOWER_OPEN_BIG, 2);
+  (g->preview_levels_gslider)->scale_callback = rt_gslider_scale_callback;
+  double vdefault[3] = {RETOUCH_PREVIEW_LVL_MIN, (RETOUCH_PREVIEW_LVL_MIN + RETOUCH_PREVIEW_LVL_MAX) / 2.0, RETOUCH_PREVIEW_LVL_MAX};
+  dtgtk_gradient_slider_multivalue_set_values(g->preview_levels_gslider, vdefault);
+  dtgtk_gradient_slider_multivalue_set_resetvalues(g->preview_levels_gslider, vdefault);
+  (g->preview_levels_gslider)->markers_type = PROPORTIONAL_MARKERS;
+  (g->preview_levels_gslider)->min_spacing = 0.05;
+  g_signal_connect(G_OBJECT(g->preview_levels_gslider), "value-changed", G_CALLBACK(rt_gslider_changed), self);
 
-  gtk_widget_set_tooltip_text(g->preview_levels_bar, _("adjust preview levels"));
-  g_signal_connect(G_OBJECT(g->preview_levels_bar), "draw", G_CALLBACK(rt_levelsbar_draw), self);
-  g_signal_connect(G_OBJECT(g->preview_levels_bar), "motion-notify-event", G_CALLBACK(rt_levelsbar_motion_notify),
-                   self);
-  g_signal_connect(G_OBJECT(g->preview_levels_bar), "leave-notify-event", G_CALLBACK(rt_levelsbar_leave_notify),
-                   self);
-  g_signal_connect(G_OBJECT(g->preview_levels_bar), "button-press-event", G_CALLBACK(rt_levelsbar_button_press),
-                   self);
-  g_signal_connect(G_OBJECT(g->preview_levels_bar), "button-release-event",
-                   G_CALLBACK(rt_levelsbar_button_release), self);
-  g_signal_connect(G_OBJECT(g->preview_levels_bar), "scroll-event", G_CALLBACK(rt_levelsbar_scrolled), self);
-  gtk_widget_add_events(GTK_WIDGET(g->preview_levels_bar), GDK_POINTER_MOTION_MASK | GDK_POINTER_MOTION_HINT_MASK
-                                                               | GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK
-                                                               | GDK_LEAVE_NOTIFY_MASK | GDK_SCROLL_MASK
-                                                               | GDK_SMOOTH_SCROLL_MASK);
-  gtk_widget_set_size_request(g->preview_levels_bar, -1, DT_PIXEL_APPLY_DPI(5));
+  gtk_box_pack_start(GTK_BOX(prev_lvl), GTK_WIDGET(g->preview_levels_gslider), TRUE, TRUE, 0);
 
-  g->bt_auto_levels
-      = dtgtk_togglebutton_new(_retouch_cairo_paint_auto_levels, CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
-  g_object_set(G_OBJECT(g->bt_auto_levels), "tooltip-text", _("auto levels"), (char *)NULL);
-  g_signal_connect(G_OBJECT(g->bt_auto_levels), "toggled", G_CALLBACK(rt_auto_levels_callback), self);
-  gtk_widget_set_size_request(GTK_WIDGET(g->bt_auto_levels), bs, bs);
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_auto_levels), FALSE);
-
-  gtk_box_pack_end(GTK_BOX(prev_lvl), g->bt_auto_levels, FALSE, FALSE, 0);
-  gtk_box_pack_start(GTK_BOX(prev_lvl), GTK_WIDGET(g->preview_levels_bar), TRUE, TRUE, 0);
+  // auto-levels button
+  g->bt_auto_levels = dt_iop_togglebutton_new(self, N_("editing"), N_("auto levels"), NULL,
+                                              G_CALLBACK(rt_auto_levels_callback), TRUE, 0, 0,
+                                              dtgtk_cairo_paint_auto_levels, prev_lvl);
 
   gtk_box_pack_start(GTK_BOX(g->vbox_preview_scale), prev_lvl, TRUE, TRUE, 0);
 
   // shapes selected (label)
   GtkWidget *hbox_shape_sel = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
   GtkWidget *label1 = gtk_label_new(_("shape selected:"));
+  gtk_label_set_ellipsize(GTK_LABEL(label1), PANGO_ELLIPSIZE_START);
   gtk_box_pack_start(GTK_BOX(hbox_shape_sel), label1, FALSE, TRUE, 0);
   g->label_form_selected = GTK_LABEL(gtk_label_new("-1"));
-  g_object_set(G_OBJECT(hbox_shape_sel), "tooltip-text",
-               _("click on a shape to select it,\nto unselect click on an empty space"), (char *)NULL);
+  gtk_widget_set_tooltip_text(hbox_shape_sel,
+                              _("click on a shape to select it,\nto unselect click on an empty space"));
   gtk_box_pack_start(GTK_BOX(hbox_shape_sel), GTK_WIDGET(g->label_form_selected), FALSE, TRUE, 0);
 
   // fill properties
-  g->vbox_fill = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  g->vbox_fill = self->widget = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
 
-  g->cmb_fill_mode = dt_bauhaus_combobox_new(self);
-  dt_bauhaus_widget_set_label(g->cmb_fill_mode, NULL, _("fill mode"));
-  dt_bauhaus_combobox_add(g->cmb_fill_mode, _("erase"));
-  dt_bauhaus_combobox_add(g->cmb_fill_mode, _("color"));
-  g_object_set(g->cmb_fill_mode, "tooltip-text", _("erase the detail or fills with chosen color"), (char *)NULL);
-  g_signal_connect(G_OBJECT(g->cmb_fill_mode), "value-changed", G_CALLBACK(rt_fill_mode_callback), self);
+  g->cmb_fill_mode = dt_bauhaus_combobox_from_params(self, "fill_mode");
+  gtk_widget_set_tooltip_text(g->cmb_fill_mode, _("erase the detail or fills with chosen color"));
 
   // color for fill algorithm
   GdkRGBA color
       = (GdkRGBA){.red = p->fill_color[0], .green = p->fill_color[1], .blue = p->fill_color[2], .alpha = 1.0 };
 
   g->hbox_color_pick = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+  GtkWidget *lbl_fill_color = dt_ui_label_new(_("fill color: "));
+  gtk_box_pack_start(GTK_BOX(g->hbox_color_pick), lbl_fill_color, FALSE, TRUE, 0);
 
   g->colorpick = gtk_color_button_new_with_rgba(&color);
   gtk_color_chooser_set_use_alpha(GTK_COLOR_CHOOSER(g->colorpick), FALSE);
-  gtk_widget_set_size_request(GTK_WIDGET(g->colorpick), bs, bs);
   gtk_color_button_set_title(GTK_COLOR_BUTTON(g->colorpick), _("select fill color"));
-  g_object_set(G_OBJECT(g->colorpick), "tooltip-text", _("select fill color"), (char *)NULL);
-
+  gtk_widget_set_tooltip_text(g->colorpick, _("select fill color"));
   g_signal_connect(G_OBJECT(g->colorpick), "color-set", G_CALLBACK(rt_colorpick_color_set_callback), self);
+  gtk_box_pack_start(GTK_BOX(g->hbox_color_pick), GTK_WIDGET(g->colorpick), TRUE, TRUE, 0);
 
-  g->colorpicker = GTK_TOGGLE_BUTTON(
-      dtgtk_togglebutton_new(dtgtk_cairo_paint_colorpicker, CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL));
-  g_object_set(G_OBJECT(g->colorpicker), "tooltip-text", _("pick fill color from image"), (char *)NULL);
-  gtk_widget_set_size_request(GTK_WIDGET(g->colorpicker), bs, bs);
-  g_signal_connect(G_OBJECT(g->colorpicker), "toggled", G_CALLBACK(dt_iop_color_picker_callback), &g->color_picker);
+  g->colorpicker = dt_color_picker_new(self, DT_COLOR_PICKER_POINT, g->hbox_color_pick);
+  gtk_widget_set_tooltip_text(g->colorpicker, _("pick fill color from image"));
 
-  GtkWidget *lbl_fill_color = gtk_label_new(_("fill color: "));
-
-  g->sl_fill_brightness = dt_bauhaus_slider_new_with_range(self, -1.0, 1.0, .0005, .0, 4);
-  dt_bauhaus_widget_set_label(g->sl_fill_brightness, _("brightness"), _("brightness"));
-  g_object_set(g->sl_fill_brightness, "tooltip-text",
-               _("adjusts color brightness to fine-tune it. works with erase as well"), (char *)NULL);
-  g_signal_connect(G_OBJECT(g->sl_fill_brightness), "value-changed", G_CALLBACK(rt_fill_brightness_callback), self);
-
-  gtk_box_pack_end(GTK_BOX(g->hbox_color_pick), GTK_WIDGET(g->colorpicker), FALSE, FALSE, 0);
-  gtk_box_pack_end(GTK_BOX(g->hbox_color_pick), GTK_WIDGET(g->colorpick), FALSE, TRUE, 0);
-  gtk_box_pack_start(GTK_BOX(g->hbox_color_pick), lbl_fill_color, FALSE, TRUE, 0);
-  gtk_box_pack_start(GTK_BOX(g->vbox_fill), GTK_WIDGET(g->cmb_fill_mode), TRUE, TRUE, 0);
   gtk_box_pack_start(GTK_BOX(g->vbox_fill), g->hbox_color_pick, TRUE, TRUE, 0);
-  gtk_box_pack_start(GTK_BOX(g->vbox_fill), g->sl_fill_brightness, TRUE, TRUE, 0);
+
+  g->sl_fill_brightness = dt_bauhaus_slider_from_params(self, "fill_brightness");
+  dt_bauhaus_slider_set_digits(g->sl_fill_brightness, 4);
+  dt_bauhaus_slider_set_format(g->sl_fill_brightness, "%");
+  gtk_widget_set_tooltip_text(g->sl_fill_brightness,
+                              _("adjusts color brightness to fine-tune it. works with erase as well"));
 
   // blur properties
-  g->vbox_blur = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
+  g->vbox_blur = self->widget = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
 
-  g->cmb_blur_type = dt_bauhaus_combobox_new(self);
-  dt_bauhaus_widget_set_label(g->cmb_blur_type, NULL, _("blur type"));
-  dt_bauhaus_combobox_add(g->cmb_blur_type, _("gaussian"));
-  dt_bauhaus_combobox_add(g->cmb_blur_type, _("bilateral"));
-  g_object_set(g->cmb_blur_type, "tooltip-text", _("type for the blur algorithm"), (char *)NULL);
-  g_signal_connect(G_OBJECT(g->cmb_blur_type), "value-changed", G_CALLBACK(rt_blur_type_callback), self);
+  g->cmb_blur_type = dt_bauhaus_combobox_from_params(self, "blur_type");
+  gtk_widget_set_tooltip_text(g->cmb_blur_type, _("type for the blur algorithm"));
 
-  gtk_box_pack_start(GTK_BOX(g->vbox_blur), g->cmb_blur_type, TRUE, TRUE, 0);
-
-  g->sl_blur_radius = dt_bauhaus_slider_new_with_range(self, 0.1, 200.0, 0.1, 10., 2);
-  dt_bauhaus_widget_set_label(g->sl_blur_radius, _("blur radius"), _("blur radius"));
-  g_object_set(g->sl_blur_radius, "tooltip-text", _("radius of the selected blur type"), (char *)NULL);
-  g_signal_connect(G_OBJECT(g->sl_blur_radius), "value-changed", G_CALLBACK(rt_blur_radius_callback), self);
-
-  gtk_box_pack_start(GTK_BOX(g->vbox_blur), g->sl_blur_radius, TRUE, TRUE, 0);
+  g->sl_blur_radius = dt_bauhaus_slider_from_params(self, "blur_radius");
+  dt_bauhaus_slider_set_format(g->sl_blur_radius, " px");
+  gtk_widget_set_tooltip_text(g->sl_blur_radius, _("radius of the selected blur type"));
 
   // mask opacity
-  g->sl_mask_opacity = dt_bauhaus_slider_new_with_range(self, 0.0, 1.0, 0.05, 1., 3);
-  dt_bauhaus_widget_set_label(g->sl_mask_opacity, _("mask opacity"), _("mask opacity"));
-  g_object_set(g->sl_mask_opacity, "tooltip-text", _("set the opacity on the selected shape"), (char *)NULL);
+  g->sl_mask_opacity = dt_bauhaus_slider_new_with_range(darktable.bauhaus, DT_GUI_MODULE(self), 0.0, 1.0, 0, 1., 3);
+  dt_bauhaus_widget_set_label(g->sl_mask_opacity, N_("mask opacity"));
+  dt_bauhaus_slider_set_format(g->sl_mask_opacity, "%");
+  gtk_widget_set_tooltip_text(g->sl_mask_opacity, _("set the opacity on the selected shape"));
   g_signal_connect(G_OBJECT(g->sl_mask_opacity), "value-changed", G_CALLBACK(rt_mask_opacity_callback), self);
 
-  // add all the controls to the iop
+  // start building top level widget
+  self->widget = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+
   GtkWidget *lbl_rt_tools = dt_ui_section_label_new(_("retouch tools"));
   gtk_box_pack_start(GTK_BOX(self->widget), lbl_rt_tools, FALSE, TRUE, 0);
 
@@ -2967,7 +2474,7 @@ void gui_init(dt_iop_module_t *self)
 
   // wavelet decompose bar & labels
   gtk_box_pack_start(GTK_BOX(self->widget), grid_wd_labels, TRUE, TRUE, 0);
-  gtk_box_pack_start(GTK_BOX(self->widget), g->wd_bar, TRUE, TRUE, 0);
+  gtk_box_pack_start(GTK_BOX(self->widget), g->wd_bar, TRUE, TRUE, DT_PIXEL_APPLY_DPI(3));
 
   // preview scale & cut/paste scale
   gtk_box_pack_start(GTK_BOX(self->widget), hbox_scale, TRUE, TRUE, 0);
@@ -2989,53 +2496,42 @@ void gui_init(dt_iop_module_t *self)
   gtk_box_pack_start(GTK_BOX(self->widget), g->sl_mask_opacity, TRUE, TRUE, 0);
 
   /* add signal handler for preview pipe finish to redraw the preview */
-  dt_control_signal_connect(darktable.signals, DT_SIGNAL_DEVELOP_UI_PIPE_FINISHED,
+  DT_DEBUG_CONTROL_SIGNAL_CONNECT(darktable.signals, DT_SIGNAL_DEVELOP_UI_PIPE_FINISHED,
                             G_CALLBACK(rt_develop_ui_pipe_finished_callback), self);
-
-  gtk_widget_show_all(g->vbox_blur);
-  gtk_widget_set_no_show_all(g->vbox_blur, TRUE);
-
-  gtk_widget_show_all(g->vbox_fill);
-  gtk_widget_set_no_show_all(g->vbox_fill, TRUE);
-
-  gtk_widget_show_all(g->vbox_preview_scale);
-  gtk_widget_set_no_show_all(g->vbox_preview_scale, TRUE);
-
-  rt_show_hide_controls(self, g, p, g);
-
-  dt_iop_init_single_picker(&g->color_picker,
-                     self,
-                     GTK_WIDGET(g->colorpicker),
-                     DT_COLOR_PICKER_POINT,
-                     _iop_color_picker_apply);
 }
 
 void gui_reset(struct dt_iop_module_t *self)
 {
   // hide the previous masks
   dt_masks_reset_form_gui();
+  // set the algo to the default one
+  dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
+  p->algorithm = dt_conf_get_int("plugins/darkroom/retouch/default_algo");
+}
+
+void reload_defaults(dt_iop_module_t *self)
+{
+  // set the algo to the default one
+  dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->default_params;
+  p->algorithm = dt_conf_get_int("plugins/darkroom/retouch/default_algo");
 }
 
 void gui_cleanup(dt_iop_module_t *self)
 {
-  dt_control_signal_disconnect(darktable.signals, G_CALLBACK(rt_develop_ui_pipe_finished_callback), self);
+  DT_DEBUG_CONTROL_SIGNAL_DISCONNECT(darktable.signals, G_CALLBACK(rt_develop_ui_pipe_finished_callback), self);
 
-  dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
-  if(g)
-  {
-    dt_pthread_mutex_destroy(&g->lock);
-  }
-  free(self->gui_data);
-  self->gui_data = NULL;
+  IOP_GUI_FREE;
 }
 
-void modify_roi_out(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece, dt_iop_roi_t *roi_out,
+void modify_roi_out(struct dt_iop_module_t *self, const struct dt_dev_pixelpipe_t *pipe,
+                    struct dt_dev_pixelpipe_iop_t *piece, dt_iop_roi_t *roi_out,
                     const dt_iop_roi_t *roi_in)
 {
   *roi_out = *roi_in;
 }
 
-static void rt_compute_roi_in(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece,
+static void rt_compute_roi_in(struct dt_iop_module_t *self, dt_dev_pixelpipe_t *const pipe,
+                              struct dt_dev_pixelpipe_iop_t *piece,
                               dt_iop_roi_t *roi_in, int *_roir, int *_roib, int *_roix, int *_roiy)
 {
   dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)piece->data;
@@ -3047,83 +2543,73 @@ static void rt_compute_roi_in(struct dt_iop_module_t *self, struct dt_dev_pixelp
   int roiy = *_roiy;
 
   // We iterate through all forms
-  const dt_masks_form_t *grp = dt_masks_get_from_id_ext(piece->pipe->forms, bp->mask_id);
-  if(grp && (grp->type & DT_MASKS_GROUP))
+  const dt_masks_form_t *grp = dt_masks_get_from_id(self->dev, bp->mask_id);
+  if(!IS_NULL_PTR(grp) && (grp->type & DT_MASKS_GROUP))
   {
-    GList *forms = g_list_first(grp->points);
-    while(forms)
+    for(const GList *forms = grp->points; forms; forms = g_list_next(forms))
     {
-      const dt_masks_point_group_t *grpt = (dt_masks_point_group_t *)forms->data;
-      if(grpt)
+      const dt_masks_form_group_t *grpt = (dt_masks_form_group_t *)forms->data;
+      if(IS_NULL_PTR(grpt)) continue;
+      
+      const int formid = grpt->formid;
+      const int index = rt_get_index_from_formid(p, formid);
+      if(p->rt_forms[index].algorithm == DT_IOP_RETOUCH_FILL)
       {
-        const int formid = grpt->formid;
-        const dt_iop_retouch_algo_type_t algo = rt_get_algorithm_from_formid(p, formid);
-        if(algo == DT_IOP_RETOUCH_FILL)
-        {
-          forms = g_list_next(forms);
-          continue;
-        }
-
-        // we get the spot
-        dt_masks_form_t *form = dt_masks_get_from_id_ext(piece->pipe->forms, formid);
-        if(form)
-        {
-          // if the form is outside the roi, we just skip it
-          // we get the area for the form
-          int fl, ft, fw, fh;
-          if(!dt_masks_get_area(self, piece, form, &fw, &fh, &fl, &ft))
-          {
-            forms = g_list_next(forms);
-            continue;
-          }
-
-          // is the form outside of the roi?
-          fw *= roi_in->scale, fh *= roi_in->scale, fl *= roi_in->scale, ft *= roi_in->scale;
-          if(ft >= roi_in->y + roi_in->height || ft + fh <= roi_in->y || fl >= roi_in->x + roi_in->width
-             || fl + fw <= roi_in->x)
-          {
-            forms = g_list_next(forms);
-            continue;
-          }
-
-          // heal need the entire area
-          if(algo == DT_IOP_RETOUCH_HEAL)
-          {
-            // we enlarge the roi if needed
-            roiy = fminf(ft, roiy);
-            roix = fminf(fl, roix);
-            roir = fmaxf(fl + fw, roir);
-            roib = fmaxf(ft + fh, roib);
-          }
-          // blur need an overlap of 4 * radius (scaled)
-          if(algo == DT_IOP_RETOUCH_BLUR)
-          {
-            const int index = rt_get_index_from_formid(p, formid);
-            if(index >= 0)
-            {
-              const int overlap = ceilf(4 * (p->rt_forms[index].blur_radius * roi_in->scale / piece->iscale));
-              if(roiy > ft) roiy = MAX(roiy - overlap, ft);
-              if(roix > fl) roix = MAX(roix - overlap, fl);
-              if(roir < fl + fw) roir = MAX(roir + overlap, fl + fw);
-              if(roib < ft + fh) roib = MAX(roib + overlap, ft + fh);
-            }
-          }
-          // heal and clone need both source and destination areas
-          if(algo == DT_IOP_RETOUCH_HEAL || algo == DT_IOP_RETOUCH_CLONE)
-          {
-            int dx = 0, dy = 0;
-            if(rt_masks_get_delta_to_destination(self, piece, roi_in, form, &dx, &dy))
-            {
-              roiy = fminf(ft - dy, roiy);
-              roix = fminf(fl - dx, roix);
-              roir = fmaxf(fl + fw - dx, roir);
-              roib = fmaxf(ft + fh - dy, roib);
-            }
-          }
-        }
+        continue;
       }
 
-      forms = g_list_next(forms);
+      // we get the spot
+      dt_masks_form_t *form = dt_masks_get_from_id(self->dev, formid);
+      if(IS_NULL_PTR(form)) continue;
+        
+      // if the form is outside the roi, we just skip it
+      // we get the area for the form
+      int fl, ft, fw, fh;
+      if(dt_masks_get_area(self, pipe, piece, form, &fw, &fh, &fl, &ft) != 0)
+      {
+        continue;
+      }
+
+      // is the form outside of the roi?
+      fw *= roi_in->scale, fh *= roi_in->scale, fl *= roi_in->scale, ft *= roi_in->scale;
+      if(ft >= roi_in->y + roi_in->height || ft + fh <= roi_in->y || fl >= roi_in->x + roi_in->width
+          || fl + fw <= roi_in->x)
+      {
+        continue;
+      }
+
+      // heal need the entire area
+      if(p->rt_forms[index].algorithm == DT_IOP_RETOUCH_HEAL)
+      {
+        // we enlarge the roi if needed
+        roiy = fminf(ft, roiy);
+        roix = fminf(fl, roix);
+        roir = fmaxf(fl + fw, roir);
+        roib = fmaxf(ft + fh, roib);
+      }
+      // blur need an overlap of 4 * radius (scaled)
+      if(p->rt_forms[index].algorithm == DT_IOP_RETOUCH_BLUR && index >= 0)
+      {
+        const int overlap = ceilf(4 * (p->rt_forms[index].blur_radius * roi_in->scale));
+        if(roiy > ft) roiy = MAX(roiy - overlap, ft);
+        if(roix > fl) roix = MAX(roix - overlap, fl);
+        if(roir < fl + fw) roir = MAX(roir + overlap, fl + fw);
+        if(roib < ft + fh) roib = MAX(roib + overlap, ft + fh);
+      }
+      // heal and clone need both source and destination areas
+      if(p->rt_forms[index].algorithm == DT_IOP_RETOUCH_HEAL
+          || p->rt_forms[index].algorithm == DT_IOP_RETOUCH_CLONE)
+      {
+        float dx = 0.f, dy = 0.f;
+        if(rt_masks_get_delta_to_destination(self, pipe, piece, roi_in, form, &dx, &dy,
+                                              p->rt_forms[index].distort_mode))
+        {
+          roiy = fminf(ft - dy, roiy);
+          roix = fminf(fl - dx, roix);
+          roir = fmaxf(fl + fw - dx, roir);
+          roib = fmaxf(ft + fh - dy, roib);
+        }
+      }
     }
   }
 
@@ -3135,7 +2621,8 @@ static void rt_compute_roi_in(struct dt_iop_module_t *self, struct dt_dev_pixelp
 
 // for a given form, if a previous clone/heal destination intersects the source area,
 // include that area in roi_in too
-static void rt_extend_roi_in_from_source_clones(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece,
+static void rt_extend_roi_in_from_source_clones(struct dt_iop_module_t *self, dt_dev_pixelpipe_t *const pipe,
+                                                struct dt_dev_pixelpipe_iop_t *piece,
                                                 dt_iop_roi_t *roi_in, const int formid_src, const int fl_src,
                                                 const int ft_src, const int fw_src, const int fh_src, int *_roir,
                                                 int *_roib, int *_roix, int *_roiy)
@@ -3149,75 +2636,69 @@ static void rt_extend_roi_in_from_source_clones(struct dt_iop_module_t *self, st
   int roiy = *_roiy;
 
   // We iterate through all forms
-  const dt_masks_form_t *grp = dt_masks_get_from_id_ext(piece->pipe->forms, bp->mask_id);
-  if(grp && (grp->type & DT_MASKS_GROUP))
+  const dt_masks_form_t *grp = dt_masks_get_from_id(self->dev, bp->mask_id);
+  if(!IS_NULL_PTR(grp) && (grp->type & DT_MASKS_GROUP))
   {
-    GList *forms = g_list_first(grp->points);
-    while(forms)
+    for(const GList *forms = grp->points; forms; forms = g_list_next(forms))
     {
-      const dt_masks_point_group_t *grpt = (dt_masks_point_group_t *)forms->data;
-      if(grpt)
+      const dt_masks_form_group_t *grpt = (dt_masks_form_group_t *)forms->data;
+      if(IS_NULL_PTR(grpt)) continue;
+      
+      const int formid = grpt->formid;
+
+      // just need the previous forms
+      if(formid == formid_src) break;
+
+      const int index = rt_get_index_from_formid(p, formid);
+
+      // only process clone and heal
+      if(p->rt_forms[index].algorithm != DT_IOP_RETOUCH_HEAL
+          && p->rt_forms[index].algorithm != DT_IOP_RETOUCH_CLONE)
       {
-        const int formid = grpt->formid;
-
-        // just need the previous forms
-        if(formid == formid_src) break;
-
-        const dt_iop_retouch_algo_type_t algo = rt_get_algorithm_from_formid(p, formid);
-
-        // only process clone and heal
-        if(algo != DT_IOP_RETOUCH_HEAL && algo != DT_IOP_RETOUCH_CLONE)
-        {
-          forms = g_list_next(forms);
-          continue;
-        }
-
-        // we get the spot
-        dt_masks_form_t *form = dt_masks_get_from_id_ext(piece->pipe->forms, formid);
-        if(form)
-        {
-          // we get the source area
-          int fl, ft, fw, fh;
-          if(!dt_masks_get_source_area(self, piece, form, &fw, &fh, &fl, &ft))
-          {
-            forms = g_list_next(forms);
-            continue;
-          }
-          fw *= roi_in->scale, fh *= roi_in->scale, fl *= roi_in->scale, ft *= roi_in->scale;
-
-          // get the destination area
-          int fl_dest, ft_dest;
-          int dx = 0, dy = 0;
-          if(!rt_masks_get_delta_to_destination(self, piece, roi_in, form, &dx, &dy))
-          {
-            forms = g_list_next(forms);
-            continue;
-          }
-
-          ft_dest = ft + dy;
-          fl_dest = fl + dx;
-
-          // check if the destination of this form intersects the source of the formid_src
-          const int intersects = !(ft_dest + fh < ft_src || ft_src + fh_src < ft_dest || fl_dest + fw < fl_src
-                                   || fl_src + fw_src < fl_dest);
-          if(intersects)
-          {
-            // we enlarge the roi if needed
-            roiy = fminf(ft, roiy);
-            roix = fminf(fl, roix);
-            roir = fmaxf(fl + fw, roir);
-            roib = fmaxf(ft + fh, roib);
-
-            // need both source and destination areas
-            roiy = fminf(ft + dy, roiy);
-            roix = fminf(fl + dx, roix);
-            roir = fmaxf(fl + fw + dx, roir);
-            roib = fmaxf(ft + fh + dy, roib);
-          }
-        }
+        continue;
       }
 
-      forms = g_list_next(forms);
+      // we get the spot
+      dt_masks_form_t *form = dt_masks_get_from_id(self->dev, formid);
+      if(IS_NULL_PTR(form)) continue;
+      
+      // we get the source area
+      int fl, ft, fw, fh;
+      if(dt_masks_get_source_area(self, pipe, piece, form, &fw, &fh, &fl, &ft) != 0)
+      {
+        continue;
+      }
+      fw *= roi_in->scale, fh *= roi_in->scale, fl *= roi_in->scale, ft *= roi_in->scale;
+
+      // get the destination area
+      int fl_dest, ft_dest;
+      float dx = 0.f, dy = 0.f;
+      if(!rt_masks_get_delta_to_destination(self, pipe, piece, roi_in, form, &dx, &dy,
+                                            p->rt_forms[index].distort_mode))
+      {
+        continue;
+      }
+
+      ft_dest = ft + dy;
+      fl_dest = fl + dx;
+
+      // check if the destination of this form intersects the source of the formid_src
+      const int intersects = !(ft_dest + fh < ft_src || ft_src + fh_src < ft_dest || fl_dest + fw < fl_src
+                                || fl_src + fw_src < fl_dest);
+      if(intersects)
+      {
+        // we enlarge the roi if needed
+        roiy = fminf(ft, roiy);
+        roix = fminf(fl, roix);
+        roir = fmaxf(fl + fw, roir);
+        roib = fmaxf(ft + fh, roib);
+
+        // need both source and destination areas
+        roiy = fminf(ft + dy, roiy);
+        roix = fminf(fl + dx, roix);
+        roir = fmaxf(fl + fw + dx, roir);
+        roib = fmaxf(ft + fh + dy, roib);
+      }
     }
   }
 
@@ -3229,7 +2710,8 @@ static void rt_extend_roi_in_from_source_clones(struct dt_iop_module_t *self, st
 
 // for clone and heal, if the source area is the destination from another clone/heal,
 // we also need the area from that previous clone/heal
-static void rt_extend_roi_in_for_clone(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece,
+static void rt_extend_roi_in_for_clone(struct dt_iop_module_t *self, dt_dev_pixelpipe_t *const pipe,
+                                       struct dt_dev_pixelpipe_iop_t *piece,
                                        dt_iop_roi_t *roi_in, int *_roir, int *_roib, int *_roix, int *_roiy)
 {
   dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)piece->data;
@@ -3241,51 +2723,45 @@ static void rt_extend_roi_in_for_clone(struct dt_iop_module_t *self, struct dt_d
   int roiy = *_roiy;
 
   // go through all clone and heal forms
-  const dt_masks_form_t *grp = dt_masks_get_from_id_ext(piece->pipe->forms, bp->mask_id);
-  if(grp && (grp->type & DT_MASKS_GROUP))
+  const dt_masks_form_t *grp = dt_masks_get_from_id(self->dev, bp->mask_id);
+  if(!IS_NULL_PTR(grp) && (grp->type & DT_MASKS_GROUP))
   {
-    GList *forms = g_list_first(grp->points);
-    while(forms)
+    for(const GList *forms = grp->points; forms; forms = g_list_next(forms))
     {
-      dt_masks_point_group_t *grpt = (dt_masks_point_group_t *)forms->data;
-      if(grpt)
+      dt_masks_form_group_t *grpt = (dt_masks_form_group_t *)forms->data;
+      if(IS_NULL_PTR(grpt)) continue;
+      
+      const int formid = grpt->formid;
+      const int index = rt_get_index_from_formid(p, formid);
+
+      if(p->rt_forms[index].algorithm != DT_IOP_RETOUCH_HEAL
+          && p->rt_forms[index].algorithm != DT_IOP_RETOUCH_CLONE)
       {
-        const int formid = grpt->formid;
-        const dt_iop_retouch_algo_type_t algo = rt_get_algorithm_from_formid(p, formid);
-
-        if(algo != DT_IOP_RETOUCH_HEAL && algo != DT_IOP_RETOUCH_CLONE)
-        {
-          forms = g_list_next(forms);
-          continue;
-        }
-
-        // we get the spot
-        dt_masks_form_t *form = dt_masks_get_from_id_ext(piece->pipe->forms, formid);
-        if(form == NULL)
-        {
-          forms = g_list_next(forms);
-          continue;
-        }
-
-        // get the source area
-        int fl_src, ft_src, fw_src, fh_src;
-        if(!dt_masks_get_source_area(self, piece, form, &fw_src, &fh_src, &fl_src, &ft_src))
-        {
-          forms = g_list_next(forms);
-          continue;
-        }
-
-        fw_src *= roi_in->scale, fh_src *= roi_in->scale, fl_src *= roi_in->scale, ft_src *= roi_in->scale;
-
-        // we only want to process forms already in roi_in
-        const int intersects
-            = !(roib < ft_src || ft_src + fh_src < roiy || roir < fl_src || fl_src + fw_src < roix);
-        if(intersects)
-          rt_extend_roi_in_from_source_clones(self, piece, roi_in, formid, fl_src, ft_src, fw_src, fh_src, &roir,
-                                              &roib, &roix, &roiy);
+        continue;
       }
 
-      forms = g_list_next(forms);
+      // we get the spot
+      dt_masks_form_t *form = dt_masks_get_from_id(self->dev, formid);
+      if(IS_NULL_PTR(form))
+      {
+        continue;
+      }
+
+      // get the source area
+      int fl_src, ft_src, fw_src, fh_src;
+      if(dt_masks_get_source_area(self, pipe, piece, form, &fw_src, &fh_src, &fl_src, &ft_src) != 0)
+      {
+        continue;
+      }
+
+      fw_src *= roi_in->scale, fh_src *= roi_in->scale, fl_src *= roi_in->scale, ft_src *= roi_in->scale;
+
+      // we only want to process forms already in roi_in
+      const int intersects
+          = !(roib < ft_src || ft_src + fh_src < roiy || roir < fl_src || fl_src + fw_src < roix);
+      if(intersects)
+        rt_extend_roi_in_from_source_clones(self, pipe, piece, roi_in, formid, fl_src, ft_src, fw_src, fh_src,
+                                            &roir, &roib, &roix, &roiy);
     }
   }
 
@@ -3296,9 +2772,11 @@ static void rt_extend_roi_in_for_clone(struct dt_iop_module_t *self, struct dt_d
 }
 
 // needed if mask dest is in roi and mask src is not
-void modify_roi_in(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *roi_out,
+void modify_roi_in(struct dt_iop_module_t *self, const struct dt_dev_pixelpipe_t *pipe,
+                   struct dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *roi_out,
                    dt_iop_roi_t *roi_in)
 {
+  dt_dev_pixelpipe_t *const processing_pipe = (dt_dev_pixelpipe_t *)pipe;
   *roi_in = *roi_out;
 
   int roir = roi_in->width + roi_in->x;
@@ -3306,7 +2784,7 @@ void modify_roi_in(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *
   int roix = roi_in->x;
   int roiy = roi_in->y;
 
-  rt_compute_roi_in(self, piece, roi_in, &roir, &roib, &roix, &roiy);
+  rt_compute_roi_in(self, processing_pipe, piece, roi_in, &roir, &roib, &roix, &roiy);
 
   int roir_prev = -1, roib_prev = -1, roix_prev = -1, roiy_prev = -1;
 
@@ -3317,7 +2795,7 @@ void modify_roi_in(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *
     roix_prev = roix;
     roiy_prev = roiy;
 
-    rt_extend_roi_in_for_clone(self, piece, roi_in, &roir, &roib, &roix, &roiy);
+    rt_extend_roi_in_for_clone(self, processing_pipe, piece, roi_in, &roir, &roib, &roix, &roiy);
   }
 
   // now we set the values
@@ -3328,290 +2806,17 @@ void modify_roi_in(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *
   roi_in->height = CLAMP(roib - roi_in->y, 1, scheight + .5f - roi_in->y);
 }
 
-void init_key_accels(dt_iop_module_so_t *module)
-{
-  dt_accel_register_iop(module, TRUE, NC_("accel", "retouch tool circle"), 0, 0);
-  dt_accel_register_iop(module, TRUE, NC_("accel", "retouch tool ellipse"), 0, 0);
-  dt_accel_register_iop(module, TRUE, NC_("accel", "retouch tool path"), 0, 0);
-  dt_accel_register_iop(module, TRUE, NC_("accel", "retouch tool brush"), 0, 0);
-
-  dt_accel_register_iop(module, TRUE, NC_("accel", "continuous add circle"), 0, 0);
-  dt_accel_register_iop(module, TRUE, NC_("accel", "continuous add ellipse"), 0, 0);
-  dt_accel_register_iop(module, TRUE, NC_("accel", "continuous add path"), 0, 0);
-  dt_accel_register_iop(module, TRUE, NC_("accel", "continuous add brush"), 0, 0);
-}
-
-static gboolean _add_circle_key_accel(GtkAccelGroup *accel_group, GObject *acceleratable, guint keyval,
-                                      GdkModifierType modifier, gpointer data)
-{
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-
-  dt_iop_module_t *module = (dt_iop_module_t *)data;
-  const dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)module->gui_data;
-
-  rt_add_shape(GTK_WIDGET(g->bt_circle), FALSE, module);
-
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_circle), rt_shape_is_beign_added(module, DT_MASKS_CIRCLE));
-
-  darktable.gui->reset = reset;
-
-  return TRUE;
-}
-
-static gboolean _add_ellipse_key_accel(GtkAccelGroup *accel_group, GObject *acceleratable, guint keyval,
-                                       GdkModifierType modifier, gpointer data)
-{
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-
-  dt_iop_module_t *module = (dt_iop_module_t *)data;
-  const dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)module->gui_data;
-
-  rt_add_shape(GTK_WIDGET(g->bt_ellipse), FALSE, module);
-
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_ellipse), rt_shape_is_beign_added(module, DT_MASKS_ELLIPSE));
-
-  darktable.gui->reset = reset;
-
-  return TRUE;
-}
-
-static gboolean _add_brush_key_accel(GtkAccelGroup *accel_group, GObject *acceleratable, guint keyval,
-                                     GdkModifierType modifier, gpointer data)
-{
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-
-  dt_iop_module_t *module = (dt_iop_module_t *)data;
-  const dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)module->gui_data;
-
-  rt_add_shape(GTK_WIDGET(g->bt_brush), FALSE, module);
-
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_brush), rt_shape_is_beign_added(module, DT_MASKS_BRUSH));
-
-  darktable.gui->reset = reset;
-
-  return TRUE;
-}
-
-static gboolean _add_path_key_accel(GtkAccelGroup *accel_group, GObject *acceleratable, guint keyval,
-                                    GdkModifierType modifier, gpointer data)
-{
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-
-  dt_iop_module_t *module = (dt_iop_module_t *)data;
-  const dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)module->gui_data;
-
-  rt_add_shape(GTK_WIDGET(g->bt_path), FALSE, module);
-
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_path), rt_shape_is_beign_added(module, DT_MASKS_PATH));
-
-  darktable.gui->reset = reset;
-
-  return TRUE;
-}
-
-static gboolean _continuous_add_circle_key_accel(GtkAccelGroup *accel_group, GObject *acceleratable, guint keyval,
-                                                 GdkModifierType modifier, gpointer data)
-{
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-
-  dt_iop_module_t *module = (dt_iop_module_t *)data;
-  const dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)module->gui_data;
-
-  rt_add_shape(GTK_WIDGET(g->bt_circle), TRUE, module);
-
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_circle), rt_shape_is_beign_added(module, DT_MASKS_CIRCLE));
-
-  darktable.gui->reset = reset;
-
-  return TRUE;
-}
-
-static gboolean _continuous_add_ellipse_key_accel(GtkAccelGroup *accel_group, GObject *acceleratable, guint keyval,
-                                                  GdkModifierType modifier, gpointer data)
-{
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-
-  dt_iop_module_t *module = (dt_iop_module_t *)data;
-  const dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)module->gui_data;
-
-  rt_add_shape(GTK_WIDGET(g->bt_ellipse), TRUE, module);
-
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_ellipse), rt_shape_is_beign_added(module, DT_MASKS_ELLIPSE));
-
-  darktable.gui->reset = reset;
-
-  return TRUE;
-}
-
-static gboolean _continuous_add_brush_key_accel(GtkAccelGroup *accel_group, GObject *acceleratable, guint keyval,
-                                                GdkModifierType modifier, gpointer data)
-{
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-
-  dt_iop_module_t *module = (dt_iop_module_t *)data;
-  const dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)module->gui_data;
-
-  rt_add_shape(GTK_WIDGET(g->bt_brush), TRUE, module);
-
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_brush), rt_shape_is_beign_added(module, DT_MASKS_BRUSH));
-
-  darktable.gui->reset = reset;
-
-  return TRUE;
-}
-
-static gboolean _continuous_add_path_key_accel(GtkAccelGroup *accel_group, GObject *acceleratable, guint keyval,
-                                               GdkModifierType modifier, gpointer data)
-{
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-
-  dt_iop_module_t *module = (dt_iop_module_t *)data;
-  const dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)module->gui_data;
-
-  rt_add_shape(GTK_WIDGET(g->bt_path), TRUE, module);
-
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_path), rt_shape_is_beign_added(module, DT_MASKS_PATH));
-
-  darktable.gui->reset = reset;
-
-  return TRUE;
-}
-
-void connect_key_accels(dt_iop_module_t *module)
-{
-  GClosure *closure;
-
-  // single add
-  closure = g_cclosure_new(G_CALLBACK(_add_circle_key_accel), (gpointer)module, NULL);
-  dt_accel_connect_iop(module, "retouch tool circle", closure);
-
-  closure = g_cclosure_new(G_CALLBACK(_add_ellipse_key_accel), (gpointer)module, NULL);
-  dt_accel_connect_iop(module, "retouch tool elipse", closure);
-
-  closure = g_cclosure_new(G_CALLBACK(_add_brush_key_accel), (gpointer)module, NULL);
-  dt_accel_connect_iop(module, "retouch tool brush", closure);
-
-  closure = g_cclosure_new(G_CALLBACK(_add_path_key_accel), (gpointer)module, NULL);
-  dt_accel_connect_iop(module, "retouch tool path", closure);
-
-  // continuous add
-  closure = g_cclosure_new(G_CALLBACK(_continuous_add_circle_key_accel), (gpointer)module, NULL);
-  dt_accel_connect_iop(module, "continuous add circle", closure);
-
-  closure = g_cclosure_new(G_CALLBACK(_continuous_add_ellipse_key_accel), (gpointer)module, NULL);
-  dt_accel_connect_iop(module, "continuous add ellipse", closure);
-
-  closure = g_cclosure_new(G_CALLBACK(_continuous_add_brush_key_accel), (gpointer)module, NULL);
-  dt_accel_connect_iop(module, "continuous add brush", closure);
-
-  closure = g_cclosure_new(G_CALLBACK(_continuous_add_path_key_accel), (gpointer)module, NULL);
-  dt_accel_connect_iop(module, "continuous add path", closure);
-}
-
 //--------------------------------------------------------------------------------------------------
 // process
 //--------------------------------------------------------------------------------------------------
 
-#ifdef __SSE2__
-/** uses D50 white point. */
-// see http://www.brucelindbloom.com/Eqn_RGB_XYZ_Matrix.html for the transformation matrices
-static inline __m128 dt_XYZ_to_RGB_sse2(__m128 XYZ)
-{
-  // XYZ -> sRGB matrix, D65
-  const __m128 xyz_to_srgb_0 = _mm_setr_ps(3.1338561f, -0.9787684f, 0.0719453f, 0.0f);
-  const __m128 xyz_to_srgb_1 = _mm_setr_ps(-1.6168667f, 1.9161415f, -0.2289914f, 0.0f);
-  const __m128 xyz_to_srgb_2 = _mm_setr_ps(-0.4906146f, 0.0334540f, 1.4052427f, 0.0f);
-
-  __m128 rgb
-      = _mm_add_ps(_mm_mul_ps(xyz_to_srgb_0, _mm_shuffle_ps(XYZ, XYZ, _MM_SHUFFLE(0, 0, 0, 0))),
-                   _mm_add_ps(_mm_mul_ps(xyz_to_srgb_1, _mm_shuffle_ps(XYZ, XYZ, _MM_SHUFFLE(1, 1, 1, 1))),
-                              _mm_mul_ps(xyz_to_srgb_2, _mm_shuffle_ps(XYZ, XYZ, _MM_SHUFFLE(2, 2, 2, 2)))));
-
-  return rgb;
-}
-
-static inline __m128 dt_RGB_to_XYZ_sse2(__m128 rgb)
-{
-  // sRGB -> XYZ matrix, D65
-  const __m128 srgb_to_xyz_0 = _mm_setr_ps(0.4360747f, 0.2225045f, 0.0139322f, 0.0f);
-  const __m128 srgb_to_xyz_1 = _mm_setr_ps(0.3850649f, 0.7168786f, 0.0971045f, 0.0f);
-  const __m128 srgb_to_xyz_2 = _mm_setr_ps(0.1430804f, 0.0606169f, 0.7141733f, 0.0f);
-
-  __m128 XYZ
-      = _mm_add_ps(_mm_mul_ps(srgb_to_xyz_0, _mm_shuffle_ps(rgb, rgb, _MM_SHUFFLE(0, 0, 0, 0))),
-                   _mm_add_ps(_mm_mul_ps(srgb_to_xyz_1, _mm_shuffle_ps(rgb, rgb, _MM_SHUFFLE(1, 1, 1, 1))),
-                              _mm_mul_ps(srgb_to_xyz_2, _mm_shuffle_ps(rgb, rgb, _MM_SHUFFLE(2, 2, 2, 2)))));
-  return XYZ;
-}
-#endif
-
-static inline void dt_linearRGB_to_XYZ(const float *const linearRGB, float *XYZ)
-{
-  const float srgb_to_xyz[3][3] = { { 0.4360747, 0.3850649, 0.1430804 },
-                                    { 0.2225045, 0.7168786, 0.0606169 },
-                                    { 0.0139322, 0.0971045, 0.7141733 } };
-
-  // sRGB -> XYZ
-  XYZ[0] = XYZ[1] = XYZ[2] = 0.0;
-  for(int r = 0; r < 3; r++)
-    for(int c = 0; c < 3; c++) XYZ[r] += srgb_to_xyz[r][c] * linearRGB[c];
-}
-
-static inline void dt_XYZ_to_linearRGB(const float *const XYZ, float *linearRGB)
-{
-  const float xyz_to_srgb_matrix[3][3] = { { 3.1338561, -1.6168667, -0.4906146 },
-                                           { -0.9787684, 1.9161415, 0.0334540 },
-                                           { 0.0719453, -0.2289914, 1.4052427 } };
-
-  // XYZ -> sRGB
-  linearRGB[0] = linearRGB[1] = linearRGB[2] = 0.f;
-  for(int r = 0; r < 3; r++)
-    for(int c = 0; c < 3; c++) linearRGB[r] += xyz_to_srgb_matrix[r][c] * XYZ[c];
-}
-
 static void image_rgb2lab(float *img_src, const int width, const int height, const int ch, const int use_sse)
 {
   const int stride = width * height * ch;
-
-#if defined(__SSE__)
-  if(ch == 4 && use_sse)
-  {
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-    dt_omp_firstprivate(ch, stride) \
-    shared(img_src) \
-    schedule(static)
-#endif
-    for(int i = 0; i < stride; i += ch)
-    {
-      // RGB -> XYZ
-      __m128 rgb = _mm_load_ps(img_src + i);
-      __m128 XYZ = dt_RGB_to_XYZ_sse2(rgb);
-      // XYZ -> Lab
-      _mm_store_ps(img_src + i, dt_XYZ_to_Lab_sse2(XYZ));
-    }
-
-    return;
-  }
-#endif
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(ch, stride) \
-  shared(img_src) \
-  schedule(static)
-#endif
+  __OMP_PARALLEL_FOR__()
   for(int i = 0; i < stride; i += ch)
   {
-    float XYZ[3] = { 0 };
+    dt_aligned_pixel_t XYZ;
 
     dt_linearRGB_to_XYZ(img_src + i, XYZ);
     dt_XYZ_to_Lab(XYZ, img_src + i);
@@ -3621,73 +2826,40 @@ static void image_rgb2lab(float *img_src, const int width, const int height, con
 static void image_lab2rgb(float *img_src, const int width, const int height, const int ch, const int use_sse)
 {
   const int stride = width * height * ch;
-
-#if defined(__SSE__)
-  if(ch == 4 && use_sse)
-  {
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(ch, stride) \
-  shared(img_src) \
-  schedule(static)
-#endif
-    for(int i = 0; i < stride; i += ch)
-    {
-      // Lab -> XYZ
-      __m128 Lab = _mm_load_ps(img_src + i);
-      __m128 XYZ = dt_Lab_to_XYZ_sse2(Lab);
-      // XYZ -> RGB
-      _mm_store_ps(img_src + i, dt_XYZ_to_RGB_sse2(XYZ));
-    }
-
-    return;
-  }
-#endif
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(ch, stride) \
-  shared(img_src) \
-  schedule(static)
-#endif
+  __OMP_PARALLEL_FOR__()
   for(int i = 0; i < stride; i += ch)
   {
-    float XYZ[3] = { 0 };
+    dt_aligned_pixel_t XYZ;
 
     dt_Lab_to_XYZ(img_src + i, XYZ);
     dt_XYZ_to_linearRGB(XYZ, img_src + i);
   }
 }
 
-static void rt_process_stats(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, float *const img_src,
-                             const int width, const int height, const int ch, float levels[3], int use_sse)
+__DT_CLONE_TARGETS__
+static void rt_process_stats(struct dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe,
+                             float *const img_src, const int width, const int height, const int ch, float levels[3])
 {
   const int size = width * height * ch;
   float l_max = -INFINITY;
   float l_min = INFINITY;
   float l_sum = 0.f;
   int count = 0;
-  const dt_iop_order_iccprofile_info_t *const work_profile = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(ch, img_src, size, work_profile) \
-  schedule(static) \
-  reduction(+ : count, l_sum) \
-  reduction(max : l_max) \
-  reduction(min : l_min)
-#endif
+  const dt_iop_order_iccprofile_info_t *const work_profile = dt_ioppr_get_pipe_work_profile_info(pipe);
+  __OMP_PARALLEL_FOR__(reduction(+ : count, l_sum) reduction(max : l_max) reduction(min : l_min))
   for(int i = 0; i < size; i += ch)
   {
-    float Lab[3] = { 0 };
+    dt_aligned_pixel_t Lab = { 0 };
 
     if(work_profile)
     {
-      dt_ioppr_rgb_matrix_to_lab(img_src + i, Lab, work_profile);
+      dt_ioppr_rgb_matrix_to_lab(img_src + i, Lab, work_profile->matrix_in_transposed,
+                                  work_profile->lut_in, work_profile->unbounded_coeffs_in,
+                                  work_profile->lutsize, work_profile->nonlinearlut);
     }
     else
     {
-      float XYZ[3] = { 0 };
+      dt_aligned_pixel_t XYZ;
       dt_linearRGB_to_XYZ(img_src + i, XYZ);
       dt_XYZ_to_Lab(XYZ, Lab);
     }
@@ -3703,11 +2875,13 @@ static void rt_process_stats(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_
   levels[1] = (l_sum / (float)count) / 100.f;
 }
 
-static void rt_adjust_levels(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, float *img_src, const int width,
-                             const int height, const int ch, const float levels[3], int use_sse)
+__DT_CLONE_TARGETS__
+static void rt_adjust_levels(dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe,
+                             float *img_src, const int width, const int height, const int ch,
+                             const float levels[3])
 {
   const int size = width * height * ch;
-  const dt_iop_order_iccprofile_info_t *const work_profile = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
+  const dt_iop_order_iccprofile_info_t *const work_profile = dt_ioppr_get_pipe_work_profile_info(pipe);
 
   const float left = levels[0];
   const float middle = levels[1];
@@ -3718,23 +2892,19 @@ static void rt_adjust_levels(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piec
   const float delta = (right - left) / 2.0f;
   const float mid = left + delta;
   const float tmp = (middle - mid) / delta;
-  const float in_inv_gamma = pow(10, tmp);
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(ch, in_inv_gamma, left, right, size, work_profile) \
-  shared(img_src) \
-  schedule(static)
-#endif
+  const float in_inv_gamma = powf(10, tmp);
+  __OMP_PARALLEL_FOR__()
   for(int i = 0; i < size; i += ch)
   {
-    if(work_profile)
+    if(!IS_NULL_PTR(work_profile))
     {
-      dt_ioppr_rgb_matrix_to_lab(img_src + i, img_src + i, work_profile);
+      dt_ioppr_rgb_matrix_to_lab(img_src + i, img_src + i, work_profile->matrix_in_transposed,
+                                  work_profile->lut_in, work_profile->unbounded_coeffs_in,
+                                  work_profile->lutsize, work_profile->nonlinearlut);
     }
     else
     {
-      float XYZ[3] = { 0 };
+      dt_aligned_pixel_t XYZ;
 
       dt_linearRGB_to_XYZ(img_src + i, XYZ);
       dt_XYZ_to_Lab(XYZ, img_src + i);
@@ -3755,13 +2925,15 @@ static void rt_adjust_levels(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piec
       }
     }
 
-    if(work_profile)
+    if(!IS_NULL_PTR(work_profile))
     {
-      dt_ioppr_lab_to_rgb_matrix(img_src + i, img_src + i, work_profile);
+      dt_ioppr_lab_to_rgb_matrix(img_src + i, img_src + i, work_profile->matrix_out_transposed,
+                                 work_profile->lut_out, work_profile->unbounded_coeffs_out,
+                                 work_profile->lutsize, work_profile->nonlinearlut);;
     }
     else
     {
-      float XYZ[3] = { 0 };
+      dt_aligned_pixel_t XYZ;
 
       dt_Lab_to_XYZ(img_src + i, XYZ);
       dt_XYZ_to_linearRGB(XYZ, img_src + i);
@@ -3770,7 +2942,6 @@ static void rt_adjust_levels(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piec
 }
 
 #undef RT_WDBAR_INSET
-#undef RT_LVLBAR_INSET
 
 #undef RETOUCH_NO_FORMS
 #undef RETOUCH_MAX_SCALES
@@ -3796,20 +2967,15 @@ static void rt_intersect_2_rois(dt_iop_roi_t *const roi_1, dt_iop_roi_t *const r
   roi_dest->height = y_to - y_from;
 }
 
+__DT_CLONE_TARGETS__
 static void rt_copy_in_to_out(const float *const in, const struct dt_iop_roi_t *const roi_in, float *const out,
                               const struct dt_iop_roi_t *const roi_out, const int ch, const int dx, const int dy)
 {
-  const int rowsize = MIN(roi_out->width, roi_in->width) * ch * sizeof(float);
+  const size_t rowsize = sizeof(float) * ch * MIN(roi_out->width, roi_in->width);
   const int xoffs = roi_out->x - roi_in->x - dx;
   const int yoffs = roi_out->y - roi_in->y - dy;
   const int y_to = MIN(roi_out->height, roi_in->height);
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(ch, in, out, roi_in, roi_out, rowsize, xoffs,  yoffs, \
-                      y_to) \
-  schedule(static)
-#endif
+  __OMP_PARALLEL_FOR__()
   for(int y = 0; y < y_to; y++)
   {
     const size_t iindex = ((size_t)(y + yoffs) * roi_in->width + xoffs) * ch;
@@ -3821,11 +2987,13 @@ static void rt_copy_in_to_out(const float *const in, const struct dt_iop_roi_t *
   }
 }
 
-static void rt_build_scaled_mask(float *const mask, dt_iop_roi_t *const roi_mask, float **mask_scaled,
-                                 dt_iop_roi_t *roi_mask_scaled, dt_iop_roi_t *const roi_in, const int dx,
-                                 const int dy, const int algo)
+static int rt_build_scaled_mask(float *const mask, dt_iop_roi_t *const roi_mask, float **mask_scaled,
+                                dt_iop_roi_t *roi_mask_scaled, dt_iop_roi_t *const roi_in, const int dx,
+                                const int dy, const int algo)
 {
   float *mask_tmp = NULL;
+  int err = 0;
+  *mask_scaled = NULL;
 
   const int padding = (algo == DT_IOP_RETOUCH_HEAL) ? 1 : 0;
 
@@ -3843,19 +3011,15 @@ static void rt_build_scaled_mask(float *const mask, dt_iop_roi_t *const roi_mask
   const int x_to = roi_mask_scaled->width + roi_mask_scaled->x;
   const int y_to = roi_mask_scaled->height + roi_mask_scaled->y;
 
-  mask_tmp = calloc(roi_mask_scaled->width * roi_mask_scaled->height, sizeof(float));
-  if(mask_tmp == NULL)
+  mask_tmp = dt_pixelpipe_cache_alloc_align_float_cache((size_t)roi_mask_scaled->width * roi_mask_scaled->height, 0);
+  if(IS_NULL_PTR(mask_tmp))
   {
     fprintf(stderr, "rt_build_scaled_mask: error allocating memory\n");
+    err = 1;
     goto cleanup;
   }
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(mask, roi_in, roi_mask, x_to, y_to) \
-  shared(mask_tmp, roi_mask_scaled) \
-  schedule(static)
-#endif
+  dt_iop_image_fill(mask_tmp, 0.0f, roi_mask_scaled->width, roi_mask_scaled->height, 1);
+  __OMP_PARALLEL_FOR__()
   for(int yy = roi_mask_scaled->y; yy < y_to; yy++)
   {
     const int mask_index = ((int)(yy / roi_in->scale)) - roi_mask->y;
@@ -3877,76 +3041,34 @@ static void rt_build_scaled_mask(float *const mask, dt_iop_roi_t *const roi_mask
 
 cleanup:
   *mask_scaled = mask_tmp;
+  return err;
 }
 
 // img_src and mask_scaled must have the same roi
-static void rt_copy_image_masked(float *const img_src, float *img_dest, dt_iop_roi_t *const roi_dest, const int ch,
+static void rt_copy_image_masked(float *const img_src, float *img_dest, dt_iop_roi_t *const roi_dest,
                                  float *const mask_scaled, dt_iop_roi_t *const roi_mask_scaled,
-                                 const float opacity, const int use_sse)
+                                 const float opacity)
 {
-#if defined(__SSE__)
-  if(ch == 4 && use_sse)
+  __OMP_PARALLEL_FOR__()
+  for(int yy = 0; yy < roi_mask_scaled->height; yy++)
   {
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-    dt_omp_firstprivate(ch, img_src, mask_scaled, opacity, roi_dest, roi_mask_scaled) \
-    shared(img_dest) \
-    schedule(static)
-#endif
-    for(int yy = 0; yy < roi_mask_scaled->height; yy++)
+    const int mask_index = yy * roi_mask_scaled->width;
+    const int src_index = 4 * mask_index;
+    const int dest_index
+      = 4 * (((yy + roi_mask_scaled->y - roi_dest->y) * roi_dest->width) + (roi_mask_scaled->x - roi_dest->x));
+
+    const float *s = img_src + src_index;
+    const float *m = mask_scaled + mask_index;
+    float *d = img_dest + dest_index;
+
+    for(int xx = 0; xx < roi_mask_scaled->width; xx++)
     {
-      const int mask_index = yy * roi_mask_scaled->width;
-      const int src_index = mask_index * ch;
-      const int dest_index
-          = (((yy + roi_mask_scaled->y - roi_dest->y) * roi_dest->width) + (roi_mask_scaled->x - roi_dest->x))
-            * ch;
+      const float f = m[xx] * opacity;
+      const float f1 = (1.0f - f);
 
-      const float *s = img_src + src_index;
-      const float *m = mask_scaled + mask_index;
-      float *d = img_dest + dest_index;
-
-      for(int xx = 0; xx < roi_mask_scaled->width; xx++, s += ch, d += ch, m++)
+      for_each_channel(c,aligned(s,d))
       {
-        const float f = (*m) * opacity;
-
-        const __m128 val1_f = _mm_set1_ps(1.0f - f);
-        const __m128 valf = _mm_set1_ps(f);
-
-        _mm_store_ps(d, _mm_add_ps(_mm_mul_ps(_mm_load_ps(d), val1_f), _mm_mul_ps(_mm_load_ps(s), valf)));
-      }
-    }
-  }
-  else
-#endif
-  {
-    const int ch1 = (ch == 4) ? ch - 1 : ch;
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-    dt_omp_firstprivate(ch, ch1, img_src, mask_scaled, opacity, roi_dest, roi_mask_scaled) \
-    shared(img_dest) \
-    schedule(static)
-#endif
-    for(int yy = 0; yy < roi_mask_scaled->height; yy++)
-    {
-      const int mask_index = yy * roi_mask_scaled->width;
-      const int src_index = mask_index * ch;
-      const int dest_index
-          = (((yy + roi_mask_scaled->y - roi_dest->y) * roi_dest->width) + (roi_mask_scaled->x - roi_dest->x))
-            * ch;
-
-      const float *s = img_src + src_index;
-      const float *m = mask_scaled + mask_index;
-      float *d = img_dest + dest_index;
-
-      for(int xx = 0; xx < roi_mask_scaled->width; xx++, s += ch, d += ch, m++)
-      {
-        const float f = (*m) * opacity;
-
-        for(int c = 0; c < ch1; c++)
-        {
-          d[c] = d[c] * (1.0f - f) + s[c] * f;
-        }
+        d[4*xx + c] = d[4*xx + c] * f1 + s[4*xx + c] * f;
       }
     }
   }
@@ -3956,11 +3078,7 @@ static void rt_copy_mask_to_alpha(float *const img, dt_iop_roi_t *const roi_img,
                                   float *const mask_scaled, dt_iop_roi_t *const roi_mask_scaled,
                                   const float opacity)
 {
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(ch, img, mask_scaled, opacity, roi_img, roi_mask_scaled) \
-  schedule(static)
-#endif
+  __OMP_PARALLEL_FOR__()
   for(int yy = 0; yy < roi_mask_scaled->height; yy++)
   {
     const int mask_index = yy * roi_mask_scaled->width;
@@ -3978,139 +3096,86 @@ static void rt_copy_mask_to_alpha(float *const img, dt_iop_roi_t *const roi_img,
   }
 }
 
-#if defined(__SSE__)
-static void retouch_fill_sse(float *const in, dt_iop_roi_t *const roi_in, float *const mask_scaled,
-                             dt_iop_roi_t *const roi_mask_scaled, const float opacity,
-                             const float *const fill_color)
+static void _retouch_fill(float *const in, dt_iop_roi_t *const roi_in, float *const mask_scaled,
+                          dt_iop_roi_t *const roi_mask_scaled, const float opacity, const float *const fill_color)
 {
-  const int ch = 4;
-
-  const float valf4_fill[4] = { fill_color[0], fill_color[1], fill_color[2], 0.f };
-  const __m128 val_fill = _mm_load_ps(valf4_fill);
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(ch, in, mask_scaled, opacity, roi_in, roi_mask_scaled, val_fill) \
-  schedule(static)
-#endif
+  __OMP_PARALLEL_FOR__()
   for(int yy = 0; yy < roi_mask_scaled->height; yy++)
   {
     const int mask_index = yy * roi_mask_scaled->width;
     const int dest_index
-        = (((yy + roi_mask_scaled->y - roi_in->y) * roi_in->width) + (roi_mask_scaled->x - roi_in->x)) * ch;
+        = (((yy + roi_mask_scaled->y - roi_in->y) * roi_in->width) + (roi_mask_scaled->x - roi_in->x)) * 4;
 
     float *d = in + dest_index;
     const float *m = mask_scaled + mask_index;
 
-    for(int xx = 0; xx < roi_mask_scaled->width; xx++, d += ch, m++)
+    for(int xx = 0; xx < roi_mask_scaled->width; xx++)
     {
-      const float f = (*m) * opacity;
+      const float f = m[xx] * opacity;
 
-      const __m128 val1_f = _mm_set1_ps(1.0f - f);
-      const __m128 valf = _mm_set1_ps(f);
-
-      _mm_store_ps(d, _mm_add_ps(_mm_mul_ps(_mm_load_ps(d), val1_f), _mm_mul_ps(val_fill, valf)));
-    }
-  }
-}
-#endif
-
-static void retouch_fill(float *const in, dt_iop_roi_t *const roi_in, const int ch, float *const mask_scaled,
-                         dt_iop_roi_t *const roi_mask_scaled, const float opacity, const float *const fill_color,
-                         const int use_sse)
-{
-#if defined(__SSE__)
-  if(ch == 4 && use_sse)
-  {
-    retouch_fill_sse(in, roi_in, mask_scaled, roi_mask_scaled, opacity, fill_color);
-    return;
-  }
-#endif
-  const int ch1 = (ch == 4) ? ch - 1 : ch;
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(ch, ch1, fill_color, in, mask_scaled, opacity, roi_in, roi_mask_scaled) \
-  schedule(static)
-#endif
-  for(int yy = 0; yy < roi_mask_scaled->height; yy++)
-  {
-    const int mask_index = yy * roi_mask_scaled->width;
-    const int dest_index
-        = (((yy + roi_mask_scaled->y - roi_in->y) * roi_in->width) + (roi_mask_scaled->x - roi_in->x)) * ch;
-
-    float *d = in + dest_index;
-    const float *m = mask_scaled + mask_index;
-
-    for(int xx = 0; xx < roi_mask_scaled->width; xx++, d += ch, m++)
-    {
-      const float f = (*m) * opacity;
-
-      for(int c = 0; c < ch1; c++) d[c] = d[c] * (1.0f - f) + fill_color[c] * f;
+      for_each_channel(c,aligned(d,fill_color))
+        d[4*xx + c] = d[4*xx + c] * (1.0f - f) + fill_color[c] * f;
     }
   }
 }
 
-static void retouch_clone(float *const in, dt_iop_roi_t *const roi_in, const int ch, float *const mask_scaled,
-                          dt_iop_roi_t *const roi_mask_scaled, const int dx, const int dy, const float opacity,
-                          const int use_sse)
+static int _retouch_clone(float *const in, dt_iop_roi_t *const roi_in, float *const mask_scaled,
+                          dt_iop_roi_t *const roi_mask_scaled, const int dx, const int dy, const float opacity)
 {
   // alloc temp image to avoid issues when areas self-intersects
-  float *img_src = dt_alloc_align(64, roi_mask_scaled->width * roi_mask_scaled->height * ch * sizeof(float));
-  if(img_src == NULL)
+  float *img_src = dt_pixelpipe_cache_alloc_align_float_cache((size_t)4 * roi_mask_scaled->width * roi_mask_scaled->height, 0);
+  if(IS_NULL_PTR(img_src))
   {
     fprintf(stderr, "retouch_clone: error allocating memory for cloning\n");
-    goto cleanup;
+    return 1;
   }
 
   // copy source image to tmp
-  rt_copy_in_to_out(in, roi_in, img_src, roi_mask_scaled, ch, dx, dy);
+  rt_copy_in_to_out(in, roi_in, img_src, roi_mask_scaled, 4, dx, dy);
 
   // clone it
-  rt_copy_image_masked(img_src, in, roi_in, ch, mask_scaled, roi_mask_scaled, opacity, use_sse);
+  rt_copy_image_masked(img_src, in, roi_in, mask_scaled, roi_mask_scaled, opacity);
 
-cleanup:
-  if(img_src) dt_free_align(img_src);
+  dt_pixelpipe_cache_free_align(img_src);
+  return 0;
 }
 
-static void retouch_blur(dt_iop_module_t *self, float *const in, dt_iop_roi_t *const roi_in, const int ch, float *const mask_scaled,
+static int _retouch_blur(dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe, float *const in,
+                         dt_iop_roi_t *const roi_in, float *const mask_scaled,
                          dt_iop_roi_t *const roi_mask_scaled, const float opacity, const int blur_type,
-                         const float blur_radius, dt_dev_pixelpipe_iop_t *piece, const int use_sse)
+                         const float blur_radius, const int use_sse)
 {
-  if(fabs(blur_radius) <= 0.1f) return;
+  if(fabsf(blur_radius) <= 0.1f) return 0;
 
-  const float sigma = blur_radius * roi_in->scale / piece->iscale;
+  const float sigma = blur_radius * roi_in->scale;
 
   float *img_dest = NULL;
 
   // alloc temp image to blur
-  img_dest = dt_alloc_align(64, roi_mask_scaled->width * roi_mask_scaled->height * ch * sizeof(float));
-  if(img_dest == NULL)
+  img_dest = dt_pixelpipe_cache_alloc_align_float_cache((size_t)4 * roi_mask_scaled->width * roi_mask_scaled->height, 0);
+  if(IS_NULL_PTR(img_dest))
   {
     fprintf(stderr, "retouch_blur: error allocating memory for blurring\n");
-    goto cleanup;
+    return 1;
   }
 
   // copy source image so we blur just the mask area (at least the smallest rect that covers it)
-  rt_copy_in_to_out(in, roi_in, img_dest, roi_mask_scaled, ch, 0, 0);
+  rt_copy_in_to_out(in, roi_in, img_dest, roi_mask_scaled, 4, 0, 0);
 
-  if(blur_type == DT_IOP_RETOUCH_BLUR_GAUSSIAN && fabs(blur_radius) > 0.1f)
+  if(blur_type == DT_IOP_RETOUCH_BLUR_GAUSSIAN && fabsf(blur_radius) > 0.1f)
   {
     float Labmax[] = { INFINITY, INFINITY, INFINITY, INFINITY };
     float Labmin[] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
 
-    dt_gaussian_t *g = dt_gaussian_init(roi_mask_scaled->width, roi_mask_scaled->height, ch, Labmax, Labmin, sigma,
+    dt_gaussian_t *g = dt_gaussian_init(roi_mask_scaled->width, roi_mask_scaled->height, 4, Labmax, Labmin, sigma,
                                         DT_IOP_GAUSSIAN_ZERO);
-    if(g)
+    if(!IS_NULL_PTR(g))
     {
-      if(ch == 4)
-        dt_gaussian_blur_4c(g, img_dest, img_dest);
-      else
-        dt_gaussian_blur(g, img_dest, img_dest);
+      dt_gaussian_blur_4c(g, img_dest, img_dest);
       dt_gaussian_free(g);
     }
   }
-  else if(blur_type == DT_IOP_RETOUCH_BLUR_BILATERAL && fabs(blur_radius) > 0.1f)
+  else if(blur_type == DT_IOP_RETOUCH_BLUR_BILATERAL && fabsf(blur_radius) > 0.1f)
   {
     const float sigma_r = 100.0f; // does not depend on scale
     const float sigma_s = sigma;
@@ -4120,79 +3185,82 @@ static void retouch_blur(dt_iop_module_t *self, float *const in, dt_iop_roi_t *c
     if(b)
     {
       int converted_cst;
-      const dt_iop_order_iccprofile_info_t *const work_profile = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
+      const dt_iop_order_iccprofile_info_t *const work_profile = dt_ioppr_get_pipe_work_profile_info(pipe);
 
-      if(work_profile)
+      if(!IS_NULL_PTR(work_profile))
         dt_ioppr_transform_image_colorspace(self, img_dest, img_dest, roi_mask_scaled->width,
-                                            roi_mask_scaled->height, iop_cs_rgb, iop_cs_Lab, &converted_cst,
+                                            roi_mask_scaled->height, IOP_CS_RGB, IOP_CS_LAB, &converted_cst,
                                             work_profile);
       else
-        image_rgb2lab(img_dest, roi_mask_scaled->width, roi_mask_scaled->height, ch, use_sse);
+        image_rgb2lab(img_dest, roi_mask_scaled->width, roi_mask_scaled->height, 4, use_sse);
 
       dt_bilateral_splat(b, img_dest);
       dt_bilateral_blur(b);
       dt_bilateral_slice(b, img_dest, img_dest, detail);
       dt_bilateral_free(b);
 
-      if(work_profile)
+      if(!IS_NULL_PTR(work_profile))
         dt_ioppr_transform_image_colorspace(self, img_dest, img_dest, roi_mask_scaled->width,
-                                            roi_mask_scaled->height, iop_cs_Lab, iop_cs_rgb, &converted_cst,
+                                            roi_mask_scaled->height, IOP_CS_LAB, IOP_CS_RGB, &converted_cst,
                                             work_profile);
       else
-        image_lab2rgb(img_dest, roi_mask_scaled->width, roi_mask_scaled->height, ch, use_sse);
+        image_lab2rgb(img_dest, roi_mask_scaled->width, roi_mask_scaled->height, 4, use_sse);
     }
   }
 
   // copy blurred (temp) image to destination image
-  rt_copy_image_masked(img_dest, in, roi_in, ch, mask_scaled, roi_mask_scaled, opacity, use_sse);
+  rt_copy_image_masked(img_dest, in, roi_in, mask_scaled, roi_mask_scaled, opacity);
 
-cleanup:
-  if(img_dest) dt_free_align(img_dest);
+  dt_pixelpipe_cache_free_align(img_dest);
+  return 0;
 }
 
-static void retouch_heal(float *const in, dt_iop_roi_t *const roi_in, const int ch, float *const mask_scaled,
-                         dt_iop_roi_t *const roi_mask_scaled, const int dx, const int dy, const float opacity,
-                         int use_sse)
+static int _retouch_heal(float *const in, dt_iop_roi_t *const roi_in, float *const mask_scaled,
+                         dt_iop_roi_t *const roi_mask_scaled, const int dx, const int dy, const float opacity, const int max_iter)
 {
   float *img_src = NULL;
   float *img_dest = NULL;
+  int err = 0;
 
   // alloc temp images for source and destination
-  img_src = dt_alloc_align(64, roi_mask_scaled->width * roi_mask_scaled->height * ch * sizeof(float));
-  img_dest = dt_alloc_align(64, roi_mask_scaled->width * roi_mask_scaled->height * ch * sizeof(float));
-  if((img_src == NULL) || (img_dest == NULL))
+  img_src  = dt_pixelpipe_cache_alloc_align_float_cache((size_t)4 * roi_mask_scaled->width * roi_mask_scaled->height, 0);
+  img_dest = dt_pixelpipe_cache_alloc_align_float_cache((size_t)4 * roi_mask_scaled->width * roi_mask_scaled->height, 0);
+  if((IS_NULL_PTR(img_src)) || (IS_NULL_PTR(img_dest)))
   {
     fprintf(stderr, "retouch_heal: error allocating memory for healing\n");
+    err = 1;
     goto cleanup;
   }
 
   // copy source and destination to temp images
-  rt_copy_in_to_out(in, roi_in, img_src, roi_mask_scaled, ch, dx, dy);
-  rt_copy_in_to_out(in, roi_in, img_dest, roi_mask_scaled, ch, 0, 0);
+  rt_copy_in_to_out(in, roi_in, img_src, roi_mask_scaled, 4, dx, dy);
+  rt_copy_in_to_out(in, roi_in, img_dest, roi_mask_scaled, 4, 0, 0);
 
   // heal it
-  dt_heal(img_src, img_dest, mask_scaled, roi_mask_scaled->width, roi_mask_scaled->height, ch, use_sse);
+  dt_heal(img_src, img_dest, mask_scaled, roi_mask_scaled->width, roi_mask_scaled->height, 4, max_iter);
 
   // copy healed (temp) image to destination image
-  rt_copy_image_masked(img_dest, in, roi_in, ch, mask_scaled, roi_mask_scaled, opacity, use_sse);
+  rt_copy_image_masked(img_dest, in, roi_in, mask_scaled, roi_mask_scaled, opacity);
 
 cleanup:
-  if(img_src) dt_free_align(img_src);
-  if(img_dest) dt_free_align(img_dest);
+  dt_pixelpipe_cache_free_align(img_src);
+  dt_pixelpipe_cache_free_align(img_dest);
+  return err;
 }
 
-static void rt_process_forms(float *layer, dwt_params_t *const wt_p, const int scale1)
+static int rt_process_forms(float *layer, dwt_params_t *const wt_p, const int scale1)
 {
   int scale = scale1;
   retouch_user_data_t *usr_d = (retouch_user_data_t *)wt_p->user_data;
   dt_iop_module_t *self = usr_d->self;
-  dt_dev_pixelpipe_iop_t *piece = usr_d->piece;
+  const dt_dev_pixelpipe_t *pipe = usr_d->pipe;
+  const dt_dev_pixelpipe_iop_t *piece = usr_d->piece;
 
   // if preview a single scale, just process that scale and original image
   // unless merge is activated
-  if(wt_p->merge_from_scale == 0 && wt_p->return_layer > 0 && scale != wt_p->return_layer && scale != 0) return;
+  if(wt_p->merge_from_scale == 0 && wt_p->return_layer > 0 && scale != wt_p->return_layer && scale != 0) return 0;
   // do not process the reconstructed image
-  if(scale > wt_p->scales + 1) return;
+  if(scale > wt_p->scales + 1) return 0;
 
   dt_develop_blend_params_t *bp = (dt_develop_blend_params_t *)piece->blendop_data;
   dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)piece->data;
@@ -4207,173 +3275,178 @@ static void rt_process_forms(float *layer, dwt_params_t *const wt_p, const int s
     scale = p->num_scales + 1;
   }
 
+  if(usr_d->suppress_mask) return 0;
+
   // iterate through all forms
-  if(!usr_d->suppress_mask)
+  const dt_masks_form_t *grp = dt_masks_get_from_id(self->dev, bp->mask_id);
+  if(IS_NULL_PTR(grp) || !(grp->type & DT_MASKS_GROUP)) return 0;
+  
+  for(const GList *forms = grp->points; forms; forms = g_list_next(forms))
   {
-    const dt_masks_form_t *grp = dt_masks_get_from_id_ext(piece->pipe->forms, bp->mask_id);
-    if(grp && (grp->type & DT_MASKS_GROUP))
+    const dt_masks_form_group_t *grpt = (dt_masks_form_group_t *)forms->data;
+    if(IS_NULL_PTR(grpt))
     {
-      GList *forms = g_list_first(grp->points);
-      while(forms)
+      fprintf(stderr, "rt_process_forms: invalid form\n");
+      continue;
+    }
+    const int formid = grpt->formid;
+    const float form_opacity = grpt->opacity;
+    if(formid == 0)
+    {
+      fprintf(stderr, "rt_process_forms: form is null\n");
+      continue;
+    }
+    const int index = rt_get_index_from_formid(p, formid);
+    if(index == -1)
+    {
+      // FIXME: we get this error when user go back in history, so forms are the same but the array has changed
+      fprintf(stderr, "rt_process_forms: missing form=%i from array\n", formid);
+      continue;
+    }
+
+    // only process current scale
+    if(p->rt_forms[index].scale != scale)
+    {
+      continue;
+    }
+
+    // get the spot
+    dt_masks_form_t *form = dt_masks_get_from_id(self->dev, formid);
+    if(IS_NULL_PTR(form))
+    {
+      fprintf(stderr, "rt_process_forms: missing form=%i from masks\n", formid);
+      continue;
+    }
+
+    // if the form is outside the roi, we just skip it
+    if(!rt_masks_form_is_in_roi(self, pipe, piece, form, roi_layer, roi_layer))
+    {
+      continue;
+    }
+
+    // get the mask
+    float *mask = NULL;
+    dt_iop_roi_t roi_mask = { 0 };
+
+    dt_masks_get_mask(self, (dt_dev_pixelpipe_t *)pipe, piece, form, &mask, &roi_mask.width, &roi_mask.height,
+                      &roi_mask.x, &roi_mask.y);
+    if(IS_NULL_PTR(mask))
+    {
+      fprintf(stderr, "rt_process_forms: error retrieving mask\n");
+      continue;
+    }
+
+    // search the delta with the source
+    const dt_iop_retouch_algo_type_t algo = p->rt_forms[index].algorithm;
+    float dx = 0.f, dy = 0.f;
+
+    if(algo != DT_IOP_RETOUCH_BLUR && algo != DT_IOP_RETOUCH_FILL)
+    {
+      if(!rt_masks_get_delta_to_destination(self, pipe, piece, roi_layer, form, &dx, &dy,
+                                            p->rt_forms[index].distort_mode))
       {
-        const dt_masks_point_group_t *grpt = (dt_masks_point_group_t *)forms->data;
-        if(grpt == NULL)
-        {
-          fprintf(stderr, "rt_process_forms: invalid form\n");
-          forms = g_list_next(forms);
-          continue;
-        }
-        const int formid = grpt->formid;
-        const float form_opacity = grpt->opacity;
-        if(formid == 0)
-        {
-          fprintf(stderr, "rt_process_forms: form is null\n");
-          forms = g_list_next(forms);
-          continue;
-        }
-        const int index = rt_get_index_from_formid(p, formid);
-        if(index == -1)
-        {
-          // FIXME: we get this error when user go back in history, so forms are the same but the array has changed
-          fprintf(stderr, "rt_process_forms: missing form=%i from array\n", formid);
-          forms = g_list_next(forms);
-          continue;
-        }
-
-        // only process current scale
-        if(p->rt_forms[index].scale != scale)
-        {
-          forms = g_list_next(forms);
-          continue;
-        }
-
-        // get the spot
-        dt_masks_form_t *form = dt_masks_get_from_id_ext(piece->pipe->forms, formid);
-        if(form == NULL)
-        {
-          fprintf(stderr, "rt_process_forms: missing form=%i from masks\n", formid);
-          forms = g_list_next(forms);
-          continue;
-        }
-
-        // if the form is outside the roi, we just skip it
-        if(!rt_masks_form_is_in_roi(self, piece, form, roi_layer, roi_layer))
-        {
-          forms = g_list_next(forms);
-          continue;
-        }
-
-        // get the mask
-        float *mask = NULL;
-        dt_iop_roi_t roi_mask = { 0 };
-
-        dt_masks_get_mask(self, piece, form, &mask, &roi_mask.width, &roi_mask.height, &roi_mask.x, &roi_mask.y);
-        if(mask == NULL)
-        {
-          fprintf(stderr, "rt_process_forms: error retrieving mask\n");
-          forms = g_list_next(forms);
-          continue;
-        }
-
-        // search the delta with the source
-        const dt_iop_retouch_algo_type_t algo = p->rt_forms[index].algorithm;
-        int dx = 0, dy = 0;
-
-        if(algo != DT_IOP_RETOUCH_BLUR && algo != DT_IOP_RETOUCH_FILL)
-        {
-          if(!rt_masks_get_delta_to_destination(self, piece, roi_layer, form, &dx, &dy))
-          {
-            forms = g_list_next(forms);
-            if(mask) free(mask);
-            continue;
-          }
-        }
-
-        // scale the mask
-        float *mask_scaled = NULL;
-        dt_iop_roi_t roi_mask_scaled = { 0 };
-
-        rt_build_scaled_mask(mask, &roi_mask, &mask_scaled, &roi_mask_scaled, roi_layer, dx, dy, algo);
-
-        // we don't need the original mask anymore
-        if(mask)
-        {
-          free(mask);
-          mask = NULL;
-        }
-
-        if(mask_scaled == NULL)
-        {
-          forms = g_list_next(forms);
-          continue;
-        }
-
-        if((dx != 0 || dy != 0 || algo == DT_IOP_RETOUCH_BLUR || algo == DT_IOP_RETOUCH_FILL)
-           && ((roi_mask_scaled.width > 2) && (roi_mask_scaled.height > 2)))
-        {
-          if(algo == DT_IOP_RETOUCH_CLONE)
-          {
-            retouch_clone(layer, roi_layer, wt_p->ch, mask_scaled, &roi_mask_scaled, dx, dy, form_opacity,
-                          wt_p->use_sse);
-          }
-          else if(algo == DT_IOP_RETOUCH_HEAL)
-          {
-            retouch_heal(layer, roi_layer, wt_p->ch, mask_scaled, &roi_mask_scaled, dx, dy, form_opacity,
-                         wt_p->use_sse);
-          }
-          else if(algo == DT_IOP_RETOUCH_BLUR)
-          {
-            retouch_blur(self, layer, roi_layer, wt_p->ch, mask_scaled, &roi_mask_scaled, form_opacity,
-                         p->rt_forms[index].blur_type, p->rt_forms[index].blur_radius, piece, wt_p->use_sse);
-          }
-          else if(algo == DT_IOP_RETOUCH_FILL)
-          {
-            // add a brightness to the color so it can be fine-adjusted by the user
-            float fill_color[3];
-
-            if(p->rt_forms[index].fill_mode == DT_IOP_RETOUCH_FILL_ERASE)
-            {
-              fill_color[0] = fill_color[1] = fill_color[2] = p->rt_forms[index].fill_brightness;
-            }
-            else
-            {
-              fill_color[0] = p->rt_forms[index].fill_color[0] + p->rt_forms[index].fill_brightness;
-              fill_color[1] = p->rt_forms[index].fill_color[1] + p->rt_forms[index].fill_brightness;
-              fill_color[2] = p->rt_forms[index].fill_color[2] + p->rt_forms[index].fill_brightness;
-            }
-
-            retouch_fill(layer, roi_layer, wt_p->ch, mask_scaled, &roi_mask_scaled, form_opacity, fill_color,
-                         wt_p->use_sse);
-          }
-          else
-            fprintf(stderr, "rt_process_forms: unknown algorithm %i\n", algo);
-
-          if(mask_display)
-            rt_copy_mask_to_alpha(layer, roi_layer, wt_p->ch, mask_scaled, &roi_mask_scaled, form_opacity);
-        }
-
-        if(mask) free(mask);
-        if(mask_scaled) free(mask_scaled);
-
-        forms = g_list_next(forms);
+        dt_pixelpipe_cache_free_align(mask);
+        continue;
       }
     }
+
+    // scale the mask
+    float *mask_scaled = NULL;
+    dt_iop_roi_t roi_mask_scaled = { 0 };
+    if(rt_build_scaled_mask(mask, &roi_mask, &mask_scaled, &roi_mask_scaled, roi_layer, dx, dy, algo) != 0)
+    {
+      dt_pixelpipe_cache_free_align(mask);
+      return 1;
+    }
+
+    // we don't need the original mask anymore
+    if(!IS_NULL_PTR(mask))
+    {
+      dt_pixelpipe_cache_free_align(mask);
+      mask = NULL;
+    }
+
+    if(IS_NULL_PTR(mask_scaled))
+    {
+      continue;
+    }
+
+    if((dx != 0 || dy != 0 || algo == DT_IOP_RETOUCH_BLUR || algo == DT_IOP_RETOUCH_FILL)
+        && ((roi_mask_scaled.width > 2) && (roi_mask_scaled.height > 2)))
+    {
+      if(algo == DT_IOP_RETOUCH_CLONE)
+      {
+        if(_retouch_clone(layer, roi_layer, mask_scaled, &roi_mask_scaled, dx, dy, form_opacity) != 0)
+        {
+          dt_pixelpipe_cache_free_align(mask_scaled);
+          return 1;
+        }
+      }
+      else if(algo == DT_IOP_RETOUCH_HEAL)
+      {
+        if(_retouch_heal(layer, roi_layer, mask_scaled, &roi_mask_scaled, dx, dy, form_opacity, p->max_heal_iter) != 0)
+        {
+          dt_pixelpipe_cache_free_align(mask_scaled);
+          return 1;
+        }
+      }
+      else if(algo == DT_IOP_RETOUCH_BLUR)
+      {
+        if(_retouch_blur(self, pipe, layer, roi_layer, mask_scaled, &roi_mask_scaled, form_opacity,
+                          p->rt_forms[index].blur_type, p->rt_forms[index].blur_radius, wt_p->use_sse) != 0)
+        {
+          dt_pixelpipe_cache_free_align(mask_scaled);
+          return 1;
+        }
+      }
+      else if(algo == DT_IOP_RETOUCH_FILL)
+      {
+        // add a brightness to the color so it can be fine-adjusted by the user
+        dt_aligned_pixel_t fill_color;
+
+      if(p->rt_forms[index].fill_mode == DT_IOP_RETOUCH_FILL_ERASE)
+      {
+        fill_color[0] = fill_color[1] = fill_color[2] = p->rt_forms[index].fill_brightness;
+      }
+      else
+      {
+        fill_color[0] = p->rt_forms[index].fill_color[0] + p->rt_forms[index].fill_brightness;
+        fill_color[1] = p->rt_forms[index].fill_color[1] + p->rt_forms[index].fill_brightness;
+        fill_color[2] = p->rt_forms[index].fill_color[2] + p->rt_forms[index].fill_brightness;
+      }
+      fill_color[3] = 0.0f;
+
+      _retouch_fill(layer, roi_layer, mask_scaled, &roi_mask_scaled, form_opacity, fill_color);
+    }
+    else
+      fprintf(stderr, "rt_process_forms: unknown algorithm %i\n", algo);
+
+    if(mask_display)
+      rt_copy_mask_to_alpha(layer, roi_layer, wt_p->ch, mask_scaled, &roi_mask_scaled, form_opacity);
   }
+    dt_pixelpipe_cache_free_align(mask);
+    dt_pixelpipe_cache_free_align(mask_scaled);
+  }
+  
+  return 0;
 }
 
-static void process_internal(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
-                             void *const ovoid, const dt_iop_roi_t *const roi_in,
-                             const dt_iop_roi_t *const roi_out, const int use_sse)
+__DT_CLONE_TARGETS__
+static int process_internal(struct dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe,
+                            const dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
+                            void *const ovoid, const dt_iop_roi_t *const roi_in,
+                            const dt_iop_roi_t *const roi_out, const int use_sse)
 {
+
   dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)piece->data;
   dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
 
   float *in_retouch = NULL;
+  int err = 0;
 
   dt_iop_roi_t roi_retouch = *roi_in;
   dt_iop_roi_t *roi_rt = &roi_retouch;
 
-  const int ch = piece->colors;
   retouch_user_data_t usr_data = { 0 };
   dwt_params_t *dwt_p = NULL;
 
@@ -4382,39 +3455,49 @@ static void process_internal(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_
 
   // we will do all the clone, heal, etc on the input image,
   // this way the source for one algorithm can be the destination from a previous one
-  in_retouch = dt_alloc_align(64, roi_rt->width * roi_rt->height * ch * sizeof(float));
-  if(in_retouch == NULL) goto cleanup;
+  in_retouch = dt_pixelpipe_cache_alloc_align_float_cache((size_t)4 * roi_rt->width * roi_rt->height, 0);
+  if(IS_NULL_PTR(in_retouch))
+  {
+    err = 1;
+    goto cleanup;
+  }
 
-  memcpy(in_retouch, ivoid, roi_rt->width * roi_rt->height * ch * sizeof(float));
+  dt_iop_image_copy_by_size(in_retouch, ivoid, roi_rt->width, roi_rt->height, 4);
 
   // user data passed from the decompose routine to the one that process each scale
   usr_data.self = self;
+  usr_data.pipe = pipe;
   usr_data.piece = piece;
   usr_data.roi = *roi_rt;
   usr_data.mask_display = 0;
   usr_data.suppress_mask = (g && g->suppress_mask && self->dev->gui_attached && (self == self->dev->gui_module)
-                            && (piece->pipe == self->dev->pipe));
+                            && (pipe == self->dev->pipe));
   usr_data.display_scale = p->curr_scale;
 
   // init the decompose routine
-  dwt_p = dt_dwt_init(in_retouch, roi_rt->width, roi_rt->height, ch, p->num_scales,
-                      (!display_wavelet_scale || piece->pipe->type != DT_DEV_PIXELPIPE_FULL) ? 0 : p->curr_scale,
+  dwt_p = dt_dwt_init(in_retouch, roi_rt->width, roi_rt->height, 4, p->num_scales,
+                      (!display_wavelet_scale || pipe->type != DT_DEV_PIXELPIPE_FULL) ? 0 : p->curr_scale,
                       p->merge_from_scale, &usr_data,
-                      roi_in->scale / piece->iscale, use_sse);
-  if(dwt_p == NULL) goto cleanup;
+                      roi_in->scale, use_sse);
+  if(IS_NULL_PTR(dwt_p))
+  {
+    err = 1;
+    goto cleanup;
+  }
 
   // check if this module should expose mask.
-  if(piece->pipe->type == DT_DEV_PIXELPIPE_FULL && g && g->mask_display && self->dev->gui_attached
-     && (self == self->dev->gui_module) && (piece->pipe == self->dev->pipe))
+  if(pipe->type == DT_DEV_PIXELPIPE_FULL && !IS_NULL_PTR(g)
+     && (g->mask_display || display_wavelet_scale) && self->dev->gui_attached
+     && (self == self->dev->gui_module) && (pipe == self->dev->pipe))
   {
-    for(size_t j = 0; j < roi_rt->width * roi_rt->height * ch; j += ch) in_retouch[j + 3] = 0.f;
+    for(size_t j = 0; j < (size_t)roi_rt->width * roi_rt->height * 4; j += 4) in_retouch[j + 3] = 0.f;
 
-    piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_MASK;
-    piece->pipe->bypass_blendif = 1;
+    ((dt_dev_pixelpipe_t *)pipe)->mask_display = g->mask_display ? DT_DEV_PIXELPIPE_DISPLAY_MASK : DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
+    ((dt_dev_pixelpipe_t *)pipe)->bypass_blendif = 1;
     usr_data.mask_display = 1;
   }
 
-  if(piece->pipe->type == DT_DEV_PIXELPIPE_FULL)
+  if(pipe->type == DT_DEV_PIXELPIPE_FULL)
   {
     // check if the image support this number of scales
     if(gui_active)
@@ -4430,85 +3513,78 @@ static void process_internal(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_
   }
 
   // decompose it
-  dwt_decompose(dwt_p, rt_process_forms);
+  if(dwt_decompose(dwt_p, rt_process_forms) != 0)
+  {
+    err = 1;
+    goto cleanup;
+  }
 
-  float levels[3] = { 0.f };
-  levels[0] = p->preview_levels[0];
-  levels[1] = p->preview_levels[1];
-  levels[2] = p->preview_levels[2];
+  dt_aligned_pixel_t levels = { p->preview_levels[0], p->preview_levels[1], p->preview_levels[2] };
 
   // process auto levels
-  if(g && piece->pipe->type == DT_DEV_PIXELPIPE_FULL)
+  if(!IS_NULL_PTR(g) && pipe->type == DT_DEV_PIXELPIPE_FULL)
   {
-    dt_pthread_mutex_lock(&g->lock);
+    dt_iop_gui_enter_critical_section(self);
     if(g->preview_auto_levels == 1 && !darktable.gui->reset)
     {
       g->preview_auto_levels = -1;
 
-      dt_pthread_mutex_unlock(&g->lock);
+      dt_iop_gui_leave_critical_section(self);
 
       levels[0] = levels[1] = levels[2] = 0;
-      rt_process_stats(self, piece, in_retouch, roi_rt->width, roi_rt->height, ch, levels, use_sse);
+      rt_process_stats(self, pipe, in_retouch, roi_rt->width, roi_rt->height, 4, levels);
       rt_clamp_minmax(levels, levels);
 
       for(int i = 0; i < 3; i++) g->preview_levels[i] = levels[i];
 
-      dt_pthread_mutex_lock(&g->lock);
-
+      dt_iop_gui_enter_critical_section(self);
       g->preview_auto_levels = 2;
-
-      dt_pthread_mutex_unlock(&g->lock);
     }
-    else
-    {
-      dt_pthread_mutex_unlock(&g->lock);
-    }
+    dt_iop_gui_leave_critical_section(self);
   }
 
   // if user wants to preview a detail scale adjust levels
   if(dwt_p->return_layer > 0 && dwt_p->return_layer < dwt_p->scales + 1)
   {
-    rt_adjust_levels(self, piece, in_retouch, roi_rt->width, roi_rt->height, ch, levels, use_sse);
+    rt_adjust_levels(self, pipe, in_retouch, roi_rt->width, roi_rt->height, 4, levels);
   }
 
   // copy alpha channel if needed
-  if((piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK) && g && !g->mask_display)
+  if((pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK) && !IS_NULL_PTR(g) && !g->mask_display)
   {
     dt_iop_alpha_copy(ivoid, in_retouch, roi_rt->width, roi_rt->height);
   }
 
   // return final image
-  rt_copy_in_to_out(in_retouch, roi_rt, ovoid, roi_out, ch, 0, 0);
+  rt_copy_in_to_out(in_retouch, roi_rt, ovoid, roi_out, 4, 0, 0);
 
 cleanup:
-  if(in_retouch) dt_free_align(in_retouch);
+  dt_pixelpipe_cache_free_align(in_retouch);
   if(dwt_p) dt_dwt_free(dwt_p);
+  return err;
 }
 
-void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
-             void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+int process(struct dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
+             void *const ovoid)
 {
-  process_internal(self, piece, ivoid, ovoid, roi_in, roi_out, 0);
+  const dt_iop_roi_t *const roi_in = &piece->roi_in;
+  const dt_iop_roi_t *const roi_out = &piece->roi_out;
+  return process_internal(self, pipe, piece, ivoid, ovoid, roi_in, roi_out, 0);
 }
 
-#if defined(__SSE__)
-void process_sse2(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
-                  void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+void distort_mask(struct dt_iop_module_t *self, const struct dt_dev_pixelpipe_t *pipe, struct dt_dev_pixelpipe_iop_t *piece,
+                  const float *const in, float *const out, const dt_iop_roi_t *const roi_in,
+                  const dt_iop_roi_t *const roi_out)
 {
-  process_internal(self, piece, ivoid, ovoid, roi_in, roi_out, 1);
-}
-#endif
-
-void distort_mask(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece, const float *const in,
-                  float *const out, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
+  (void)pipe;
   rt_copy_in_to_out(in, roi_in, out, roi_out, 1, 0, 0);
 }
 
 #ifdef HAVE_OPENCL
 
-cl_int rt_process_stats_cl(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const int devid, cl_mem dev_img,
-                           const int width, const int height, float levels[3])
+cl_int rt_process_stats_cl(struct dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe,
+                           const int devid, cl_mem dev_img, const int width, const int height,
+                           float levels[3])
 {
   cl_int err = CL_SUCCESS;
 
@@ -4516,11 +3592,11 @@ cl_int rt_process_stats_cl(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t 
 
   float *src_buffer = NULL;
 
-  src_buffer = dt_alloc_align(64, width * height * ch * sizeof(float));
-  if(src_buffer == NULL)
+  src_buffer = dt_pixelpipe_cache_alloc_align_float_cache((size_t)ch * width * height, 0);
+  if(IS_NULL_PTR(src_buffer))
   {
     fprintf(stderr, "dt_heal_cl: error allocating memory for healing\n");
-    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+    err = DT_OPENCL_SYSMEM_ALLOCATION;
     goto cleanup;
   }
 
@@ -4532,22 +3608,23 @@ cl_int rt_process_stats_cl(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t 
   }
 
   // just call the CPU version for now
-  rt_process_stats(self, piece, src_buffer, width, height, ch, levels, 1);
+  rt_process_stats(self, pipe, src_buffer, width, height, ch, levels);
 
-  err = dt_opencl_write_buffer_to_device(devid, src_buffer, dev_img, 0, width * height * ch * sizeof(float), TRUE);
+  err = dt_opencl_write_buffer_to_device(devid, src_buffer, dev_img, 0, sizeof(float) * ch * width * height, CL_TRUE);
   if(err != CL_SUCCESS)
   {
     goto cleanup;
   }
 
 cleanup:
-  if(src_buffer) dt_free_align(src_buffer);
+  dt_pixelpipe_cache_free_align(src_buffer);
 
   return err;
 }
 
-cl_int rt_adjust_levels_cl(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const int devid, cl_mem dev_img,
-                           const int width, const int height, const float levels[3])
+cl_int rt_adjust_levels_cl(struct dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe,
+                           const int devid, cl_mem dev_img, const int width, const int height,
+                           const float levels[3])
 {
   cl_int err = CL_SUCCESS;
 
@@ -4555,11 +3632,11 @@ cl_int rt_adjust_levels_cl(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t 
 
   float *src_buffer = NULL;
 
-  src_buffer = dt_alloc_align(64, width * height * ch * sizeof(float));
-  if(src_buffer == NULL)
+  src_buffer = dt_pixelpipe_cache_alloc_align_float_cache((size_t)ch * width * height, 0);
+  if(IS_NULL_PTR(src_buffer))
   {
     fprintf(stderr, "dt_heal_cl: error allocating memory for healing\n");
-    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+    err = DT_OPENCL_SYSMEM_ALLOCATION;
     goto cleanup;
   }
 
@@ -4571,16 +3648,16 @@ cl_int rt_adjust_levels_cl(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t 
   }
 
   // just call the CPU version for now
-  rt_adjust_levels(self, piece, src_buffer, width, height, ch, levels, 1);
+  rt_adjust_levels(self, pipe, src_buffer, width, height, ch, levels);
 
-  err = dt_opencl_write_buffer_to_device(devid, src_buffer, dev_img, 0, width * height * ch * sizeof(float), TRUE);
+  err = dt_opencl_write_buffer_to_device(devid, src_buffer, dev_img, 0, sizeof(float) * ch * width * height, CL_TRUE);
   if(err != CL_SUCCESS)
   {
     goto cleanup;
   }
 
 cleanup:
-  if(src_buffer) dt_free_align(src_buffer);
+  dt_pixelpipe_cache_free_align(src_buffer);
 
   return err;
 }
@@ -4598,11 +3675,11 @@ static cl_int rt_copy_in_to_out_cl(const int devid, cl_mem dev_in, const struct 
   cl_mem dev_roi_out = NULL;
 
   const size_t sizes[]
-      = { ROUNDUPWD(MIN(roi_out->width, roi_in->width)), ROUNDUPHT(MIN(roi_out->height, roi_in->height)), 1 };
+      = { ROUNDUPDWD(MIN(roi_out->width, roi_in->width), devid), ROUNDUPDHT(MIN(roi_out->height, roi_in->height), devid), 1 };
 
   dev_roi_in = dt_opencl_copy_host_to_device_constant(devid, sizeof(dt_iop_roi_t), (void *)roi_in);
   dev_roi_out = dt_opencl_copy_host_to_device_constant(devid, sizeof(dt_iop_roi_t), (void *)roi_out);
-  if(dev_roi_in == NULL || dev_roi_out == NULL)
+  if(IS_NULL_PTR(dev_roi_in) || IS_NULL_PTR(dev_roi_out))
   {
     fprintf(stderr, "rt_copy_in_to_out_cl error 1\n");
     err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
@@ -4623,8 +3700,8 @@ static cl_int rt_copy_in_to_out_cl(const int devid, cl_mem dev_in, const struct 
   }
 
 cleanup:
-  if(dev_roi_in) dt_opencl_release_mem_object(dev_roi_in);
-  if(dev_roi_out) dt_opencl_release_mem_object(dev_roi_out);
+  dt_opencl_release_mem_object(dev_roi_in);
+  dt_opencl_release_mem_object(dev_roi_out);
 
   return err;
 }
@@ -4637,14 +3714,14 @@ static cl_int rt_build_scaled_mask_cl(const int devid, float *const mask, dt_iop
   cl_int err = CL_SUCCESS;
 
   rt_build_scaled_mask(mask, roi_mask, mask_scaled, roi_mask_scaled, roi_in, dx, dy, algo);
-  if(*mask_scaled == NULL)
+  if(IS_NULL_PTR(*mask_scaled))
   {
     goto cleanup;
   }
 
   const cl_mem dev_mask_scaled
-      = dt_opencl_alloc_device_buffer(devid, roi_mask_scaled->width * roi_mask_scaled->height * sizeof(float));
-  if(dev_mask_scaled == NULL)
+      = dt_opencl_alloc_device_buffer(devid, sizeof(float) * roi_mask_scaled->width * roi_mask_scaled->height);
+  if(IS_NULL_PTR(dev_mask_scaled))
   {
     fprintf(stderr, "rt_build_scaled_mask_cl error 2\n");
     err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
@@ -4652,7 +3729,7 @@ static cl_int rt_build_scaled_mask_cl(const int devid, float *const mask, dt_iop
   }
 
   err = dt_opencl_write_buffer_to_device(devid, *mask_scaled, dev_mask_scaled, 0,
-                                         roi_mask_scaled->width * roi_mask_scaled->height * sizeof(float), TRUE);
+                                         sizeof(float) * roi_mask_scaled->width * roi_mask_scaled->height, CL_TRUE);
   if(err != CL_SUCCESS)
   {
     fprintf(stderr, "rt_build_scaled_mask_cl error 4\n");
@@ -4673,7 +3750,7 @@ static cl_int rt_copy_image_masked_cl(const int devid, cl_mem dev_src, cl_mem de
 {
   cl_int err = CL_SUCCESS;
 
-  const size_t sizes[] = { ROUNDUPWD(roi_mask_scaled->width), ROUNDUPHT(roi_mask_scaled->height), 1 };
+  const size_t sizes[] = { ROUNDUPDWD(roi_mask_scaled->width, devid), ROUNDUPDHT(roi_mask_scaled->height, devid), 1 };
 
   const cl_mem dev_roi_dest =
     dt_opencl_copy_host_to_device_constant(devid, sizeof(dt_iop_roi_t), (void *)roi_dest);
@@ -4681,7 +3758,7 @@ static cl_int rt_copy_image_masked_cl(const int devid, cl_mem dev_src, cl_mem de
   const cl_mem dev_roi_mask_scaled
       = dt_opencl_copy_host_to_device_constant(devid, sizeof(dt_iop_roi_t), (void *)roi_mask_scaled);
 
-  if(dev_roi_dest == NULL || dev_roi_mask_scaled == NULL)
+  if(IS_NULL_PTR(dev_roi_dest) || IS_NULL_PTR(dev_roi_mask_scaled))
   {
     err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
     goto cleanup;
@@ -4697,8 +3774,8 @@ static cl_int rt_copy_image_masked_cl(const int devid, cl_mem dev_src, cl_mem de
   if(err != CL_SUCCESS) goto cleanup;
 
 cleanup:
-  if(dev_roi_dest) dt_opencl_release_mem_object(dev_roi_dest);
-  if(dev_roi_mask_scaled) dt_opencl_release_mem_object(dev_roi_mask_scaled);
+  dt_opencl_release_mem_object(dev_roi_dest);
+  dt_opencl_release_mem_object(dev_roi_mask_scaled);
 
   return err;
 }
@@ -4711,12 +3788,12 @@ static cl_int rt_copy_mask_to_alpha_cl(const int devid, cl_mem dev_layer, dt_iop
 
   // fill it
   const int kernel = gd->kernel_retouch_copy_mask_to_alpha;
-  const size_t sizes[] = { ROUNDUPWD(roi_mask_scaled->width), ROUNDUPHT(roi_mask_scaled->height), 1 };
+  const size_t sizes[] = { ROUNDUPDWD(roi_mask_scaled->width, devid), ROUNDUPDHT(roi_mask_scaled->height, devid), 1 };
 
   const cl_mem  dev_roi_layer = dt_opencl_copy_host_to_device_constant(devid, sizeof(dt_iop_roi_t), (void *)roi_layer);
   const cl_mem dev_roi_mask_scaled
       = dt_opencl_copy_host_to_device_constant(devid, sizeof(dt_iop_roi_t), (void *)roi_mask_scaled);
-  if(dev_roi_layer == NULL || dev_roi_mask_scaled == NULL)
+  if(IS_NULL_PTR(dev_roi_layer) || IS_NULL_PTR(dev_roi_mask_scaled))
   {
     err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
     goto cleanup;
@@ -4738,9 +3815,9 @@ cleanup:
   return err;
 }
 
-static cl_int retouch_clone_cl(const int devid, cl_mem dev_layer, dt_iop_roi_t *const roi_layer,
-                               cl_mem dev_mask_scaled, dt_iop_roi_t *const roi_mask_scaled, const int dx,
-                               const int dy, const float opacity, dt_iop_retouch_global_data_t *gd)
+static cl_int _retouch_clone_cl(const int devid, cl_mem dev_layer, dt_iop_roi_t *const roi_layer,
+                                cl_mem dev_mask_scaled, dt_iop_roi_t *const roi_mask_scaled, const int dx,
+                                const int dy, const float opacity, dt_iop_retouch_global_data_t *gd)
 {
   cl_int err = CL_SUCCESS;
 
@@ -4748,8 +3825,8 @@ static cl_int retouch_clone_cl(const int devid, cl_mem dev_layer, dt_iop_roi_t *
 
   // alloc source temp image to avoid issues when areas self-intersects
   const cl_mem dev_src = dt_opencl_alloc_device_buffer(devid,
-                                          roi_mask_scaled->width * roi_mask_scaled->height * ch * sizeof(float));
-  if(dev_src == NULL)
+                                          sizeof(float) * ch * roi_mask_scaled->width * roi_mask_scaled->height);
+  if(IS_NULL_PTR(dev_src))
   {
     fprintf(stderr, "retouch_clone_cl error 2\n");
     err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
@@ -4775,25 +3852,25 @@ static cl_int retouch_clone_cl(const int devid, cl_mem dev_layer, dt_iop_roi_t *
   }
 
 cleanup:
-  if(dev_src) dt_opencl_release_mem_object(dev_src);
+  dt_opencl_release_mem_object(dev_src);
 
   return err;
 }
 
-static cl_int retouch_fill_cl(const int devid, cl_mem dev_layer, dt_iop_roi_t *const roi_layer,
-                              cl_mem dev_mask_scaled, dt_iop_roi_t *const roi_mask_scaled, const float opacity,
-                              float *color, dt_iop_retouch_global_data_t *gd)
+static cl_int _retouch_fill_cl(const int devid, cl_mem dev_layer, dt_iop_roi_t *const roi_layer,
+                               cl_mem dev_mask_scaled, dt_iop_roi_t *const roi_mask_scaled, const float opacity,
+                               float *color, dt_iop_retouch_global_data_t *gd)
 {
   cl_int err = CL_SUCCESS;
 
   // fill it
   const int kernel = gd->kernel_retouch_fill;
-  const size_t sizes[] = { ROUNDUPWD(roi_mask_scaled->width), ROUNDUPHT(roi_mask_scaled->height), 1 };
+  const size_t sizes[] = { ROUNDUPDWD(roi_mask_scaled->width, devid), ROUNDUPDHT(roi_mask_scaled->height, devid), 1 };
 
   const cl_mem dev_roi_layer = dt_opencl_copy_host_to_device_constant(devid, sizeof(dt_iop_roi_t), (void *)roi_layer);
   const cl_mem dev_roi_mask_scaled
       = dt_opencl_copy_host_to_device_constant(devid, sizeof(dt_iop_roi_t), (void *)roi_mask_scaled);
-  if(dev_roi_layer == NULL || dev_roi_mask_scaled == NULL)
+  if(IS_NULL_PTR(dev_roi_layer) || IS_NULL_PTR(dev_roi_mask_scaled))
   {
     err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
     goto cleanup;
@@ -4818,21 +3895,20 @@ cleanup:
   return err;
 }
 
-static cl_int retouch_blur_cl(const int devid, cl_mem dev_layer, dt_iop_roi_t *const roi_layer,
-                              cl_mem dev_mask_scaled, dt_iop_roi_t *const roi_mask_scaled, const float opacity,
-                              const int blur_type, const float blur_radius, dt_dev_pixelpipe_iop_t *piece,
-                              dt_iop_retouch_global_data_t *gd)
+static cl_int _retouch_blur_cl(const int devid, cl_mem dev_layer, dt_iop_roi_t *const roi_layer,
+                               cl_mem dev_mask_scaled, dt_iop_roi_t *const roi_mask_scaled, const float opacity,
+                               const int blur_type, const float blur_radius, dt_iop_retouch_global_data_t *gd)
 {
   cl_int err = CL_SUCCESS;
 
-  if(fabs(blur_radius) <= 0.1f) return err;
+  if(fabsf(blur_radius) <= 0.1f) return err;
 
-  const float sigma = blur_radius * roi_layer->scale / piece->iscale;
+  const float sigma = blur_radius * roi_layer->scale;
   const int ch = 4;
 
   const cl_mem dev_dest =
-    dt_opencl_alloc_device(devid, roi_mask_scaled->width, roi_mask_scaled->height, ch * sizeof(float));
-  if(dev_dest == NULL)
+    dt_opencl_alloc_device(devid, roi_mask_scaled->width, roi_mask_scaled->height, sizeof(float) * ch);
+  if(IS_NULL_PTR(dev_dest))
   {
     fprintf(stderr, "retouch_blur_cl error 2\n");
     err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
@@ -4842,7 +3918,7 @@ static cl_int retouch_blur_cl(const int devid, cl_mem dev_layer, dt_iop_roi_t *c
   if(blur_type == DT_IOP_RETOUCH_BLUR_BILATERAL)
   {
     const int kernel = gd->kernel_retouch_image_rgb2lab;
-    size_t sizes[] = { ROUNDUPWD(roi_layer->width), ROUNDUPHT(roi_layer->height), 1 };
+    size_t sizes[] = { ROUNDUPDWD(roi_layer->width, devid), ROUNDUPDHT(roi_layer->height, devid), 1 };
 
     dt_opencl_set_kernel_arg(devid, kernel, 0, sizeof(cl_mem), (void *)&dev_layer);
     dt_opencl_set_kernel_arg(devid, kernel, 1, sizeof(int), (void *)&(roi_layer->width));
@@ -4859,7 +3935,7 @@ static cl_int retouch_blur_cl(const int devid, cl_mem dev_layer, dt_iop_roi_t *c
     goto cleanup;
   }
 
-  if(blur_type == DT_IOP_RETOUCH_BLUR_GAUSSIAN && fabs(blur_radius) > 0.1f)
+  if(blur_type == DT_IOP_RETOUCH_BLUR_GAUSSIAN && fabsf(blur_radius) > 0.1f)
   {
     float Labmax[] = { INFINITY, INFINITY, INFINITY, INFINITY };
     float Labmin[] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
@@ -4873,7 +3949,7 @@ static cl_int retouch_blur_cl(const int devid, cl_mem dev_layer, dt_iop_roi_t *c
       if(err != CL_SUCCESS) goto cleanup;
     }
   }
-  else if(blur_type == DT_IOP_RETOUCH_BLUR_BILATERAL && fabs(blur_radius) > 0.1f)
+  else if(blur_type == DT_IOP_RETOUCH_BLUR_BILATERAL && fabsf(blur_radius) > 0.1f)
   {
     const float sigma_r = 100.0f; // does not depend on scale
     const float sigma_s = sigma;
@@ -4903,7 +3979,7 @@ static cl_int retouch_blur_cl(const int devid, cl_mem dev_layer, dt_iop_roi_t *c
   if(blur_type == DT_IOP_RETOUCH_BLUR_BILATERAL)
   {
     const int kernel = gd->kernel_retouch_image_lab2rgb;
-    const size_t sizes[] = { ROUNDUPWD(roi_layer->width), ROUNDUPHT(roi_layer->height), 1 };
+    const size_t sizes[] = { ROUNDUPDWD(roi_layer->width, devid), ROUNDUPDHT(roi_layer->height, devid), 1 };
 
     dt_opencl_set_kernel_arg(devid, kernel, 0, sizeof(cl_mem), (void *)&dev_layer);
     dt_opencl_set_kernel_arg(devid, kernel, 1, sizeof(int), (void *)&(roi_layer->width));
@@ -4913,14 +3989,14 @@ static cl_int retouch_blur_cl(const int devid, cl_mem dev_layer, dt_iop_roi_t *c
   }
 
 cleanup:
-  if(dev_dest) dt_opencl_release_mem_object(dev_dest);
+  dt_opencl_release_mem_object(dev_dest);
 
   return err;
 }
 
-static cl_int retouch_heal_cl(const int devid, cl_mem dev_layer, dt_iop_roi_t *const roi_layer, float *mask_scaled,
-                              cl_mem dev_mask_scaled, dt_iop_roi_t *const roi_mask_scaled, const int dx,
-                              const int dy, const float opacity, dt_iop_retouch_global_data_t *gd)
+static cl_int _retouch_heal_cl(const int devid, cl_mem dev_layer, dt_iop_roi_t *const roi_layer, float *mask_scaled,
+                               cl_mem dev_mask_scaled, dt_iop_roi_t *const roi_mask_scaled, const int dx,
+                               const int dy, const float opacity, dt_iop_retouch_global_data_t *gd, const int max_iter)
 {
   cl_int err = CL_SUCCESS;
 
@@ -4928,8 +4004,8 @@ static cl_int retouch_heal_cl(const int devid, cl_mem dev_layer, dt_iop_roi_t *c
 
   cl_mem dev_dest = NULL;
   cl_mem dev_src = dt_opencl_alloc_device_buffer(devid,
-                                          roi_mask_scaled->width * roi_mask_scaled->height * ch * sizeof(float));
-  if(dev_src == NULL)
+                                          sizeof(float) * ch * roi_mask_scaled->width * roi_mask_scaled->height);
+  if(IS_NULL_PTR(dev_src))
   {
     fprintf(stderr, "retouch_heal_cl: error allocating memory for healing\n");
     err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
@@ -4937,8 +4013,8 @@ static cl_int retouch_heal_cl(const int devid, cl_mem dev_layer, dt_iop_roi_t *c
   }
 
   dev_dest = dt_opencl_alloc_device_buffer(devid,
-                                           roi_mask_scaled->width * roi_mask_scaled->height * ch * sizeof(float));
-  if(dev_dest == NULL)
+                                           sizeof(float) * ch * roi_mask_scaled->width * roi_mask_scaled->height);
+  if(IS_NULL_PTR(dev_dest))
   {
     fprintf(stderr, "retouch_heal_cl: error allocating memory for healing\n");
     err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
@@ -4965,7 +4041,7 @@ static cl_int retouch_heal_cl(const int devid, cl_mem dev_layer, dt_iop_roi_t *c
   heal_params_cl_t *hp = dt_heal_init_cl(devid);
   if(hp)
   {
-    err = dt_heal_cl(hp, dev_src, dev_dest, mask_scaled, roi_mask_scaled->width, roi_mask_scaled->height);
+    err = dt_heal_cl(hp, dev_src, dev_dest, mask_scaled, roi_mask_scaled->width, roi_mask_scaled->height, max_iter);
     dt_heal_free_cl(hp);
 
     dt_opencl_release_mem_object(dev_src);
@@ -4984,8 +4060,8 @@ static cl_int retouch_heal_cl(const int devid, cl_mem dev_layer, dt_iop_roi_t *c
   }
 
 cleanup:
-  if(dev_src) dt_opencl_release_mem_object(dev_src);
-  if(dev_dest) dt_opencl_release_mem_object(dev_dest);
+  dt_opencl_release_mem_object(dev_src);
+  dt_opencl_release_mem_object(dev_dest);
 
   return err;
 }
@@ -4997,7 +4073,8 @@ static cl_int rt_process_forms_cl(cl_mem dev_layer, dwt_params_cl_t *const wt_p,
   int scale = scale1;
   retouch_user_data_t *usr_d = (retouch_user_data_t *)wt_p->user_data;
   dt_iop_module_t *self = usr_d->self;
-  dt_dev_pixelpipe_iop_t *piece = usr_d->piece;
+  const dt_dev_pixelpipe_t *pipe = usr_d->pipe;
+  const dt_dev_pixelpipe_iop_t *piece = usr_d->piece;
 
   // if preview a single scale, just process that scale and original image
   // unless merge is activated
@@ -5009,7 +4086,7 @@ static cl_int rt_process_forms_cl(cl_mem dev_layer, dwt_params_cl_t *const wt_p,
   dt_develop_blend_params_t *bp = (dt_develop_blend_params_t *)piece->blendop_data;
   dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)piece->data;
   dt_iop_retouch_global_data_t *gd = (dt_iop_retouch_global_data_t *)self->global_data;
-  const int devid = piece->pipe->devid;
+  const int devid = pipe->devid;
   dt_iop_roi_t *roi_layer = &usr_d->roi;
   const int mask_display = usr_d->mask_display && (scale == usr_d->display_scale);
 
@@ -5024,189 +4101,177 @@ static cl_int rt_process_forms_cl(cl_mem dev_layer, dwt_params_cl_t *const wt_p,
   // iterate through all forms
   if(!usr_d->suppress_mask)
   {
-    dt_masks_form_t *grp = dt_masks_get_from_id_ext(piece->pipe->forms, bp->mask_id);
-    if(grp && (grp->type & DT_MASKS_GROUP))
+    dt_masks_form_t *grp = dt_masks_get_from_id(self->dev, bp->mask_id);
+    if(IS_NULL_PTR(grp) || !(grp->type & DT_MASKS_GROUP)) return err;
+
+    for(const GList *forms = grp->points; forms && err == CL_SUCCESS; forms = g_list_next(forms))
     {
-      GList *forms = g_list_first(grp->points);
-      while(forms && err == CL_SUCCESS)
+      dt_masks_form_group_t *grpt = (dt_masks_form_group_t *)forms->data;
+      if(IS_NULL_PTR(grpt))
       {
-        dt_masks_point_group_t *grpt = (dt_masks_point_group_t *)forms->data;
-        if(grpt == NULL)
+        fprintf(stderr, "rt_process_forms: invalid form\n");
+        continue;
+      }
+      const int formid = grpt->formid;
+      const float form_opacity = grpt->opacity;
+      if(formid == 0)
+      {
+        fprintf(stderr, "rt_process_forms: form is null\n");
+        continue;
+      }
+      const int index = rt_get_index_from_formid(p, formid);
+      if(index == -1)
+      {
+        // FIXME: we get this error when user go back in history, so forms are the same but the array has changed
+        fprintf(stderr, "rt_process_forms: missing form=%i from array\n", formid);
+        continue;
+      }
+
+      // only process current scale
+      if(p->rt_forms[index].scale != scale)
+      {
+        continue;
+      }
+
+      // get the spot
+      dt_masks_form_t *form = dt_masks_get_from_id(self->dev, formid);
+      if(IS_NULL_PTR(form))
+      {
+        fprintf(stderr, "rt_process_forms: missing form=%i from masks\n", formid);
+        continue;
+      }
+
+      // if the form is outside the roi, we just skip it
+      if(!rt_masks_form_is_in_roi(self, pipe, piece, form, roi_layer, roi_layer))
+      {
+        continue;
+      }
+
+      // get the mask
+      float *mask = NULL;
+      dt_iop_roi_t roi_mask = { 0 };
+
+      dt_masks_get_mask(self, (dt_dev_pixelpipe_t *)pipe, piece, form, &mask, &roi_mask.width, &roi_mask.height,
+                        &roi_mask.x, &roi_mask.y);
+      if(IS_NULL_PTR(mask))
+      {
+        fprintf(stderr, "rt_process_forms: error retrieving mask\n");
+        continue;
+      }
+
+      float dx = 0.f, dy = 0.f;
+
+      // search the delta with the source
+      const dt_iop_retouch_algo_type_t algo = p->rt_forms[index].algorithm;
+      if(algo != DT_IOP_RETOUCH_BLUR && algo != DT_IOP_RETOUCH_FILL)
+      {
+        if(!rt_masks_get_delta_to_destination(self, (dt_dev_pixelpipe_t *)pipe, piece, roi_layer, form, &dx, &dy,
+                                              p->rt_forms[index].distort_mode))
         {
-          fprintf(stderr, "rt_process_forms: invalid form\n");
-          forms = g_list_next(forms);
+          dt_pixelpipe_cache_free_align(mask);
           continue;
         }
-        const int formid = grpt->formid;
-        const float form_opacity = grpt->opacity;
-        if(formid == 0)
+      }
+
+      // scale the mask
+      cl_mem dev_mask_scaled = NULL;
+      float *mask_scaled = NULL;
+      dt_iop_roi_t roi_mask_scaled = { 0 };
+
+      err = rt_build_scaled_mask_cl(devid, mask, &roi_mask, &mask_scaled, &dev_mask_scaled, &roi_mask_scaled,
+                                    roi_layer, dx, dy, algo);
+
+      // only heal needs mask scaled
+      if(algo != DT_IOP_RETOUCH_HEAL && !IS_NULL_PTR(mask_scaled))
+      {
+        dt_pixelpipe_cache_free_align(mask_scaled);
+        mask_scaled = NULL;
+      }
+
+      // we don't need the original mask anymore
+      if(mask)
+      {
+        dt_pixelpipe_cache_free_align(mask);
+        mask = NULL;
+      }
+
+      if(IS_NULL_PTR(mask_scaled) && algo == DT_IOP_RETOUCH_HEAL)
+      {
+        dt_opencl_release_mem_object(dev_mask_scaled);
+        dev_mask_scaled = NULL;
+        continue;
+      }
+
+      if((err == CL_SUCCESS)
+          && (dx != 0 || dy != 0 || algo == DT_IOP_RETOUCH_BLUR || algo == DT_IOP_RETOUCH_FILL)
+          && ((roi_mask_scaled.width > 2) && (roi_mask_scaled.height > 2)))
+      {
+        if(algo == DT_IOP_RETOUCH_CLONE)
         {
-          fprintf(stderr, "rt_process_forms: form is null\n");
-          forms = g_list_next(forms);
-          continue;
+          err = _retouch_clone_cl(devid, dev_layer, roi_layer, dev_mask_scaled, &roi_mask_scaled, dx, dy,
+                                  form_opacity, gd);
         }
-        const int index = rt_get_index_from_formid(p, formid);
-        if(index == -1)
+        else if(algo == DT_IOP_RETOUCH_HEAL)
         {
-          // FIXME: we get this error when user go back in history, so forms are the same but the array has changed
-          fprintf(stderr, "rt_process_forms: missing form=%i from array\n", formid);
-          forms = g_list_next(forms);
-          continue;
+          err = _retouch_heal_cl(devid, dev_layer, roi_layer, mask_scaled, dev_mask_scaled, &roi_mask_scaled, dx,
+                                  dy, form_opacity, gd, p->max_heal_iter);
         }
-
-        // only process current scale
-        if(p->rt_forms[index].scale != scale)
+        else if(algo == DT_IOP_RETOUCH_BLUR)
         {
-          forms = g_list_next(forms);
-          continue;
+          err = _retouch_blur_cl(devid, dev_layer, roi_layer, dev_mask_scaled, &roi_mask_scaled, form_opacity,
+                                  p->rt_forms[index].blur_type, p->rt_forms[index].blur_radius, gd);
         }
-
-        // get the spot
-        dt_masks_form_t *form = dt_masks_get_from_id_ext(piece->pipe->forms, formid);
-        if(form == NULL)
+        else if(algo == DT_IOP_RETOUCH_FILL)
         {
-          fprintf(stderr, "rt_process_forms: missing form=%i from masks\n", formid);
-          forms = g_list_next(forms);
-          continue;
-        }
+          // add a brightness to the color so it can be fine-adjusted by the user
+          dt_aligned_pixel_t fill_color;
 
-        // if the form is outside the roi, we just skip it
-        if(!rt_masks_form_is_in_roi(self, piece, form, roi_layer, roi_layer))
-        {
-          forms = g_list_next(forms);
-          continue;
-        }
-
-        // get the mask
-        float *mask = NULL;
-        dt_iop_roi_t roi_mask = { 0 };
-
-        dt_masks_get_mask(self, piece, form, &mask, &roi_mask.width, &roi_mask.height, &roi_mask.x, &roi_mask.y);
-        if(mask == NULL)
-        {
-          fprintf(stderr, "rt_process_forms: error retrieving mask\n");
-          forms = g_list_next(forms);
-          continue;
-        }
-
-        int dx = 0, dy = 0;
-
-        // search the delta with the source
-        const dt_iop_retouch_algo_type_t algo = p->rt_forms[index].algorithm;
-        if(algo != DT_IOP_RETOUCH_BLUR && algo != DT_IOP_RETOUCH_FILL)
-        {
-          if(!rt_masks_get_delta_to_destination(self, piece, roi_layer, form, &dx, &dy))
+          if(p->rt_forms[index].fill_mode == DT_IOP_RETOUCH_FILL_ERASE)
           {
-            forms = g_list_next(forms);
-            if(mask) free(mask);
-            continue;
-          }
-        }
-
-        // scale the mask
-        cl_mem dev_mask_scaled = NULL;
-        float *mask_scaled = NULL;
-        dt_iop_roi_t roi_mask_scaled = { 0 };
-
-        err = rt_build_scaled_mask_cl(devid, mask, &roi_mask, &mask_scaled, &dev_mask_scaled, &roi_mask_scaled,
-                                      roi_layer, dx, dy, algo);
-
-        // only heal needs mask scaled
-        if(algo != DT_IOP_RETOUCH_HEAL && mask_scaled != NULL)
-        {
-          free(mask_scaled);
-          mask_scaled = NULL;
-        }
-
-        // we don't need the original mask anymore
-        if(mask)
-        {
-          free(mask);
-          mask = NULL;
-        }
-
-        if(mask_scaled == NULL && algo == DT_IOP_RETOUCH_HEAL)
-        {
-          forms = g_list_next(forms);
-
-          if(dev_mask_scaled) dt_opencl_release_mem_object(dev_mask_scaled);
-          dev_mask_scaled = NULL;
-
-          continue;
-        }
-
-        if((err == CL_SUCCESS)
-           && (dx != 0 || dy != 0 || algo == DT_IOP_RETOUCH_BLUR || algo == DT_IOP_RETOUCH_FILL)
-           && ((roi_mask_scaled.width > 2) && (roi_mask_scaled.height > 2)))
-        {
-          if(algo == DT_IOP_RETOUCH_CLONE)
-          {
-            err = retouch_clone_cl(devid, dev_layer, roi_layer, dev_mask_scaled, &roi_mask_scaled, dx, dy,
-                                   form_opacity, gd);
-          }
-          else if(algo == DT_IOP_RETOUCH_HEAL)
-          {
-            err = retouch_heal_cl(devid, dev_layer, roi_layer, mask_scaled, dev_mask_scaled, &roi_mask_scaled, dx,
-                                  dy, form_opacity, gd);
-          }
-          else if(algo == DT_IOP_RETOUCH_BLUR)
-          {
-            err = retouch_blur_cl(devid, dev_layer, roi_layer, dev_mask_scaled, &roi_mask_scaled, form_opacity,
-                                  p->rt_forms[index].blur_type, p->rt_forms[index].blur_radius, piece, gd);
-          }
-          else if(algo == DT_IOP_RETOUCH_FILL)
-          {
-            // add a brightness to the color so it can be fine-adjusted by the user
-            float fill_color[3];
-
-            if(p->rt_forms[index].fill_mode == DT_IOP_RETOUCH_FILL_ERASE)
-            {
-              fill_color[0] = fill_color[1] = fill_color[2] = p->rt_forms[index].fill_brightness;
-            }
-            else
-            {
-              fill_color[0] = p->rt_forms[index].fill_color[0] + p->rt_forms[index].fill_brightness;
-              fill_color[1] = p->rt_forms[index].fill_color[1] + p->rt_forms[index].fill_brightness;
-              fill_color[2] = p->rt_forms[index].fill_color[2] + p->rt_forms[index].fill_brightness;
-            }
-
-            err = retouch_fill_cl(devid, dev_layer, roi_layer, dev_mask_scaled, &roi_mask_scaled, form_opacity,
-                                  fill_color, gd);
+            fill_color[0] = fill_color[1] = fill_color[2] = p->rt_forms[index].fill_brightness;
           }
           else
-            fprintf(stderr, "rt_process_forms: unknown algorithm %i\n", algo);
+          {
+            fill_color[0] = p->rt_forms[index].fill_color[0] + p->rt_forms[index].fill_brightness;
+            fill_color[1] = p->rt_forms[index].fill_color[1] + p->rt_forms[index].fill_brightness;
+            fill_color[2] = p->rt_forms[index].fill_color[2] + p->rt_forms[index].fill_brightness;
+          }
 
-          if(mask_display)
-            rt_copy_mask_to_alpha_cl(devid, dev_layer, roi_layer, dev_mask_scaled, &roi_mask_scaled, form_opacity,
-                                     gd);
+          err = _retouch_fill_cl(devid, dev_layer, roi_layer, dev_mask_scaled, &roi_mask_scaled, form_opacity,
+                                  fill_color, gd);
         }
+        else
+          fprintf(stderr, "rt_process_forms: unknown algorithm %i\n", algo);
 
-        if(mask) free(mask);
-        if(mask_scaled) free(mask_scaled);
-        if(dev_mask_scaled) dt_opencl_release_mem_object(dev_mask_scaled);
-
-        forms = g_list_next(forms);
+        if(mask_display)
+          rt_copy_mask_to_alpha_cl(devid, dev_layer, roi_layer, dev_mask_scaled, &roi_mask_scaled, form_opacity,
+                                    gd);
       }
+
+      dt_pixelpipe_cache_free_align(mask);
+      dt_pixelpipe_cache_free_align(mask_scaled);
+      dt_opencl_release_mem_object(dev_mask_scaled);
     }
   }
 
   return err;
 }
 
-int process_cl(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+int process_cl(struct dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out)
 {
+  const dt_iop_roi_t *const roi_in = &piece->roi_in;
+  const dt_iop_roi_t *const roi_out = &piece->roi_out;
   dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)piece->data;
   dt_iop_retouch_global_data_t *gd = (dt_iop_retouch_global_data_t *)self->global_data;
   dt_iop_retouch_gui_data_t *g = (dt_iop_retouch_gui_data_t *)self->gui_data;
 
   cl_int err = CL_SUCCESS;
-  const int devid = piece->pipe->devid;
+  const int devid = pipe->devid;
 
   dt_iop_roi_t roi_retouch = *roi_in;
   dt_iop_roi_t *roi_rt = &roi_retouch;
 
-  const int ch = piece->colors;
+  const int ch = piece->dsc_in.channels;
   retouch_user_data_t usr_data = { 0 };
   dwt_params_cl_t *dwt_p = NULL;
 
@@ -5215,10 +4280,10 @@ int process_cl(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_m
 
   // we will do all the clone, heal, etc on the input image,
   // this way the source for one algorithm can be the destination from a previous one
-  const cl_mem in_retouch = dt_opencl_alloc_device_buffer(devid, roi_rt->width * roi_rt->height * ch * sizeof(float));
-  if(in_retouch == NULL)
+  const cl_mem in_retouch = dt_opencl_alloc_device_buffer(devid, sizeof(float) * ch * roi_rt->width * roi_rt->height);
+  if(IS_NULL_PTR(in_retouch))
   {
-    fprintf(stderr, "process_internal: error allocating memory for wavelet decompose\n");
+    dt_print(DT_DEBUG_OPENCL, "[retouch process_cl] error allocating memory for wavelet decompose on device %d\n", devid);
     err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
     goto cleanup;
   }
@@ -5233,31 +4298,33 @@ int process_cl(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_m
 
   // user data passed from the decompose routine to the one that process each scale
   usr_data.self = self;
+  usr_data.pipe = pipe;
   usr_data.piece = piece;
   usr_data.roi = *roi_rt;
   usr_data.mask_display = 0;
   usr_data.suppress_mask = (g && g->suppress_mask && self->dev->gui_attached && (self == self->dev->gui_module)
-                            && (piece->pipe == self->dev->pipe));
+                            && (pipe == self->dev->pipe));
   usr_data.display_scale = p->curr_scale;
 
   // init the decompose routine
   dwt_p = dt_dwt_init_cl(devid, in_retouch, roi_rt->width, roi_rt->height, p->num_scales,
-                         (!display_wavelet_scale || piece->pipe->type != DT_DEV_PIXELPIPE_FULL) ? 0 : p->curr_scale,
+                         (!display_wavelet_scale
+                          || pipe->type != DT_DEV_PIXELPIPE_FULL) ? 0 : p->curr_scale,
                          p->merge_from_scale, &usr_data,
-                         roi_in->scale / piece->iscale);
-  if(dwt_p == NULL)
+                         roi_in->scale);
+  if(IS_NULL_PTR(dwt_p))
   {
-    fprintf(stderr, "process_internal: error initializing wavelet decompose\n");
+    dt_print(DT_DEBUG_OPENCL, "[retouch process_cl] error initializing wavelet decompose on device %d\n", devid);
     err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
     goto cleanup;
   }
 
   // check if this module should expose mask.
-  if(piece->pipe->type == DT_DEV_PIXELPIPE_FULL && g && g->mask_display && self->dev->gui_attached
-     && (self == self->dev->gui_module) && (piece->pipe == self->dev->pipe))
+  if(pipe->type == DT_DEV_PIXELPIPE_FULL && g && g->mask_display && self->dev->gui_attached
+     && (self == self->dev->gui_module) && (pipe == self->dev->pipe))
   {
     const int kernel = gd->kernel_retouch_clear_alpha;
-    const size_t sizes[] = { ROUNDUPWD(roi_rt->width), ROUNDUPHT(roi_rt->height), 1 };
+    const size_t sizes[] = { ROUNDUPDWD(roi_rt->width, devid), ROUNDUPDHT(roi_rt->height, devid), 1 };
 
     dt_opencl_set_kernel_arg(devid, kernel, 0, sizeof(cl_mem), (void *)&in_retouch);
     dt_opencl_set_kernel_arg(devid, kernel, 1, sizeof(int), (void *)&(roi_rt->width));
@@ -5265,12 +4332,12 @@ int process_cl(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_m
     err = dt_opencl_enqueue_kernel_2d(devid, kernel, sizes);
     if(err != CL_SUCCESS) goto cleanup;
 
-    piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_MASK;
-    piece->pipe->bypass_blendif = 1;
+    ((dt_dev_pixelpipe_t *)pipe)->mask_display = DT_DEV_PIXELPIPE_DISPLAY_MASK;
+    ((dt_dev_pixelpipe_t *)pipe)->bypass_blendif = 1;
     usr_data.mask_display = 1;
   }
 
-  if(piece->pipe->type == DT_DEV_PIXELPIPE_FULL)
+  if(pipe->type == DT_DEV_PIXELPIPE_FULL)
   {
     // check if the image support this number of scales
     if(gui_active)
@@ -5289,53 +4356,44 @@ int process_cl(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_m
   err = dwt_decompose_cl(dwt_p, rt_process_forms_cl);
   if(err != CL_SUCCESS) goto cleanup;
 
-  float levels[3] = { 0.f };
-  levels[0] = p->preview_levels[0];
-  levels[1] = p->preview_levels[1];
-  levels[2] = p->preview_levels[2];
+  dt_aligned_pixel_t levels = { p->preview_levels[0], p->preview_levels[1], p->preview_levels[2] };
 
   // process auto levels
-  if(g && piece->pipe->type == DT_DEV_PIXELPIPE_FULL)
+  if(g && pipe->type == DT_DEV_PIXELPIPE_FULL)
   {
-    dt_pthread_mutex_lock(&g->lock);
+    dt_iop_gui_enter_critical_section(self);
     if(g->preview_auto_levels == 1 && !darktable.gui->reset)
     {
       g->preview_auto_levels = -1;
 
-      dt_pthread_mutex_unlock(&g->lock);
+      dt_iop_gui_leave_critical_section(self);
 
       levels[0] = levels[1] = levels[2] = 0;
-      err = rt_process_stats_cl(self, piece, devid, in_retouch, roi_rt->width, roi_rt->height, levels);
+      err = rt_process_stats_cl(self, pipe, devid, in_retouch, roi_rt->width, roi_rt->height, levels);
       if(err != CL_SUCCESS) goto cleanup;
 
       rt_clamp_minmax(levels, levels);
 
       for(int i = 0; i < 3; i++) g->preview_levels[i] = levels[i];
 
-      dt_pthread_mutex_lock(&g->lock);
-
+      dt_iop_gui_enter_critical_section(self);
       g->preview_auto_levels = 2;
-
-      dt_pthread_mutex_unlock(&g->lock);
     }
-    else
-    {
-      dt_pthread_mutex_unlock(&g->lock);
-    }
+    dt_iop_gui_leave_critical_section(self);
   }
 
   // if user wants to preview a detail scale adjust levels
   if(dwt_p->return_layer > 0 && dwt_p->return_layer < dwt_p->scales + 1)
   {
-    err = rt_adjust_levels_cl(self, piece, devid, in_retouch, roi_rt->width, roi_rt->height, levels);
+    err = rt_adjust_levels_cl(self, pipe, devid, in_retouch, roi_rt->width, roi_rt->height, levels);
     if(err != CL_SUCCESS) goto cleanup;
   }
 
   // copy alpha channel if needed
-  if((piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK) && g && !g->mask_display)
+  if((pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK) && g && !g->mask_display)
   {
     const int kernel = gd->kernel_retouch_copy_alpha;
-    const size_t sizes[] = { ROUNDUPWD(roi_rt->width), ROUNDUPHT(roi_rt->height), 1 };
+    const size_t sizes[] = { ROUNDUPDWD(roi_rt->width, devid), ROUNDUPDHT(roi_rt->height, devid), 1 };
 
     dt_opencl_set_kernel_arg(devid, kernel, 0, sizeof(cl_mem), (void *)&dev_in);
     dt_opencl_set_kernel_arg(devid, kernel, 1, sizeof(cl_mem), (void *)&in_retouch);
@@ -5352,7 +4410,7 @@ int process_cl(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_m
 cleanup:
   if(dwt_p) dt_dwt_free_cl(dwt_p);
 
-  if(in_retouch) dt_opencl_release_mem_object(in_retouch);
+  dt_opencl_release_mem_object(in_retouch);
 
   if(err != CL_SUCCESS) dt_print(DT_DEBUG_OPENCL, "[opencl_retouch] couldn't enqueue kernel! %d\n", err);
 
@@ -5360,6 +4418,84 @@ cleanup:
 }
 #endif
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+/** masks menu */
+
+static void rt_menu_select_algorithm_callback(GtkWidget *widget, gpointer user_data)
+{
+  dt_iop_module_t *self = (dt_iop_module_t *)user_data;
+  dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
+
+  const int formid = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "formid"));
+  const int algo = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "algo"));
+  const int index = rt_get_index_from_formid(p, formid);
+  if(index < 0) return;
+  if(algo < DT_IOP_RETOUCH_CLONE || algo > DT_IOP_RETOUCH_FILL) return;
+  if(p->rt_forms[index].algorithm == algo) return;
+  dt_masks_form_t *form = dt_masks_get_from_id(self->dev, formid);
+  if(IS_NULL_PTR(form)) return;
+
+  // Apply the new algorithm to the form
+  p->rt_forms[index].algorithm = algo;
+
+  // Switch the clone type of the form
+  dt_masks_type_t masks_type = form->type;
+  if(algo == DT_IOP_RETOUCH_CLONE || algo == DT_IOP_RETOUCH_HEAL)
+  {
+    masks_type |= DT_MASKS_CLONE;
+    masks_type &= ~DT_MASKS_NON_CLONE;
+  }
+  else
+  {
+    masks_type &= ~DT_MASKS_CLONE;
+    masks_type |= DT_MASKS_NON_CLONE;
+  }
+  form->type = masks_type;
+
+  // Update GUI
+  rt_shape_selection_changed(self);
+
+  //dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
+}
+
+int populate_masks_context_menu(struct dt_iop_module_t *self, GtkWidget *menu, const int formid,const float pzx, const float pzy)
+{
+  dt_iop_retouch_params_t *p = (dt_iop_retouch_params_t *)self->params;
+  const int index = rt_get_index_from_formid(p, formid);
+  if(index == -1)
+  {
+    fprintf(stderr, "populate_masks_context_menu: missing form=%i from array\n", formid);
+    return FALSE;
+  }
+
+  GtkWidget *menu_item = ctx_gtk_menu_item_new_with_markup(_("Retouch correction"), menu, NULL, NULL);
+  GtkWidget *sub_menu = gtk_menu_new();
+  gtk_menu_item_set_submenu(GTK_MENU_ITEM(menu_item), sub_menu);
+
+  static const struct
+  {
+    dt_iop_retouch_algo_type_t algo;
+    const char *name;
+  } algo_entries[] = {{ DT_IOP_RETOUCH_CLONE, N_("Clone") },
+                      { DT_IOP_RETOUCH_HEAL, N_("Heal") },
+                      { DT_IOP_RETOUCH_BLUR, N_("Blur") },
+                      { DT_IOP_RETOUCH_FILL, N_("Fill") },};
+
+  for(size_t i = 0; i < G_N_ELEMENTS(algo_entries); i++)
+  {
+    const gboolean is_selected = (p->rt_forms[index].algorithm == algo_entries[i].algo);
+    const char *const label = _(algo_entries[i].name);
+    GtkWidget *algo_item = ctx_gtk_check_menu_item_new_with_markup(label, sub_menu,
+                                                          is_selected ? NULL : rt_menu_select_algorithm_callback, self,
+                                                          is_selected, FALSE);
+
+    g_object_set_data(G_OBJECT(algo_item), "formid", GINT_TO_POINTER(formid));
+    g_object_set_data(G_OBJECT(algo_item), "algo", GINT_TO_POINTER(algo_entries[i].algo));
+  }
+
+  return TRUE;
+}
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
-// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-space on;
+// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

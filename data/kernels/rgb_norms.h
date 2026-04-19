@@ -1,17 +1,20 @@
 /*
  *    This file is part of darktable,
- *    copyright (c) 2019 philippe weyland
- *
+ *    Copyright (C) 2019 Aurélien PIERRE.
+ *    Copyright (C) 2019 Philippe Weyland.
+ *    Copyright (C) 2020 Pascal Obry.
+ *    Copyright (C) 2021 David Koller.
+ *    
  *    darktable is free software: you can redistribute it and/or modify
  *    it under the terms of the GNU General Public License as published by
  *    the Free Software Foundation, either version 3 of the License, or
  *    (at your option) any later version.
- *
+ *    
  *    darktable is distributed in the hope that it will be useful,
  *    but WITHOUT ANY WARRANTY; without even the implied warranty of
  *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  *    GNU General Public License for more details.
- *
+ *    
  *    You should have received a copy of the GNU General Public License
  *    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
  */
@@ -27,13 +30,13 @@
    DT_RGB_NORM_POWER = 6
  } dt_iop_rgb_norms_t;
 
-float
+static inline float
 dt_rgb_norm(const float4 in, const int norm, const int work_profile,
-  global const dt_colorspaces_iccprofile_info_cl_t *profile_info, read_only image2d_t lut)
+  constant dt_colorspaces_iccprofile_info_cl_t *profile_info, read_only image2d_t lut)
 {
   if (norm == DT_RGB_NORM_LUMINANCE)
   {
-    return (work_profile == 0) ? dt_camera_rgb_luminance(in): get_rgb_matrix_luminance(in, profile_info, lut);
+    return (work_profile == 0) ? dt_camera_rgb_luminance(in): get_rgb_matrix_luminance(in, profile_info, profile_info->matrix_in, lut);
   }
   else if (norm == DT_RGB_NORM_MAX)
   {

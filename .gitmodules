@@ -2,3 +2,16 @@
 	path = src/external/rawspeed
 	url = https://github.com/darktable-org/rawspeed.git
 	branch = develop
+[submodule "src/external/OpenCL"]
+	path = src/external/OpenCL
+	url = https://github.com/KhronosGroup/OpenCL-Headers.git
+[submodule "src/external/whereami"]
+	path = src/external/whereami
+	url = https://github.com/gpakosz/whereami
+[submodule "src/external/LibRaw"]
+	path = src/external/LibRaw
+	url = https://github.com/LibRaw/LibRaw.git
+	branch = master
+[submodule "doc/doxygen-awesome-css"]
+	path = doc/doxygen-awesome-css
+	url = https://github.com/jothepro/doxygen-awesome-css.git

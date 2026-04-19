@@ -1,18 +1,51 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2010 johannes hanika.
-    copyright (c) 2011--2017 tobias ellinghaus.
-
+    Copyright (C) 2010 Alex Chateau.
+    Copyright (C) 2010-2011 Henrik Andersson.
+    Copyright (C) 2010-2013, 2016-2017 johannes hanika.
+    Copyright (C) 2010 José Carlos García Sogo.
+    Copyright (C) 2010, 2012-2014 Pascal de Bruijn.
+    Copyright (C) 2011 Antony Dovgal.
+    Copyright (C) 2011 Bruce Guenter.
+    Copyright (C) 2011 Robert Bieber.
+    Copyright (C) 2011-2018 Tobias Ellinghaus.
+    Copyright (C) 2011, 2013-2014 Ulrich Pegelow.
+    Copyright (C) 2012 Christian Tellefsen.
+    Copyright (C) 2012 Jérémy Rosen.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2014-2016 Pedro Côrte-Real.
+    Copyright (C) 2014-2016 Roman Lebedev.
+    Copyright (C) 2015 parafin.
+    Copyright (C) 2016 Peter Budai.
+    Copyright (C) 2018-2019 Edgardo Hoszowski.
+    Copyright (C) 2019 Andreas Schneider.
+    Copyright (C) 2019-2020 Heiko Bauke.
+    Copyright (C) 2019 jakubfi.
+    Copyright (C) 2019 luzpaz.
+    Copyright (C) 2019 Matthias Vogelgesang.
+    Copyright (C) 2019-2022 Pascal Obry.
+    Copyright (C) 2019 Philippe Weyland.
+    Copyright (C) 2020 a.
+    Copyright (C) 2020, 2022-2026 Aurélien PIERRE.
+    Copyright (C) 2020 Dan Torop.
+    Copyright (C) 2020 Hubert Kowalski.
+    Copyright (C) 2020-2021 Miloš Komarčević.
+    Copyright (C) 2020-2021 Ralf Brown.
+    Copyright (C) 2021 Sakari Kapanen.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2023 Alynx Zhou.
+    Copyright (C) 2023 Luca Zulberti.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -21,17 +54,38 @@
 #include "common/colormatrices.c"
 #include "common/darktable.h"
 #include "common/debug.h"
+#include "common/image_cache.h"
 #include "common/file_location.h"
+#include "common/math.h"
+#include "common/matrices.h"
 #include "common/srgb_tone_curve_values.h"
+#include "common/utility.h"
 #include "control/conf.h"
 #include "control/control.h"
 #include "develop/imageop.h"
-#include "external/adobe_coeff.c"
 
 #include <strings.h>
 
 #ifdef USE_COLORDGTK
 #include "colord-gtk.h"
+#endif
+
+#ifdef _WIN32
+#include <dwmapi.h>
+#include <gdk/gdkwin32.h>
+#endif
+
+#ifdef HAVE_OPENJPEG
+#include "common/imageio_j2k.h"
+#endif
+#include "common/imageio_jpeg.h"
+#include "common/imageio_png.h"
+#include "common/imageio_tiff.h"
+#ifdef HAVE_LIBAVIF
+#include "common/imageio_avif.h"
+#endif
+#ifdef HAVE_LIBHEIF
+#include "common/imageio_heif.h"
 #endif
 
 #if 0
@@ -40,28 +94,67 @@
 #include <CoreServices/CoreServices.h>
 #endif
 
+static dt_colorspaces_color_profile_t *_create_profile(dt_colorspaces_color_profile_type_t type,
+                                                       cmsHPROFILE profile, const char *name, int in_pos,
+                                                       int out_pos, int display_pos, int category_pos,
+                                                       int work_pos);
+
 static const cmsCIEXYZ d65 = {0.95045471, 1.00000000, 1.08905029};
-static const cmsCIEXYZTRIPLE rec709_primaries_pre_quantized = {
-  {0.43603516, 0.22248840, 0.01391602},
-  {0.38511658, 0.71690369, 0.09706116},
-  {0.14305115, 0.06060791, 0.71392822}
-};
-static const cmsCIEXYZTRIPLE rec2020_primaries_prequantized = {
-  {0.67349243, 0.27903748, -0.00193787},
-  {0.16566467, 0.67535400, 0.02998352},
-  {0.12504578, 0.04560852, 0.79685974}
-};
-static const cmsCIEXYZTRIPLE prophoto_primaries_prequantized = {
-  {0.7976749f, 0.1351917f, 0.0313534f},
-  {0.2880402f, 0.7118741f, 0.0000857f},
-  {0.0000000f, 0.0000000f, 0.8252100f}
+
+//D65 (sRGB, AdobeRGB, Rec2020)
+static const cmsCIExyY D65xyY = {0.312700492, 0.329000939, 1.0};
+
+//D60
+//static const cmsCIExyY d60 = {0.32168, 0.33767, 1.0};
+
+//D50 (ProPhoto RGB)
+static const cmsCIExyY D50xyY = {0.3457, 0.3585, 1.0};
+
+// D65:
+static const cmsCIExyYTRIPLE sRGB_Primaries = {
+  {0.6400, 0.3300, 1.0}, // red
+  {0.3000, 0.6000, 1.0}, // green
+  {0.1500, 0.0600, 1.0}  // blue
 };
 
-static const cmsCIEXYZTRIPLE adobe_primaries_prequantized = {
-  {0.60974121, 0.31111145, 0.01947021},
-  {0.20527649, 0.62567139, 0.06086731},
-  {0.14918518, 0.06321716, 0.74456787}
+// D65:
+static const cmsCIExyYTRIPLE Rec2020_Primaries = {
+  {0.7080, 0.2920, 1.0}, // red
+  {0.1700, 0.7970, 1.0}, // green
+  {0.1310, 0.0460, 1.0}  // blue
 };
+
+// D65:
+static const cmsCIExyYTRIPLE Rec709_Primaries = {
+  {0.6400, 0.3300, 1.0}, // red
+  {0.3000, 0.6000, 1.0}, // green
+  {0.1500, 0.0600, 1.0}  // blue
+};
+
+// D65:
+static const cmsCIExyYTRIPLE Adobe_Primaries = {
+  {0.6400, 0.3300, 1.0}, // red
+  {0.2100, 0.7100, 1.0}, // green
+  {0.1500, 0.0600, 1.0}  // blue
+};
+
+// D65:
+static const cmsCIExyYTRIPLE P3_Primaries = {
+  {0.680, 0.320, 1.0}, // red
+  {0.265, 0.690, 1.0}, // green
+  {0.150, 0.060, 1.0}  // blue
+};
+
+// https://en.wikipedia.org/wiki/ProPhoto_RGB_color_space
+// D50:
+static const cmsCIExyYTRIPLE ProPhoto_Primaries = {
+  /*       x,        y,       Y */
+  { 0.734699, 0.265301, 1.0000 }, /* red   */
+  { 0.159597, 0.840403, 1.0000 }, /* green */
+  { 0.036598, 0.000105, 1.0000 }, /* blue  */
+};
+
+cmsCIEXYZTRIPLE Rec709_Primaries_Prequantized;
 
 #define generate_mat3inv_body(c_type, A, B)                                                                  \
   int mat3inv_##c_type(c_type *const dst, const c_type *const src)                                           \
@@ -106,48 +199,35 @@ generate_mat3inv_body(double, A, B)
 #undef generate_mat3inv_body
 
 
-static void mat3mulv(float *dst, const float *const mat, const float *const v)
-{
-  for(int k = 0; k < 3; k++)
-  {
-    float x = 0.0f;
-    for(int i = 0; i < 3; i++) x += mat[3 * k + i] * v[i];
-    dst[k] = x;
-  }
-}
-
-static void mat3mul(float *dst, const float *const m1, const float *const m2)
-{
-  for(int k = 0; k < 3; k++)
-  {
-    for(int i = 0; i < 3; i++)
-    {
-      float x = 0.0f;
-      for(int j = 0; j < 3; j++) x += m1[3 * k + j] * m2[3 * j + i];
-      dst[3 * k + i] = x;
-    }
-  }
-}
-
 static const dt_colorspaces_color_profile_t *_get_profile(dt_colorspaces_t *self,
                                                           dt_colorspaces_color_profile_type_t type,
                                                           const char *filename,
                                                           dt_colorspaces_profile_direction_t direction);
 
-static int dt_colorspaces_get_matrix_from_profile(cmsHPROFILE prof, float *matrix, float *lutr, float *lutg,
-                                                  float *lutb, const int lutsize, const int input,
-                                                  const int intent)
+__DT_CLONE_TARGETS__
+static int dt_colorspaces_get_matrix_from_profile(cmsHPROFILE prof, dt_colormatrix_t matrix, float *lutr, float *lutg,
+                                                  float *lutb, const int lutsize, const int input)
 {
   // create an OpenCL processable matrix + tone curves from an cmsHPROFILE:
+  // NOTE: may be invoked with matrix and LUT pointers set to null to find
+  // out if the profile can be created at all.
 
   // check this first:
-  if(!prof || !cmsIsMatrixShaper(prof)) return 1;
+  if(IS_NULL_PTR(prof) || !cmsIsMatrixShaper(prof)) return 1;
 
-  // if this profile contains LUT, it might also contain swapped matrix,
-  // so the only right way to handle it is to let LCMS apply it.
+  // there are some profiles that contain both a color LUT for some specific
+  // intent and a generic matrix. in some cases the matrix might be
+  // deliberately wrong with swapped blue and red channels in order to easily
+  // detect if a color managed software is applying the LUT or the matrix.
+  // thus, if this profile contains LUT for any intent, it might also contain
+  // swapped matrix, so the only right way to handle it is to let LCMS apply it.
   const int UsedDirection = input ? LCMS_USED_AS_INPUT : LCMS_USED_AS_OUTPUT;
 
-  if(cmsIsCLUT(prof, intent, UsedDirection)) return 1;
+  if(cmsIsCLUT(prof, INTENT_PERCEPTUAL, UsedDirection)
+     || cmsIsCLUT(prof, INTENT_RELATIVE_COLORIMETRIC, UsedDirection)
+     || cmsIsCLUT(prof, INTENT_ABSOLUTE_COLORIMETRIC, UsedDirection)
+     || cmsIsCLUT(prof, INTENT_SATURATION, UsedDirection))
+    return 1;
 
   cmsToneCurve *red_curve = cmsReadTag(prof, cmsSigRedTRCTag);
   cmsToneCurve *green_curve = cmsReadTag(prof, cmsSigGreenTRCTag);
@@ -157,25 +237,21 @@ static int dt_colorspaces_get_matrix_from_profile(cmsHPROFILE prof, float *matri
   cmsCIEXYZ *green_color = cmsReadTag(prof, cmsSigGreenColorantTag);
   cmsCIEXYZ *blue_color = cmsReadTag(prof, cmsSigBlueColorantTag);
 
-  if(!red_curve || !green_curve || !blue_curve || !red_color || !green_color || !blue_color) return 2;
+  if(IS_NULL_PTR(red_curve) || IS_NULL_PTR(green_curve) || IS_NULL_PTR(blue_curve) || IS_NULL_PTR(red_color) || IS_NULL_PTR(green_color) || IS_NULL_PTR(blue_color)) return 2;
 
-  matrix[0] = red_color->X;
-  matrix[1] = green_color->X;
-  matrix[2] = blue_color->X;
-  matrix[3] = red_color->Y;
-  matrix[4] = green_color->Y;
-  matrix[5] = blue_color->Y;
-  matrix[6] = red_color->Z;
-  matrix[7] = green_color->Z;
-  matrix[8] = blue_color->Z;
+  dt_colormatrix_t matrix_tmp = { { red_color->X, green_color->X, blue_color->X },
+                                  { red_color->Y, green_color->Y, blue_color->Y },
+                                  { red_color->Z, green_color->Z,  blue_color->Z } };
 
   // some camera ICC profiles claim to have color locations for red, green and blue base colors defined,
   // but in fact these are all set to zero. we catch this case here.
   float sum = 0.0f;
-  for(int k = 0; k < 9; k++) sum += matrix[k];
+  for(int k1 = 0; k1 < 3; k1++)
+    for(int k2 = 0; k2 < 3; k2++)
+      sum += matrix_tmp[k1][k2];
   if(sum == 0.0f) return 3;
 
-  if(input)
+  if(input && lutr && lutg && lutb)
   {
     // mark as linear, if they are:
     if(cmsIsToneCurveLinear(red_curve))
@@ -194,50 +270,60 @@ static int dt_colorspaces_get_matrix_from_profile(cmsHPROFILE prof, float *matri
   else
   {
     // invert profile->XYZ matrix for output profiles
-    float tmp[9];
-    memcpy(tmp, matrix, sizeof(float) * 9);
-    if(mat3inv(matrix, tmp)) return 3;
+    dt_colormatrix_t tmp;
+    memcpy(tmp, matrix_tmp, sizeof(dt_colormatrix_t));
+    if(mat3SSEinv(matrix_tmp, tmp))
+      return 3;
     // also need to reverse gamma, to apply reverse before matrix multiplication:
     cmsToneCurve *rev_red = cmsReverseToneCurveEx(0x8000, red_curve);
     cmsToneCurve *rev_green = cmsReverseToneCurveEx(0x8000, green_curve);
     cmsToneCurve *rev_blue = cmsReverseToneCurveEx(0x8000, blue_curve);
-    if(!rev_red || !rev_green || !rev_blue)
+    if(IS_NULL_PTR(rev_red) || IS_NULL_PTR(rev_green) || IS_NULL_PTR(rev_blue))
     {
       cmsFreeToneCurve(rev_red);
       cmsFreeToneCurve(rev_green);
       cmsFreeToneCurve(rev_blue);
       return 4;
     }
-    // pass on tonecurves, in case lutsize > 0:
-    if(cmsIsToneCurveLinear(red_curve))
-      lutr[0] = -1.0f;
-    else
-      for(int k = 0; k < lutsize; k++) lutr[k] = cmsEvalToneCurveFloat(rev_red, k / (lutsize - 1.0f));
-    if(cmsIsToneCurveLinear(green_curve))
-      lutg[0] = -1.0f;
-    else
-      for(int k = 0; k < lutsize; k++) lutg[k] = cmsEvalToneCurveFloat(rev_green, k / (lutsize - 1.0f));
-    if(cmsIsToneCurveLinear(blue_curve))
-      lutb[0] = -1.0f;
-    else
-      for(int k = 0; k < lutsize; k++) lutb[k] = cmsEvalToneCurveFloat(rev_blue, k / (lutsize - 1.0f));
+
+    if(lutr && lutg && lutb)
+    {
+      // pass on tonecurves, in case lutsize > 0:
+      if(cmsIsToneCurveLinear(red_curve))
+        lutr[0] = -1.0f;
+      else
+        for(int k = 0; k < lutsize; k++) lutr[k] = cmsEvalToneCurveFloat(rev_red, k / (lutsize - 1.0f));
+      if(cmsIsToneCurveLinear(green_curve))
+        lutg[0] = -1.0f;
+      else
+        for(int k = 0; k < lutsize; k++) lutg[k] = cmsEvalToneCurveFloat(rev_green, k / (lutsize - 1.0f));
+      if(cmsIsToneCurveLinear(blue_curve))
+        lutb[0] = -1.0f;
+      else
+        for(int k = 0; k < lutsize; k++) lutb[k] = cmsEvalToneCurveFloat(rev_blue, k / (lutsize - 1.0f));
+    }
+
     cmsFreeToneCurve(rev_red);
     cmsFreeToneCurve(rev_green);
     cmsFreeToneCurve(rev_blue);
   }
+
+  if(matrix)
+    memcpy(matrix, matrix_tmp, sizeof(dt_colormatrix_t));
+
   return 0;
 }
 
-int dt_colorspaces_get_matrix_from_input_profile(cmsHPROFILE prof, float *matrix, float *lutr, float *lutg,
-                                                 float *lutb, const int lutsize, const int intent)
+int dt_colorspaces_get_matrix_from_input_profile(cmsHPROFILE prof, dt_colormatrix_t matrix, float *lutr, float *lutg,
+                                                 float *lutb, const int lutsize)
 {
-  return dt_colorspaces_get_matrix_from_profile(prof, matrix, lutr, lutg, lutb, lutsize, 1, intent);
+  return dt_colorspaces_get_matrix_from_profile(prof, matrix, lutr, lutg, lutb, lutsize, 1);
 }
 
-int dt_colorspaces_get_matrix_from_output_profile(cmsHPROFILE prof, float *matrix, float *lutr, float *lutg,
-                                                  float *lutb, const int lutsize, const int intent)
+int dt_colorspaces_get_matrix_from_output_profile(cmsHPROFILE prof, dt_colormatrix_t matrix, float *lutr, float *lutg,
+                                                  float *lutb, const int lutsize)
 {
-  return dt_colorspaces_get_matrix_from_profile(prof, matrix, lutr, lutg, lutb, lutsize, 0, intent);
+  return dt_colorspaces_get_matrix_from_profile(prof, matrix, lutr, lutg, lutb, lutsize, 0);
 }
 
 static cmsHPROFILE dt_colorspaces_create_lab_profile()
@@ -245,52 +331,126 @@ static cmsHPROFILE dt_colorspaces_create_lab_profile()
   return cmsCreateLab4Profile(cmsD50_xyY());
 }
 
-static cmsHPROFILE _create_lcms_profile(const char *desc, const char *dmdd,
-                                        const cmsCIEXYZTRIPLE *primaries, const cmsToneCurve *trc, gboolean v2)
+static void _compute_prequantized_primaries(const cmsCIExyY* whitepoint,
+                                            const cmsCIExyYTRIPLE* primaries,
+                                            cmsCIEXYZTRIPLE *primaries_prequantized)
 {
-  cmsCIEXYZ black = { 0, 0, 0 };
+  cmsHPROFILE profile = cmsCreateRGBProfile(whitepoint, primaries, NULL);
 
-  cmsHPROFILE profile = cmsCreateProfilePlaceholder(0);
+  cmsCIEXYZ *R = cmsReadTag(profile, cmsSigRedColorantTag);
+  cmsCIEXYZ *G = cmsReadTag(profile, cmsSigGreenColorantTag);
+  cmsCIEXYZ *B = cmsReadTag(profile, cmsSigBlueColorantTag);
 
-  if(!profile) return NULL;
+  primaries_prequantized->Red.X   = (double)R->X;
+  primaries_prequantized->Red.Y   = (double)R->Y;
+  primaries_prequantized->Red.Z   = (double)R->Z;
 
-  if(v2)
-    cmsSetProfileVersion(profile, 2.1);
+  primaries_prequantized->Green.X = (double)G->X;
+  primaries_prequantized->Green.Y = (double)G->Y;
+  primaries_prequantized->Green.Z = (double)G->Z;
 
-  cmsMLU *mlu0 = cmsMLUalloc(NULL, 1);
-  cmsMLUsetASCII(mlu0, "en", "US", "Public Domain");
+  primaries_prequantized->Blue.X  = (double)B->X;
+  primaries_prequantized->Blue.Y  = (double)B->Y;
+  primaries_prequantized->Blue.Z  = (double)B->Z;
+
+  cmsCloseProfile(profile);
+}
+
+static cmsHPROFILE _create_lcms_profile(const char *desc, const char *dmdd,
+                                        const cmsCIExyY *whitepoint, const cmsCIExyYTRIPLE *primaries, cmsToneCurve *trc,
+                                        gboolean v2)
+{
   cmsMLU *mlu1 = cmsMLUalloc(NULL, 1);
-  cmsMLUsetASCII(mlu1, "en", "US", desc);
   cmsMLU *mlu2 = cmsMLUalloc(NULL, 1);
-  cmsMLUsetASCII(mlu2, "en", "US", "Darktable");
   cmsMLU *mlu3 = cmsMLUalloc(NULL, 1);
+  cmsMLU *mlu4 = cmsMLUalloc(NULL, 1);
+
+  cmsToneCurve *out_curves[3] = { trc, trc, trc };
+  cmsHPROFILE profile = cmsCreateRGBProfile(whitepoint, primaries, out_curves);
+
+  if(v2) cmsSetProfileVersion(profile, 2.4);
+
+  cmsSetHeaderFlags(profile, cmsEmbeddedProfileTrue);
+
+  cmsMLUsetASCII(mlu1, "en", "US", "Public Domain");
+  cmsWriteTag(profile, cmsSigCopyrightTag, mlu1);
+
+  cmsMLUsetASCII(mlu2, "en", "US", desc);
+  cmsWriteTag(profile, cmsSigProfileDescriptionTag, mlu2);
+
   cmsMLUsetASCII(mlu3, "en", "US", dmdd);
-  // this will only be displayed when the embedded profile is read by for example GIMP
-  cmsWriteTag(profile, cmsSigCopyrightTag, mlu0);
-  cmsWriteTag(profile, cmsSigProfileDescriptionTag, mlu1);
-  cmsWriteTag(profile, cmsSigDeviceMfgDescTag, mlu2);
   cmsWriteTag(profile, cmsSigDeviceModelDescTag, mlu3);
-  cmsMLUfree(mlu0);
+
+  cmsMLUsetASCII(mlu4, "en", "US", "darktable");
+  cmsWriteTag(profile, cmsSigDeviceMfgDescTag, mlu4);
+
   cmsMLUfree(mlu1);
   cmsMLUfree(mlu2);
   cmsMLUfree(mlu3);
-
-  cmsSetDeviceClass(profile, cmsSigDisplayClass);
-  cmsSetColorSpace(profile, cmsSigRgbData);
-  cmsSetPCS(profile, cmsSigXYZData);
-
-  cmsWriteTag(profile, cmsSigMediaWhitePointTag, &d65);
-  cmsWriteTag(profile, cmsSigMediaBlackPointTag, &black);
-
-  cmsWriteTag(profile, cmsSigRedColorantTag, (void *)&primaries->Red);
-  cmsWriteTag(profile, cmsSigGreenColorantTag, (void *)&primaries->Green);
-  cmsWriteTag(profile, cmsSigBlueColorantTag, (void *)&primaries->Blue);
-
-  cmsWriteTag(profile, cmsSigRedTRCTag, (void *)trc);
-  cmsLinkTag(profile, cmsSigGreenTRCTag, cmsSigRedTRCTag);
-  cmsLinkTag(profile, cmsSigBlueTRCTag, cmsSigRedTRCTag);
+  cmsMLUfree(mlu4);
 
   return profile;
+}
+
+// https://www.itu.int/dms_pubrec/itu-r/rec/bt/R-REC-BT.2100-2-201807-I!!PDF-F.pdf
+// Perceptual Quantization / SMPTE standard ST.2084
+static double _PQ_fct(double x)
+{
+  static const double M1 = 2610.0 / 16384.0;
+  static const double M2 = (2523.0 / 4096.0) * 128.0;
+  static const double C1 = 3424.0 / 4096.0;
+  static const double C2 = (2413.0 / 4096.0) * 32.0;
+  static const double C3 = (2392.0 / 4096.0) * 32.0;
+
+  if (x == 0.0) return 0.0;
+  const double sign = x;
+  x = fabs(x);
+
+  const double xpo = pow(x, 1.0 / M2);
+  const double num = MAX(xpo - C1, 0.0);
+  const double den = C2 - C3 * xpo;
+  const double res = pow(num / den, 1.0 / M1);
+
+  return copysign(res, sign);
+}
+
+// https://www.itu.int/dms_pubrec/itu-r/rec/bt/R-REC-BT.2100-2-201807-I!!PDF-F.pdf
+// Hybrid Log-Gamma
+static double _HLG_fct(double x)
+{
+  static const double A = 0.17883277;
+  static const double B = 0.28466892;
+  static const double C = 0.55991073;
+
+  /**
+   * BT.2100 HLG EOTF inverse, mapping non-linear HLG code values to linear
+   * light. The standard is defined on `[0, +inf)`, but we extend it by odd
+   * symmetry so profile round-trips keep signed RGB values continuous around
+   * black instead of clipping negative excursions.
+   */
+  const double sign = x;
+  const double e = fabs(x);
+
+  if(e <= 0.5)
+    return copysign((e * e) / 3.0, sign);
+
+  return copysign((exp((e - C) / A) + B) / 12.0, sign);
+}
+
+static cmsToneCurve* _colorspaces_create_transfer(int32_t size, double (*fct)(double))
+{
+  float *values = g_malloc(sizeof(float) * size);
+
+  for (int32_t i = 0; i < size; ++i)
+  {
+    const double x = (float)i / (size - 1);
+    const double y = MIN(fct(x), 1.0f);
+    values[i] = (float)y;
+  }
+
+  cmsToneCurve* result = cmsBuildTabulatedToneCurveFloat(NULL, size, values);
+  dt_free(values);
+  return result;
 }
 
 static cmsHPROFILE _colorspaces_create_srgb_profile(gboolean v2)
@@ -299,7 +459,7 @@ static cmsHPROFILE _colorspaces_create_srgb_profile(gboolean v2)
   cmsToneCurve *transferFunction = cmsBuildParametricToneCurve(NULL, 4, srgb_parameters);
 
   cmsHPROFILE profile = _create_lcms_profile("sRGB", "sRGB",
-                                             &rec709_primaries_pre_quantized, transferFunction, v2);
+                                             &D65xyY, &sRGB_Primaries, transferFunction, v2);
 
   cmsFreeToneCurve(transferFunction);
 
@@ -318,16 +478,13 @@ static cmsHPROFILE dt_colorspaces_create_srgb_profile_v4()
 
 static cmsHPROFILE dt_colorspaces_create_brg_profile()
 {
-  cmsCIEXYZTRIPLE primaries_pre_quantized = {
-    rec709_primaries_pre_quantized.Blue,
-    rec709_primaries_pre_quantized.Red,
-    rec709_primaries_pre_quantized.Green,
-  };
   cmsFloat64Number srgb_parameters[5] = { 2.4, 1.0 / 1.055,  0.055 / 1.055, 1.0 / 12.92, 0.04045 };
   cmsToneCurve *transferFunction = cmsBuildParametricToneCurve(NULL, 4, srgb_parameters);
 
+  cmsCIExyYTRIPLE BRG_Primaries = { sRGB_Primaries.Blue, sRGB_Primaries.Red, sRGB_Primaries.Green };
+
   cmsHPROFILE profile = _create_lcms_profile("BRG", "BRG",
-                                             &primaries_pre_quantized, transferFunction, TRUE);
+                                             &D65xyY, &BRG_Primaries, transferFunction, TRUE);
 
   cmsFreeToneCurve(transferFunction);
 
@@ -336,16 +493,30 @@ static cmsHPROFILE dt_colorspaces_create_brg_profile()
 
 static cmsHPROFILE dt_colorspaces_create_gamma_rec709_rgb_profile(void)
 {
-  cmsFloat64Number srgb_parameters[5] = { 2.2, 1.0 / 1.099,  0.099 / 1.099, 1.0 / 4.5, 0.081 };
+  cmsFloat64Number srgb_parameters[5] = { 1/0.45, 1.0 / 1.099,  0.099 / 1.099, 1.0 / 4.5, 0.081 };
   cmsToneCurve *transferFunction = cmsBuildParametricToneCurve(NULL, 4, srgb_parameters);
 
   cmsHPROFILE profile = _create_lcms_profile("Gamma Rec709 RGB", "Gamma Rec709 RGB",
-                                             &rec709_primaries_pre_quantized, transferFunction, TRUE);
+                                             &D65xyY, &Rec709_Primaries, transferFunction, TRUE);
 
   cmsFreeToneCurve(transferFunction);
 
   return profile;
 }
+
+static cmsHPROFILE dt_colorspaces_create_itur_bt1886_rgb_profile(void)
+{
+  // https://www.itu.int/dms_pubrec/itu-r/rec/bt/R-REC-BT.1886-0-201103-I!!PDF-E.pdf
+  cmsToneCurve *transferFunction = cmsBuildGamma(NULL, 2.19921875);
+
+  cmsHPROFILE profile = _create_lcms_profile("ITU-R BT.1886 (gamma 2.4 Rec709)", "ITU-R BT.1886 (gamma 2.4 Rec709)",
+                                             &D65xyY, &Rec709_Primaries, transferFunction, TRUE);
+
+  cmsFreeToneCurve(transferFunction);
+
+  return profile;
+}
+
 
 // Create the ICC virtual profile for adobe rgb space
 static cmsHPROFILE dt_colorspaces_create_adobergb_profile(void)
@@ -354,92 +525,13 @@ static cmsHPROFILE dt_colorspaces_create_adobergb_profile(void)
   cmsToneCurve *transferFunction = cmsBuildGamma(NULL, 2.19921875);
 
   cmsHPROFILE profile = _create_lcms_profile("Adobe RGB (compatible)", "Adobe RGB",
-                                             &adobe_primaries_prequantized, transferFunction, TRUE);
+                                             &D65xyY, &Adobe_Primaries, transferFunction, TRUE);
 
   cmsFreeToneCurve(transferFunction);
 
   return profile;
 }
 
-static cmsToneCurve *build_linear_gamma(void)
-{
-  double Parameters[2];
-
-  Parameters[0] = 1.0;
-  Parameters[1] = 0;
-
-  return cmsBuildParametricToneCurve(0, 1, Parameters);
-}
-
-int dt_colorspaces_get_darktable_matrix(const char *makermodel, float *matrix)
-{
-  dt_profiled_colormatrix_t *preset = NULL;
-  for(int k = 0; k < dt_profiled_colormatrix_cnt; k++)
-  {
-    if(!strcasecmp(makermodel, dt_profiled_colormatrices[k].makermodel))
-    {
-      preset = dt_profiled_colormatrices + k;
-      break;
-    }
-  }
-  if(!preset) return -1;
-
-  const float wxyz = preset->white[0] + preset->white[1] + preset->white[2];
-  const float rxyz = preset->rXYZ[0] + preset->rXYZ[1] + preset->rXYZ[2];
-  const float gxyz = preset->gXYZ[0] + preset->gXYZ[1] + preset->gXYZ[2];
-  const float bxyz = preset->bXYZ[0] + preset->bXYZ[1] + preset->bXYZ[2];
-
-  const float xn = preset->white[0] / wxyz;
-  const float yn = preset->white[1] / wxyz;
-  const float xr = preset->rXYZ[0] / rxyz;
-  const float yr = preset->rXYZ[1] / rxyz;
-  const float xg = preset->gXYZ[0] / gxyz;
-  const float yg = preset->gXYZ[1] / gxyz;
-  const float xb = preset->bXYZ[0] / bxyz;
-  const float yb = preset->bXYZ[1] / bxyz;
-
-  const float primaries[9] = { xr, xg, xb, yr, yg, yb, 1.0f - xr - yr, 1.0f - xg - yg, 1.0f - xb - yb };
-
-  float result[9];
-  if(mat3inv(result, primaries)) return -1;
-
-  const float whitepoint[3] = { xn / yn, 1.0f, (1.0f - xn - yn) / yn };
-  float coeff[3];
-
-  // get inverse primary whitepoint
-  mat3mulv(coeff, result, whitepoint);
-
-
-  float tmp[9] = { coeff[0] * xr, coeff[1] * xg, coeff[2] * xb, coeff[0] * yr, coeff[1] * yg, coeff[2] * yb,
-                   coeff[0] * (1.0f - xr - yr), coeff[1] * (1.0f - xg - yg), coeff[2] * (1.0f - xb - yb) };
-
-  // input whitepoint[] in XYZ with Y normalized to 1.0f
-  const float dn[3]
-      = { preset->white[0] / (float)preset->white[1], 1.0f, preset->white[2] / (float)preset->white[1] };
-  const float lam_rigg[9] = { 0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, -0.0685, 1.0296 };
-  const float d50[3] = { 0.9642, 1.0, 0.8249 };
-
-
-  // adapt to d50
-  float chad_inv[9];
-  if(mat3inv(chad_inv, lam_rigg)) return -1;
-
-  float cone_src_rgb[3], cone_dst_rgb[3];
-  mat3mulv(cone_src_rgb, lam_rigg, dn);
-  mat3mulv(cone_dst_rgb, lam_rigg, d50);
-
-  const float cone[9]
-      = { cone_dst_rgb[0] / cone_src_rgb[0], 0.0f, 0.0f, 0.0f, cone_dst_rgb[1] / cone_src_rgb[1], 0.0f, 0.0f,
-          0.0f, cone_dst_rgb[2] / cone_src_rgb[2] };
-
-  float tmp2[9];
-  float bradford[9];
-  mat3mul(tmp2, cone, lam_rigg);
-  mat3mul(bradford, chad_inv, tmp2);
-
-  mat3mul(matrix, bradford, tmp);
-  return 0;
-}
 
 cmsHPROFILE dt_colorspaces_create_alternate_profile(const char *makermodel)
 {
@@ -452,7 +544,7 @@ cmsHPROFILE dt_colorspaces_create_alternate_profile(const char *makermodel)
       break;
     }
   }
-  if(!preset) return NULL;
+  if(IS_NULL_PTR(preset)) return NULL;
 
   const float wxyz = preset->white[0] + preset->white[1] + preset->white[2];
   const float rxyz = preset->rXYZ[0] + preset->rXYZ[1] + preset->rXYZ[2];
@@ -465,11 +557,11 @@ cmsHPROFILE dt_colorspaces_create_alternate_profile(const char *makermodel)
   cmsToneCurve *Gamma[3];
   cmsHPROFILE hp;
 
-  Gamma[0] = Gamma[1] = Gamma[2] = build_linear_gamma();
+  Gamma[0] = Gamma[1] = Gamma[2] = cmsBuildGamma(NULL, 1.0);
 
   hp = cmsCreateRGBProfile(&WP, &XYZPrimaries, Gamma);
   cmsFreeToneCurve(Gamma[0]);
-  if(hp == NULL) return NULL;
+  if(IS_NULL_PTR(hp)) return NULL;
 
   char name[512];
   snprintf(name, sizeof(name), "darktable alternate %s", makermodel);
@@ -502,7 +594,7 @@ cmsHPROFILE dt_colorspaces_create_vendor_profile(const char *makermodel)
       break;
     }
   }
-  if(!preset) return NULL;
+  if(IS_NULL_PTR(preset)) return NULL;
 
   const float wxyz = preset->white[0] + preset->white[1] + preset->white[2];
   const float rxyz = preset->rXYZ[0] + preset->rXYZ[1] + preset->rXYZ[2];
@@ -515,11 +607,11 @@ cmsHPROFILE dt_colorspaces_create_vendor_profile(const char *makermodel)
   cmsToneCurve *Gamma[3];
   cmsHPROFILE hp;
 
-  Gamma[0] = Gamma[1] = Gamma[2] = build_linear_gamma();
+  Gamma[0] = Gamma[1] = Gamma[2] = cmsBuildGamma(NULL, 1.0);
 
   hp = cmsCreateRGBProfile(&WP, &XYZPrimaries, Gamma);
   cmsFreeToneCurve(Gamma[0]);
-  if(hp == NULL) return NULL;
+  if(IS_NULL_PTR(hp)) return NULL;
 
   char name[512];
   snprintf(name, sizeof(name), "darktable vendor %s", makermodel);
@@ -552,7 +644,7 @@ cmsHPROFILE dt_colorspaces_create_darktable_profile(const char *makermodel)
       break;
     }
   }
-  if(!preset) return NULL;
+  if(IS_NULL_PTR(preset)) return NULL;
 
   const float wxyz = preset->white[0] + preset->white[1] + preset->white[2];
   const float rxyz = preset->rXYZ[0] + preset->rXYZ[1] + preset->rXYZ[2];
@@ -565,14 +657,14 @@ cmsHPROFILE dt_colorspaces_create_darktable_profile(const char *makermodel)
   cmsToneCurve *Gamma[3];
   cmsHPROFILE hp;
 
-  Gamma[0] = Gamma[1] = Gamma[2] = build_linear_gamma();
+  Gamma[0] = Gamma[1] = Gamma[2] = cmsBuildGamma(NULL, 1.0);
 
   hp = cmsCreateRGBProfile(&WP, &XYZPrimaries, Gamma);
   cmsFreeToneCurve(Gamma[0]);
-  if(hp == NULL) return NULL;
+  if(IS_NULL_PTR(hp)) return NULL;
 
   char name[512];
-  snprintf(name, sizeof(name), "Darktable profiled %s", makermodel);
+  snprintf(name, sizeof(name), "darktable profiled %s", makermodel);
   cmsSetProfileVersion(hp, 2.1);
   cmsMLU *mlu0 = cmsMLUalloc(NULL, 1);
   cmsMLUsetASCII(mlu0, "en", "US", "(dt internal)");
@@ -597,7 +689,7 @@ static cmsHPROFILE dt_colorspaces_create_xyz_profile(void)
   cmsSetPCS(hXYZ, cmsSigXYZData);
   cmsSetHeaderRenderingIntent(hXYZ, INTENT_PERCEPTUAL);
 
-  if(hXYZ == NULL) return NULL;
+  if(IS_NULL_PTR(hXYZ)) return NULL;
 
   cmsSetProfileVersion(hXYZ, 2.1);
   cmsMLU *mlu0 = cmsMLUalloc(NULL, 1);
@@ -605,7 +697,7 @@ static cmsHPROFILE dt_colorspaces_create_xyz_profile(void)
   cmsMLU *mlu1 = cmsMLUalloc(NULL, 1);
   cmsMLUsetASCII(mlu1, "en", "US", "linear XYZ");
   cmsMLU *mlu2 = cmsMLUalloc(NULL, 1);
-  cmsMLUsetASCII(mlu2, "en", "US", "Darktable linear XYZ");
+  cmsMLUsetASCII(mlu2, "en", "US", "darktable linear XYZ");
   cmsWriteTag(hXYZ, cmsSigDeviceMfgDescTag, mlu0);
   cmsWriteTag(hXYZ, cmsSigDeviceModelDescTag, mlu1);
   // this will only be displayed when the embedded profile is read by for example GIMP
@@ -619,10 +711,10 @@ static cmsHPROFILE dt_colorspaces_create_xyz_profile(void)
 
 static cmsHPROFILE dt_colorspaces_create_linear_rec709_rgb_profile(void)
 {
-  cmsToneCurve *transferFunction = build_linear_gamma();
+  cmsToneCurve *transferFunction = cmsBuildGamma(NULL, 1.0);
 
   cmsHPROFILE profile = _create_lcms_profile("Linear Rec709 RGB", "Linear Rec709 RGB",
-                                             &rec709_primaries_pre_quantized, transferFunction, TRUE);
+                                             &D65xyY, &Rec709_Primaries, transferFunction, TRUE);
 
   cmsFreeToneCurve(transferFunction);
 
@@ -631,10 +723,71 @@ static cmsHPROFILE dt_colorspaces_create_linear_rec709_rgb_profile(void)
 
 static cmsHPROFILE dt_colorspaces_create_linear_rec2020_rgb_profile(void)
 {
-  cmsToneCurve *transferFunction = build_linear_gamma();
+  cmsToneCurve *transferFunction = cmsBuildGamma(NULL, 1.0);
 
   cmsHPROFILE profile = _create_lcms_profile("Linear Rec2020 RGB", "Linear Rec2020 RGB",
-                                             &rec2020_primaries_prequantized, transferFunction, TRUE);
+                                             &D65xyY, &Rec2020_Primaries, transferFunction, TRUE);
+
+  cmsFreeToneCurve(transferFunction);
+
+  return profile;
+}
+
+static cmsHPROFILE dt_colorspaces_create_pq_rec2020_rgb_profile(void)
+{
+  cmsToneCurve *transferFunction = _colorspaces_create_transfer(4096, _PQ_fct);
+
+  cmsHPROFILE profile = _create_lcms_profile("PQ Rec2020 RGB", "PQ Rec2020 RGB",
+                                             &D65xyY, &Rec2020_Primaries, transferFunction, TRUE);
+
+  cmsFreeToneCurve(transferFunction);
+
+  return profile;
+}
+
+static cmsHPROFILE dt_colorspaces_create_hlg_rec2020_rgb_profile(void)
+{
+  cmsToneCurve *transferFunction = _colorspaces_create_transfer(4096, _HLG_fct);
+
+  cmsHPROFILE profile = _create_lcms_profile("HLG Rec2020 RGB", "HLG Rec2020 RGB",
+                                             &D65xyY, &Rec2020_Primaries, transferFunction, TRUE);
+
+  cmsFreeToneCurve(transferFunction);
+
+  return profile;
+}
+
+static cmsHPROFILE dt_colorspaces_create_pq_p3_rgb_profile(void)
+{
+  cmsToneCurve *transferFunction = _colorspaces_create_transfer(4096, _PQ_fct);
+
+  cmsHPROFILE profile = _create_lcms_profile("PQ P3 RGB", "PQ P3 RGB",
+                                             &D65xyY, &P3_Primaries, transferFunction, TRUE);
+
+  cmsFreeToneCurve(transferFunction);
+
+  return profile;
+}
+
+static cmsHPROFILE dt_colorspaces_create_hlg_p3_rgb_profile(void)
+{
+  cmsToneCurve *transferFunction = _colorspaces_create_transfer(4096, _HLG_fct);
+
+  cmsHPROFILE profile = _create_lcms_profile("HLG P3 RGB", "HLG P3 RGB",
+                                             &D65xyY, &P3_Primaries, transferFunction, TRUE);
+
+  cmsFreeToneCurve(transferFunction);
+
+  return profile;
+}
+
+static cmsHPROFILE dt_colorspaces_create_display_p3_rgb_profile(void)
+{
+  cmsFloat64Number srgb_parameters[5] = { 2.4, 1.0 / 1.055,  0.055 / 1.055, 1.0 / 12.92, 0.04045 };
+  cmsToneCurve *transferFunction = cmsBuildParametricToneCurve(NULL, 4, srgb_parameters);
+
+  cmsHPROFILE profile = _create_lcms_profile("Display P3 RGB", "Display P3 RGB",
+                                             &D65xyY, &P3_Primaries, transferFunction, TRUE);
 
   cmsFreeToneCurve(transferFunction);
 
@@ -643,10 +796,10 @@ static cmsHPROFILE dt_colorspaces_create_linear_rec2020_rgb_profile(void)
 
 static cmsHPROFILE dt_colorspaces_create_linear_prophoto_rgb_profile(void)
 {
-  cmsToneCurve *transferFunction = build_linear_gamma();
+  cmsToneCurve *transferFunction = cmsBuildGamma(NULL, 1.0);
 
-  cmsHPROFILE profile = _create_lcms_profile("Linear prophoto RGB", "Linear prophoto RGB",
-                                             &prophoto_primaries_prequantized, transferFunction, TRUE);
+  cmsHPROFILE profile = _create_lcms_profile("Linear ProPhoto RGB", "Linear ProPhoto RGB",
+                                             &D50xyY,  &ProPhoto_Primaries, transferFunction, TRUE);
 
   cmsFreeToneCurve(transferFunction);
 
@@ -655,76 +808,425 @@ static cmsHPROFILE dt_colorspaces_create_linear_prophoto_rgb_profile(void)
 
 static cmsHPROFILE dt_colorspaces_create_linear_infrared_profile(void)
 {
-  // linear rgb with r and b swapped:
-  cmsCIEXYZTRIPLE primaries_pre_quantized = {
-    rec709_primaries_pre_quantized.Blue,
-    rec709_primaries_pre_quantized.Green,
-    rec709_primaries_pre_quantized.Red,
-  };
-  cmsToneCurve *transferFunction = build_linear_gamma();
+  cmsToneCurve *transferFunction = cmsBuildGamma(NULL, 1.0);
 
-  cmsHPROFILE profile = _create_lcms_profile("linear infrared bgr", "Darktable Linear Infrared BGR",
-                                             &primaries_pre_quantized, transferFunction, FALSE);
+  // linear rgb with r and b swapped:
+  cmsCIExyYTRIPLE BGR_Primaries = { sRGB_Primaries.Blue, sRGB_Primaries.Green, sRGB_Primaries.Red };
+
+  cmsHPROFILE profile = _create_lcms_profile("Linear Infrared BGR", "darktable Linear Infrared BGR",
+                                             &D65xyY, &BGR_Primaries, transferFunction, FALSE);
 
   cmsFreeToneCurve(transferFunction);
 
   return profile;
 }
 
-const dt_colorspaces_color_profile_t *dt_colorspaces_get_output_profile(const int imgid,
-                                                                        dt_colorspaces_color_profile_type_t over_type,
-                                                                        const char *over_filename)
+const dt_colorspaces_color_profile_t *dt_colorspaces_get_work_profile(const int32_t imgid)
 {
-  // find the colorout module -- the pointer stays valid until darktable shuts down
-  static dt_iop_module_so_t *colorout = NULL;
-  if(colorout == NULL)
+  // find the colorin module -- the pointer stays valid until darktable shuts down
+  static const dt_iop_module_so_t *colorin = NULL;
+  if(IS_NULL_PTR(colorin))
   {
-    GList *modules = g_list_first(darktable.iop);
-    while(modules)
+    for(const GList *modules = darktable.iop; modules; modules = g_list_next(modules))
     {
-      dt_iop_module_so_t *module = (dt_iop_module_so_t *)(modules->data);
-      if(!strcmp(module->op, "colorout"))
+      const dt_iop_module_so_t *module = (const dt_iop_module_so_t *)(modules->data);
+      if(!strcmp(module->op, "colorin"))
       {
-        colorout = module;
+        colorin = module;
         break;
       }
-      modules = g_list_next(modules);
     }
   }
 
   const dt_colorspaces_color_profile_t *p = NULL;
 
-  if(over_type != DT_COLORSPACE_NONE)
+  if(colorin && colorin->get_p)
   {
-    // return the profile specified in export.
-    // we have that in here to get rid of the if() check in all places calling this function.
-    p = dt_colorspaces_get_profile(over_type, over_filename, DT_PROFILE_DIRECTION_OUT | DT_PROFILE_DIRECTION_DISPLAY);
-  }
-  else if(colorout && colorout->get_p)
-  {
-    // get the profile assigned from colorout
+    // get the profile assigned from colorin
     // FIXME: does this work when using JPEG thumbs and the image was never opened?
     sqlite3_stmt *stmt;
+    // clang-format off
     DT_DEBUG_SQLITE3_PREPARE_V2(
       dt_database_get(darktable.db),
-      "SELECT op_params FROM main.history WHERE imgid=?1 AND operation='colorout' ORDER BY num DESC LIMIT 1", -1,
+      "SELECT op_params FROM main.history WHERE imgid=?1 AND operation='colorin' ORDER BY num DESC LIMIT 1", -1,
       &stmt, NULL);
+    // clang-format on
     DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
     if(sqlite3_step(stmt) == SQLITE_ROW)
     {
       // use introspection to get the profile name from the binary params blob
       const void *params = sqlite3_column_blob(stmt, 0);
-      dt_colorspaces_color_profile_type_t *type = colorout->get_p(params, "type");
-      char *filename = colorout->get_p(params, "filename");
+      dt_colorspaces_color_profile_type_t *type = colorin->get_p(params, "type_work");
+      char *filename = colorin->get_p(params, "filename_work");
 
       if(type && filename) p = dt_colorspaces_get_profile(*type, filename,
-                                                          DT_PROFILE_DIRECTION_OUT | DT_PROFILE_DIRECTION_DISPLAY);
+                                                          DT_PROFILE_DIRECTION_WORK);
     }
     sqlite3_finalize(stmt);
   }
 
+  // if all else fails -> fall back to linear Rec2020 RGB
+  if(IS_NULL_PTR(p)) p = dt_colorspaces_get_profile(DT_COLORSPACE_LIN_REC2020, "", DT_PROFILE_DIRECTION_WORK);
+
+  return p;
+}
+
+dt_colorspaces_color_profile_type_t dt_image_find_best_color_profile(int32_t imgid, cmsHPROFILE *output, gboolean *new_profile)
+{
+  // Note : when the image has already been opened from cache on the current session,
+  // the embedded color profile is already inited and stored in img->profile.
+
+  // Untagged images should be assumed to be sRGB.
+  dt_colorspaces_color_profile_type_t color_profile = DT_COLORSPACE_SRGB;
+  *new_profile = FALSE;
+
+  // Fetch filename for extension retrieval
+  char filename[PATH_MAX] = { 0 };
+  gboolean from_cache = TRUE;
+  dt_image_full_path(imgid,  filename,  sizeof(filename),  &from_cache, __FUNCTION__);
+
+  const gchar *cc = filename + strlen(filename);
+  for(; *cc != '.' && cc > filename; cc--);
+  gchar *ext = g_ascii_strdown(cc + 1, -1);
+
+  // Fetch actual image
+  dt_image_t *img = dt_image_cache_get(darktable.image_cache, imgid, 'w');
+  if(IS_NULL_PTR(img)) goto finish;
+
+  // Image codecs doing their own colorspace detection should set this to TRUE
+  gboolean already_set = FALSE;
+
+  dt_print(DT_DEBUG_COLORPROFILE, "Color profile type for %s: \n", filename);
+
+  if(img->profile && img->profile_size > 0
+     && dt_colorspaces_get_rgb_profile_from_mem(img->profile, img->profile_size))
+  {
+    // Fast path : we already extracted ICC before. ICC profile is already inside.
+    color_profile = DT_COLORSPACE_EMBEDDED_ICC;
+    if(!IS_NULL_PTR(output))
+    {
+      *output = dt_colorspaces_get_rgb_profile_from_mem(img->profile, img->profile_size);
+      *new_profile = TRUE;
+    }
+    dt_print(DT_DEBUG_COLORPROFILE, "Embedded ICC profile (inline)\n");
+  }
+  else if(!isnan(img->d65_color_matrix[0])
+           && dt_colorspaces_create_xyzimatrix_profile((float(*)[3])img->d65_color_matrix))
+  {
+    // DNG and others : matrix inside EXIF
+    color_profile = DT_COLORSPACE_EMBEDDED_MATRIX;
+    if(!IS_NULL_PTR(output))
+    {
+      *output = dt_colorspaces_create_xyzimatrix_profile((float(*)[3])img->d65_color_matrix);
+      *new_profile = TRUE;
+    }
+    dt_print(DT_DEBUG_COLORPROFILE, "Embedded EXIF matrix\n");
+  }
+  else if(dt_image_is_monochrome(img))
+  {
+    // Monochrome RAW - colorspace doesn't matter
+    color_profile = DT_COLORSPACE_LIN_REC709;
+    if(!IS_NULL_PTR(output))
+      *output = dt_colorspaces_get_profile(DT_COLORSPACE_LIN_REC709, "", DT_PROFILE_DIRECTION_IN)->profile;
+    dt_print(DT_DEBUG_COLORPROFILE, "Monochrome RAW\n");
+  }
+  else if(dt_image_is_matrix_correction_supported(img))
+  {
+    // Color RAW
+    color_profile = DT_COLORSPACE_STANDARD_MATRIX;
+    if(!IS_NULL_PTR(output))
+    {
+      *output = dt_colorspaces_create_xyzimatrix_profile((float(*)[3])img->adobe_XYZ_to_CAM);
+      *new_profile = TRUE;
+    }
+    dt_print(DT_DEBUG_COLORPROFILE, "Typical RAW\n");
+  }
+  else if(img->flags & DT_IMAGE_4BAYER)
+  {
+    // 4Bayer images have been pre-converted to rec2020
+    color_profile = DT_COLORSPACE_LIN_REC2020;
+    if(!IS_NULL_PTR(output))
+      *output = dt_colorspaces_get_profile(DT_COLORSPACE_LIN_REC2020, "", DT_PROFILE_DIRECTION_IN)->profile;
+    dt_print(DT_DEBUG_COLORPROFILE, "4Bayer RAW\n");
+  }
+  else if(img->colorspace == DT_IMAGE_COLORSPACE_SRGB)
+  {
+    // Images tagged explicitely with sRGB flag
+    color_profile = DT_COLORSPACE_SRGB;
+    dt_print(DT_DEBUG_COLORPROFILE, "Raster image tagged with sRGB\n");
+  }
+  else if(img->colorspace == DT_IMAGE_COLORSPACE_ADOBE_RGB)
+  {
+    // Images tagged explicitely with Adobe RGB flag
+    color_profile = DT_COLORSPACE_ADOBERGB;
+    if(!IS_NULL_PTR(output))
+      *output = dt_colorspaces_get_profile(DT_COLORSPACE_ADOBERGB, "", DT_PROFILE_DIRECTION_IN)->profile;
+    dt_print(DT_DEBUG_COLORPROFILE, "Raster image tagged with Adobe RGB\n");
+  }
+  else if(!strcmp(ext, "pfm"))
+  {
+    // PFM have no embedded color profile nor ICC tag, we can't know the color space
+    // but we can assume the are linear since it's a floating point format
+    color_profile = DT_COLORSPACE_LIN_REC709;
+    if(!IS_NULL_PTR(output))
+      *output = dt_colorspaces_get_profile(DT_COLORSPACE_LIN_REC709, "", DT_PROFILE_DIRECTION_IN)->profile;
+    dt_print(DT_DEBUG_COLORPROFILE, "PFM untagged image\n");
+  }
+  else
+  {
+    // Images that need codecs.
+
+    // First, extract embedded profiles from headers.
+    // Done only once : if everything goes well, the next time we access this image from cache,
+    // we will read img->profile directly (first branch here).
+
+    if(!strcmp(ext, "jpg") || !strcmp(ext, "jpeg"))
+    {
+      dt_imageio_jpeg_t jpg;
+      if(!dt_imageio_jpeg_read_header(filename, &jpg))
+        img->profile_size = dt_imageio_jpeg_read_profile(&jpg, &img->profile);
+    }
+#ifdef HAVE_OPENJPEG
+    else if(!strcmp(ext, "jp2") || !strcmp(ext, "j2k") || !strcmp(ext, "j2c") || !strcmp(ext, "jpc"))
+    {
+      img->profile_size = dt_imageio_j2k_read_profile(filename, &img->profile);
+    }
+#endif
+    else if((!strcmp(ext, "tif") || !strcmp(ext, "tiff")))
+    {
+      img->profile_size = dt_imageio_tiff_read_profile(filename, &img->profile);
+    }
+    else if(!strcmp(ext, "png"))
+    {
+      img->profile_size = dt_imageio_png_read_profile(filename, &img->profile);
+    }
+#ifdef HAVE_LIBAVIF
+    else if(!strcmp(ext, "avif"))
+    {
+      dt_colorspaces_cicp_t cicp;
+      img->profile_size = dt_imageio_avif_read_profile(filename, &img->profile, &cicp);
+
+      // try the nclx box before falling back to any ICC profile
+      color_profile = dt_colorspaces_cicp_to_type(&cicp, filename);
+
+      // If we found a basic RGB colorspace from private AVIF metadata,
+      // bypass generic LCMS2 reading below
+      if(color_profile != DT_COLORSPACE_NONE) already_set = TRUE;
+    }
+#endif
+#ifdef HAVE_LIBHEIF
+    else if(!strcmp(ext, "heif") || !strcmp(ext, "heic") || !strcmp(ext, "hif"))
+    {
+      dt_colorspaces_cicp_t cicp;
+      img->profile_size = dt_imageio_heif_read_profile(filename, &img->profile, &cicp);
+
+      // try the nclx box before falling back to any ICC profile
+      color_profile = dt_colorspaces_cicp_to_type(&cicp, filename);
+
+      // If we found a basic RGB colorspace from private AVIF metadata,
+      // bypass generic LCMS2 reading below
+      if(color_profile != DT_COLORSPACE_NONE) already_set = TRUE;
+    }
+#endif
+
+    // Finally, read the prepared embedded profile
+    if(!already_set && img->profile && img->profile_size > 0
+       && dt_colorspaces_get_rgb_profile_from_mem(img->profile, img->profile_size))
+    {
+      color_profile = DT_COLORSPACE_EMBEDDED_ICC;
+      if(!IS_NULL_PTR(output))
+      {
+        *output = dt_colorspaces_get_rgb_profile_from_mem(img->profile, img->profile_size);
+        *new_profile = TRUE;
+      }
+      dt_print(DT_DEBUG_COLORPROFILE, "Embedded ICC (extracted)\n");
+    }
+    else if(already_set && img->profile && img->profile_size > 0)
+    {
+      // This happens when AVIF/HEIF found a basic color profile into CICP fields
+      if(!IS_NULL_PTR(output))
+        *output = dt_colorspaces_get_profile(color_profile, "", DT_PROFILE_DIRECTION_IN)->profile;
+      dt_print(DT_DEBUG_COLORPROFILE, "Embedded ICC (extracted)\n");
+    }
+  }
+
+  // Handle the fallback to sRGB space
+  if(color_profile == DT_COLORSPACE_NONE) color_profile = DT_COLORSPACE_SRGB;
+  if(color_profile == DT_COLORSPACE_SRGB && !IS_NULL_PTR(output))
+    *output = dt_colorspaces_get_profile(DT_COLORSPACE_SRGB, "", DT_PROFILE_DIRECTION_IN)->profile;
+
+finish:
+  dt_image_cache_write_release(darktable.image_cache, img, DT_IMAGE_CACHE_RELAXED);
+  dt_free(ext);
+  return color_profile;
+}
+
+dt_colorspaces_color_profile_type_t dt_colorspaces_get_input_profile_from_image(
+    int32_t imgid,
+    dt_colorspaces_color_profile_type_t requested,
+    cmsHPROFILE *output,
+    gboolean *new_profile)
+{
+  if(output) *output = NULL;
+  if(new_profile) *new_profile = FALSE;
+
+  if(requested == DT_COLORSPACE_NONE)
+    return dt_image_find_best_color_profile(imgid, output, new_profile);
+
+  if(requested != DT_COLORSPACE_EMBEDDED_ICC
+     && requested != DT_COLORSPACE_EMBEDDED_MATRIX
+     && requested != DT_COLORSPACE_STANDARD_MATRIX)
+    return DT_COLORSPACE_NONE;
+
+  const dt_image_t *img = dt_image_cache_get(darktable.image_cache, imgid, 'r');
+  if(IS_NULL_PTR(img)) return DT_COLORSPACE_NONE;
+
+  if(!dt_image_is_matrix_correction_supported(img))
+  {
+    dt_image_cache_read_release(darktable.image_cache, img);
+    return dt_image_find_best_color_profile(imgid, output, new_profile);
+  }
+
+  gboolean have_embedded_icc = (img->profile && img->profile_size > 0);
+  dt_image_cache_read_release(darktable.image_cache, img);
+
+  if(requested == DT_COLORSPACE_EMBEDDED_ICC && !have_embedded_icc)
+  {
+    // Try to extract embedded ICC into cache if needed.
+    gboolean dummy_new_profile = FALSE;
+    dt_image_find_best_color_profile(imgid, NULL, &dummy_new_profile);
+  }
+
+  img = dt_image_cache_get(darktable.image_cache, imgid, 'r');
+  if(IS_NULL_PTR(img)) return DT_COLORSPACE_NONE;
+
+  cmsHPROFILE profile = NULL;
+  dt_colorspaces_color_profile_type_t type = requested;
+
+  if(type == DT_COLORSPACE_EMBEDDED_ICC)
+  {
+    if(img->profile && img->profile_size > 0)
+    {
+      profile = dt_colorspaces_get_rgb_profile_from_mem(img->profile, img->profile_size);
+      if(profile)
+      {
+        type = DT_COLORSPACE_EMBEDDED_ICC;
+        goto finish;
+      }
+    }
+    type = DT_COLORSPACE_EMBEDDED_MATRIX;
+  }
+
+  if(type == DT_COLORSPACE_EMBEDDED_MATRIX)
+  {
+    if(!isnan(img->d65_color_matrix[0]))
+    {
+      profile = dt_colorspaces_create_xyzimatrix_profile((float(*)[3])img->d65_color_matrix);
+      if(profile)
+      {
+        type = DT_COLORSPACE_EMBEDDED_MATRIX;
+        goto finish;
+      }
+    }
+    type = DT_COLORSPACE_STANDARD_MATRIX;
+  }
+
+  if(type == DT_COLORSPACE_STANDARD_MATRIX)
+  {
+    if(!isnan(img->adobe_XYZ_to_CAM[0][0]))
+    {
+      profile = dt_colorspaces_create_xyzimatrix_profile((float(*)[3])img->adobe_XYZ_to_CAM);
+      if(profile)
+      {
+        type = DT_COLORSPACE_STANDARD_MATRIX;
+        goto finish;
+      }
+    }
+  }
+
+  type = DT_COLORSPACE_LIN_REC709;
+
+finish:
+  dt_image_cache_read_release(darktable.image_cache, img);
+
+  if(profile)
+  {
+    if(output)
+    {
+      *output = profile;
+      if(new_profile) *new_profile = TRUE;
+    }
+    else
+    {
+      dt_colorspaces_cleanup_profile(profile);
+    }
+  }
+
+  return type;
+}
+
+
+const cmsHPROFILE dt_colorspaces_get_embedded_profile(const int32_t imgid, dt_colorspaces_color_profile_type_t *type, gboolean *new_profile)
+{
+  cmsHPROFILE output;
+  *type = dt_image_find_best_color_profile(imgid, &output, new_profile);
+  return output;
+}
+
+
+const dt_colorspaces_color_profile_t *_build_embedded_profile(const int32_t imgid, dt_colorspaces_color_profile_type_t *type)
+{
+  gboolean new_profile;
+  cmsHPROFILE profile = dt_colorspaces_get_embedded_profile(imgid, type, &new_profile);
+
+  // create a dt profile object. -1 in all indices ensures it's hidden from GUI
+  dt_colorspaces_color_profile_t *container = _create_profile(*type, profile, "", -1, -1, -1, -1, -1);
+
+  if(profile && container && new_profile)
+  {
+    // Set the name string for the profile
+    char *lang = getenv("LANG");
+    if(IS_NULL_PTR(lang)) lang = "en_US";
+    dt_colorspaces_get_profile_name(profile, lang, lang + 3, container->name, sizeof(container->name));
+
+    // add it to the stack of dt profiles so it gets freed properly when we don't need it anymore
+    darktable.color_profiles->profiles = g_list_append(darktable.color_profiles->profiles, container);
+  }
+
+  return (const dt_colorspaces_color_profile_t *)container;
+}
+
+
+const dt_colorspaces_color_profile_t *dt_colorspaces_get_output_profile(const int32_t imgid,
+                                                                        dt_colorspaces_color_profile_type_t *over_type,
+                                                                        const char *over_filename)
+{
+
+  const dt_colorspaces_color_profile_t *p = NULL;
+
+  // Special case if output is undefined or uses private image color spaces : use the embedded profile if any.
+  // We need to read it from the original image and create it on-the-fly.
+  // Note: we don't allow export with deprecated vendor/enhanced/alternate matrices
+  if(*over_type == DT_COLORSPACE_NONE ||
+     *over_type == DT_COLORSPACE_EMBEDDED_ICC ||
+     *over_type == DT_COLORSPACE_STANDARD_MATRIX ||
+     *over_type == DT_COLORSPACE_EMBEDDED_MATRIX)
+  {
+    p = _build_embedded_profile(imgid, over_type);
+  }
+  else
+  {
+    // return a pointer to the profile specified in export.
+    // we have that in here to get rid of the if() check in all places calling this function.
+    p = dt_colorspaces_get_profile(*over_type, over_filename, DT_PROFILE_DIRECTION_OUT | DT_PROFILE_DIRECTION_DISPLAY);
+  }
+
   // if all else fails -> fall back to sRGB
-  if(!p) p = dt_colorspaces_get_profile(DT_COLORSPACE_SRGB, "", DT_PROFILE_DIRECTION_OUT);
+  if(IS_NULL_PTR(p))
+  {
+    p = dt_colorspaces_get_profile(DT_COLORSPACE_SRGB, "", DT_PROFILE_DIRECTION_OUT);
+    *over_type = DT_COLORSPACE_SRGB;
+  }
 
   return p;
 }
@@ -733,9 +1235,9 @@ const dt_colorspaces_color_profile_t *dt_colorspaces_get_output_profile(const in
 static void dt_colorspaces_create_cmatrix(float cmatrix[4][3], float mat[3][3])
 {
   // sRGB D65, the linear part:
-  const float rgb_to_xyz[3][3] = { { 0.4124564, 0.3575761, 0.1804375 },
-                                   { 0.2126729, 0.7151522, 0.0721750 },
-                                   { 0.0193339, 0.1191920, 0.9503041 } };
+  static const dt_colormatrix_t rgb_to_xyz = { { 0.4124564f, 0.3575761f, 0.1804375f, 0.0f },
+                                        { 0.2126729f, 0.7151522f, 0.0721750f, 0.0f },
+                                        { 0.0193339f, 0.1191920f, 0.9503041f, 0.0f } };
 
   for(int c = 0; c < 3; c++)
   {
@@ -751,10 +1253,10 @@ static void dt_colorspaces_create_cmatrix(float cmatrix[4][3], float mat[3][3])
 }
 #endif
 
-static cmsHPROFILE dt_colorspaces_create_xyzmatrix_profile(float mat[3][3])
+static cmsHPROFILE dt_colorspaces_create_xyzmatrix_profile(const float mat[3][3])
 {
   // mat: cam -> xyz
-  float x[3], y[3];
+  dt_aligned_pixel_t x, y;
   for(int k = 0; k < 3; k++)
   {
     const float norm = mat[0][k] + mat[1][k] + mat[2][k];
@@ -768,10 +1270,10 @@ static cmsHPROFILE dt_colorspaces_create_xyzmatrix_profile(float mat[3][3])
   cmsXYZ2xyY(&D65, &d65);
 
   cmsToneCurve *Gamma[3];
-  Gamma[0] = Gamma[1] = Gamma[2] = build_linear_gamma();
+  Gamma[0] = Gamma[1] = Gamma[2] = cmsBuildGamma(NULL, 1.0);
   profile = cmsCreateRGBProfile(&D65, &CameraPrimaries, Gamma);
   cmsFreeToneCurve(Gamma[0]);
-  if(profile == NULL) return NULL;
+  if(IS_NULL_PTR(profile)) return NULL;
 
   cmsSetProfileVersion(profile, 2.1);
   cmsMLU *mlu0 = cmsMLUalloc(NULL, 1);
@@ -830,9 +1332,11 @@ static cmsHPROFILE _ensure_rgb_profile(cmsHPROFILE profile)
     cmsSetColorSpace(rgb_profile, cmsSigRgbData);
     cmsSetPCS(rgb_profile, cmsSigXYZData);
 
-    cmsWriteTag(rgb_profile, cmsSigRedColorantTag, (void *)&rec709_primaries_pre_quantized.Red);
-    cmsWriteTag(rgb_profile, cmsSigGreenColorantTag, (void *)&rec709_primaries_pre_quantized.Green);
-    cmsWriteTag(rgb_profile, cmsSigBlueColorantTag, (void *)&rec709_primaries_pre_quantized.Blue);
+    // TODO: we still use prequantized primaries here, we will probably want to rework this
+    // part to create a profile using cmsCreateRGBProfile() as done in _create_lcms_profile().
+    cmsWriteTag(rgb_profile, cmsSigRedColorantTag, (void *)&Rec709_Primaries_Prequantized.Red);
+    cmsWriteTag(rgb_profile, cmsSigGreenColorantTag, (void *)&Rec709_Primaries_Prequantized.Green);
+    cmsWriteTag(rgb_profile, cmsSigBlueColorantTag, (void *)&Rec709_Primaries_Prequantized.Blue);
 
     cmsWriteTag(rgb_profile, cmsSigRedTRCTag, (void *)trc);
     cmsLinkTag(rgb_profile, cmsSigGreenTRCTag, cmsSigRedTRCTag);
@@ -854,7 +1358,7 @@ cmsHPROFILE dt_colorspaces_get_rgb_profile_from_mem(uint8_t *data, uint32_t size
 
 void dt_colorspaces_cleanup_profile(cmsHPROFILE p)
 {
-  if(!p) return;
+  if(IS_NULL_PTR(p)) return;
   cmsCloseProfile(p);
 }
 
@@ -882,13 +1386,13 @@ void dt_colorspaces_get_profile_name(cmsHPROFILE p, const char *language, const 
     size = cmsGetProfileInfo(p, cmsInfoDescription, language, country, wbuf, sizeof(wchar_t) * size);
     if(size == 0) goto error;
     utf8 = g_ucs4_to_utf8((gunichar *)wbuf, -1, NULL, NULL, NULL);
-    if(!utf8) goto error;
+    if(IS_NULL_PTR(utf8)) goto error;
     g_strlcpy(name, utf8, len);
   }
 
-  free(buf);
-  free(wbuf);
-  g_free(utf8);
+  dt_free(buf);
+  dt_free(wbuf);
+  dt_free(utf8);
   return;
 
 error:
@@ -896,23 +1400,24 @@ error:
     g_strlcpy(name, buf, len); // better a little weird than totally borked
   else
     *name = '\0'; // nothing to do here
-  free(buf);
-  free(wbuf);
-  g_free(utf8);
+  dt_free(buf);
+  dt_free(wbuf);
+  dt_free(utf8);
 }
 
-void rgb2hsl(const float rgb[3], float *h, float *s, float *l)
+void rgb2hsl(const dt_aligned_pixel_t rgb, float *h, float *s, float *l)
 {
   const float r = rgb[0], g = rgb[1], b = rgb[2];
-  float pmax = fmax(r, fmax(g, b));
-  float pmin = fmin(r, fmin(g, b));
-  float delta = (pmax - pmin);
+  const float pmax = fmaxf(r, fmax(g, b));
+  const float pmin = fminf(r, fmin(g, b));
+  const float delta = (pmax - pmin);
 
   float hv = 0, sv = 0, lv = (pmin + pmax) / 2.0;
 
-  if(pmax != pmin)
+  if(delta != 0.0f)
   {
-    sv = lv < 0.5 ? delta / (pmax + pmin) : delta / (2.0 - pmax - pmin);
+    sv = lv < 0.5 ? delta / fmaxf(pmax + pmin, 1.52587890625e-05f)
+                  : delta / fmaxf(2.0 - pmax - pmin, 1.52587890625e-05f);
 
     if(pmax == r)
       hv = (g - b) / delta;
@@ -931,24 +1436,20 @@ void rgb2hsl(const float rgb[3], float *h, float *s, float *l)
   *l = lv;
 }
 
-static inline float hue2rgb(float m1, float m2, float hue)
+// for efficiency, 'hue' must be pre-scaled to be in 0..6
+static inline __attribute__((always_inline)) float hue2rgb(float m1, float m2, float hue)
 {
-  if(hue < 0.0)
-    hue += 1.0;
-  else if(hue > 1.0)
-    hue -= 1.0;
-
-  if(hue < 1.0 / 6.0)
-    return (m1 + (m2 - m1) * hue * 6.0);
-  else if(hue < 1.0 / 2.0)
+  // compute the value for one of the RGB channels from the hue angle.
+  // If 1 <= angle < 3, return m2; if 4 <= angle <= 6, return m1; otherwise, linearly interpolate between m1 and m2.
+  if(hue < 1.0f)
+    return (m1 + (m2 - m1) * hue);
+  else if(hue < 3.0f)
     return m2;
-  else if(hue < 2.0 / 3.0)
-    return (m1 + (m2 - m1) * ((2.0 / 3.0) - hue) * 6.0);
   else
-    return m1;
+    return hue < 4.0f ? (m1 + (m2 - m1) * (4.0f - hue)) : m1;
 }
 
-void hsl2rgb(float rgb[3], float h, float s, float l)
+void hsl2rgb(dt_aligned_pixel_t rgb, float h, float s, float l)
 {
   float m1, m2;
   if(s == 0)
@@ -958,37 +1459,16 @@ void hsl2rgb(float rgb[3], float h, float s, float l)
   }
   m2 = l < 0.5 ? l * (1.0 + s) : l + s - l * s;
   m1 = (2.0 * l - m2);
-  rgb[0] = hue2rgb(m1, m2, h + (1.0 / 3.0));
+  h *= 6.0f;  // pre-scale hue angle
+  rgb[0] = hue2rgb(m1, m2, h < 4.0f ? h + 2.0f : h - 4.0f);
   rgb[1] = hue2rgb(m1, m2, h);
-  rgb[2] = hue2rgb(m1, m2, h - (1.0 / 3.0));
+  rgb[2] = hue2rgb(m1, m2, h > 2.0f ? h - 2.0f : h + 4.0f);
 }
-
-static const char *_profile_names[]
-    = { "",         // 0th entry is a dummy for DT_COLORSPACE_FILE and not used
-        N_("sRGB"), // this is only used in error messages, no need for the (...) description
-        N_("Adobe RGB (compatible)"),
-        N_("linear Rec709 RGB"),
-        N_("linear Rec2020 RGB"),
-        N_("linear XYZ"),
-        N_("Lab"),
-        N_("linear infrared BGR"),
-        N_("system display profile"),
-        N_("embedded ICC profile"),
-        N_("embedded matrix"),
-        N_("standard color matrix"),
-        N_("enhanced color matrix"),
-        N_("vendor color matrix"),
-        N_("alternate color matrix"),
-        N_("BRG (experimental)"),
-        N_("export profile"),
-        N_("softproof profile"),
-        N_("work profile"),
-        N_("system display profile") };
 
 static dt_colorspaces_color_profile_t *_create_profile(dt_colorspaces_color_profile_type_t type,
                                                        cmsHPROFILE profile, const char *name, int in_pos,
                                                        int out_pos, int display_pos, int category_pos,
-                                                       int work_pos, int display2_pos)
+                                                       int work_pos)
 {
   dt_colorspaces_color_profile_t *prof;
   prof = (dt_colorspaces_color_profile_t *)calloc(1, sizeof(dt_colorspaces_color_profile_t));
@@ -1000,7 +1480,6 @@ static dt_colorspaces_color_profile_t *_create_profile(dt_colorspaces_color_prof
   prof->display_pos = display_pos;
   prof->category_pos = category_pos;
   prof->work_pos = work_pos;
-  prof->display2_pos = display2_pos;
   return prof;
 }
 
@@ -1013,18 +1492,29 @@ static void _update_display_transforms(dt_colorspaces_t *self)
   if(self->transform_adobe_rgb_to_display) cmsDeleteTransform(self->transform_adobe_rgb_to_display);
   self->transform_adobe_rgb_to_display = NULL;
 
+  if(self->transform_xyz_to_display) cmsDeleteTransform(self->transform_xyz_to_display);
+  self->transform_xyz_to_display = NULL;
+
   const dt_colorspaces_color_profile_t *display_dt_profile = _get_profile(self, self->display_type,
                                                                           self->display_filename,
                                                                           DT_PROFILE_DIRECTION_DISPLAY);
-  if(!display_dt_profile) return;
+  if(IS_NULL_PTR(display_dt_profile)) return;
   cmsHPROFILE display_profile = display_dt_profile->profile;
-  if(!display_profile) return;
+  if(IS_NULL_PTR(display_profile)) return;
 
   self->transform_srgb_to_display = cmsCreateTransform(_get_profile(self, DT_COLORSPACE_SRGB, "",
                                                                     DT_PROFILE_DIRECTION_DISPLAY)->profile,
                                                        TYPE_RGBA_8,
                                                        display_profile,
                                                        TYPE_BGRA_8,
+                                                       self->display_intent,
+                                                       0);
+
+  self->transform_xyz_to_display = cmsCreateTransform(_get_profile(self, DT_COLORSPACE_XYZ, "",
+                                                                    DT_PROFILE_DIRECTION_IN)->profile,
+                                                       TYPE_XYZA_FLT,
+                                                       display_profile,
+                                                       TYPE_RGBA_FLT,
                                                        self->display_intent,
                                                        0);
 
@@ -1035,29 +1525,14 @@ static void _update_display_transforms(dt_colorspaces_t *self)
                                                             TYPE_BGRA_8,
                                                             self->display_intent,
                                                             0);
-}
 
-static void _update_display2_transforms(dt_colorspaces_t *self)
-{
-  if(self->transform_srgb_to_display2) cmsDeleteTransform(self->transform_srgb_to_display2);
-  self->transform_srgb_to_display2 = NULL;
-
-  if(self->transform_adobe_rgb_to_display2) cmsDeleteTransform(self->transform_adobe_rgb_to_display2);
-  self->transform_adobe_rgb_to_display2 = NULL;
-
-  const dt_colorspaces_color_profile_t *display2_dt_profile
-      = _get_profile(self, self->display2_type, self->display2_filename, DT_PROFILE_DIRECTION_DISPLAY2);
-  if(!display2_dt_profile) return;
-  cmsHPROFILE display2_profile = display2_dt_profile->profile;
-  if(!display2_profile) return;
-
-  self->transform_srgb_to_display2
-      = cmsCreateTransform(_get_profile(self, DT_COLORSPACE_SRGB, "", DT_PROFILE_DIRECTION_DISPLAY2)->profile,
-                           TYPE_RGBA_8, display2_profile, TYPE_BGRA_8, self->display2_intent, 0);
-
-  self->transform_adobe_rgb_to_display2
-      = cmsCreateTransform(_get_profile(self, DT_COLORSPACE_ADOBERGB, "", DT_PROFILE_DIRECTION_DISPLAY2)->profile,
-                           TYPE_RGBA_8, display2_profile, TYPE_BGRA_8, self->display2_intent, 0);
+  self->transform_display_to_adobe_rgb = cmsCreateTransform(display_profile,
+                                                            TYPE_BGRA_8,
+                                                            _get_profile(self, DT_COLORSPACE_ADOBERGB, "",
+                                                                         DT_PROFILE_DIRECTION_DISPLAY)->profile,
+                                                            TYPE_RGBA_8,
+                                                            self->display_intent,
+                                                            0);
 }
 
 // update cached transforms for color management of thumbnails
@@ -1067,15 +1542,64 @@ void dt_colorspaces_update_display_transforms()
   _update_display_transforms(darktable.color_profiles);
 }
 
-void dt_colorspaces_update_display2_transforms()
+void dt_colorspaces_transform_rgba_float_row(const cmsHTRANSFORM transform, const float *in, float *out,
+                                             const int width)
 {
-  _update_display2_transforms(darktable.color_profiles);
+  cmsDoTransform(transform, in, out, width);
+}
+
+__DT_CLONE_TARGETS__
+void dt_colorspaces_transform_rgba_float_image(const cmsHTRANSFORM transform, const float *image_in, float *image_out,
+                                               const int width, const int height)
+{
+  if(IS_NULL_PTR(transform) || IS_NULL_PTR(image_in) || IS_NULL_PTR(image_out) || width <= 0 || height <= 0) return;
+
+  /* Share the aliased LCMS transform explicitly. Do not read it indirectly
+   * through module state inside the loop body. */
+  __OMP_PARALLEL_FOR__()
+  for(int y = 0; y < height; y++)
+  {
+    const float *const in = image_in + (size_t)y * width * 4;
+    float *const out = image_out + (size_t)y * width * 4;
+    dt_colorspaces_transform_rgba_float_row(transform, in, out, width);
+  }
+}
+
+void dt_colorspaces_transform_rgba8_to_bgra8(const cmsHTRANSFORM transform, const uint8_t *image_in, uint8_t *image_out,
+                                             const int width, const int height)
+{
+  if(IS_NULL_PTR(image_in) || IS_NULL_PTR(image_out) || width <= 0 || height <= 0) return;
+
+  /* Same threading rule as float transforms: pass an aliased transform handle
+   * into the helper and share only that stable local state. */
+  __OMP_PARALLEL_FOR__()
+  for(int y = 0; y < height; y++)
+  {
+    const uint8_t *const restrict in = image_in + (size_t)y * width * 4u;
+    uint8_t *const restrict out = image_out + (size_t)y * width * 4u;
+
+    if(transform)
+    {
+      cmsDoTransform(transform, in, out, width);
+      for(int x = 0; x < width; x++) out[4 * x + 3] = UINT8_MAX;
+    }
+    else
+    {
+      for(int x = 0; x < width; x++)
+      {
+        out[4 * x + 0] = in[4 * x + 2];
+        out[4 * x + 1] = in[4 * x + 1];
+        out[4 * x + 2] = in[4 * x + 0];
+        out[4 * x + 3] = UINT8_MAX;
+      }
+    }
+  }
 }
 
 // make sure that darktable.color_profiles->xprofile_lock is held when calling this!
 static void _update_display_profile(guchar *tmp_data, gsize size, char *name, size_t name_size)
 {
-  g_free(darktable.color_profiles->xprofile_data);
+  dt_free(darktable.color_profiles->xprofile_data);
   darktable.color_profiles->xprofile_data = tmp_data;
   darktable.color_profiles->xprofile_size = size;
 
@@ -1101,36 +1625,9 @@ static void _update_display_profile(guchar *tmp_data, gsize size, char *name, si
   }
 }
 
-static void _update_display2_profile(guchar *tmp_data, gsize size, char *name, size_t name_size)
-{
-  g_free(darktable.color_profiles->xprofile_data2);
-  darktable.color_profiles->xprofile_data2 = tmp_data;
-  darktable.color_profiles->xprofile_size2 = size;
-
-  cmsHPROFILE profile = cmsOpenProfileFromMem(tmp_data, size);
-  if(profile)
-  {
-    for(GList *iter = darktable.color_profiles->profiles; iter; iter = g_list_next(iter))
-    {
-      dt_colorspaces_color_profile_t *p = (dt_colorspaces_color_profile_t *)iter->data;
-      if(p->type == DT_COLORSPACE_DISPLAY2)
-      {
-        if(p->profile) dt_colorspaces_cleanup_profile(p->profile);
-        p->profile = profile;
-        if(name) dt_colorspaces_get_profile_name(profile, "en", "US", name, name_size);
-
-        // update cached transforms for color management of thumbnails
-        dt_colorspaces_update_display2_transforms();
-
-        break;
-      }
-    }
-  }
-}
-
 static void cms_error_handler(cmsContext ContextID, cmsUInt32Number ErrorCode, const char *text)
 {
-  fprintf(stderr, "[lcms2] error %d: %s\n", ErrorCode, text);
+  dt_print(DT_DEBUG_COLORPROFILE, "[lcms2] error %d: %s\n", ErrorCode, text);
 }
 
 static gint _sort_profiles(gconstpointer a, gconstpointer b)
@@ -1143,8 +1640,8 @@ static gint _sort_profiles(gconstpointer a, gconstpointer b)
 
   gint result = g_strcmp0(name_a, name_b);
 
-  g_free(name_a);
-  g_free(name_b);
+  dt_free(name_a);
+  dt_free(name_b);
 
   return result;
 }
@@ -1158,12 +1655,12 @@ static GList *load_profile_from_dir(const char *subdir)
   dt_loc_get_user_config_dir(confdir, sizeof(confdir));
   dt_loc_get_datadir(datadir, sizeof(datadir));
   char *lang = getenv("LANG");
-  if(!lang) lang = "en_US";
+  if(IS_NULL_PTR(lang)) lang = "en_US";
 
   char *dirname = g_build_filename(confdir, "color", subdir, NULL);
   if(!g_file_test(dirname, G_FILE_TEST_IS_DIR))
   {
-    g_free(dirname);
+    dt_free(dirname);
     dirname = g_build_filename(datadir, "color", subdir, NULL);
   }
   GDir *dir = g_dir_open(dirname, 0, NULL);
@@ -1177,22 +1674,12 @@ static GList *load_profile_from_dir(const char *subdir)
         ;
       if(!g_ascii_strcasecmp(cc, ".icc") || !g_ascii_strcasecmp(cc, ".icm"))
       {
+        size_t end;
+        char *icc_content = dt_read_file(filename, &end);
+        if(IS_NULL_PTR(icc_content)) goto icc_loading_done;
+
         // TODO: add support for grayscale profiles, then remove _ensure_rgb_profile() from here
-        char *icc_content = NULL;
-        cmsHPROFILE tmpprof;
-
-        FILE *fd = g_fopen(filename, "rb");
-        if(!fd) goto icc_loading_done;
-
-        fseek(fd, 0, SEEK_END);
-        size_t end = ftell(fd);
-        rewind(fd);
-
-        icc_content = (char *)malloc(end * sizeof(char));
-        if(!icc_content) goto icc_loading_done;
-        if(fread(icc_content, sizeof(char), end, fd) != end) goto icc_loading_done;
-
-        tmpprof = _ensure_rgb_profile(cmsOpenProfileFromMem(icc_content, end * sizeof(char)));
+        cmsHPROFILE tmpprof = _ensure_rgb_profile(cmsOpenProfileFromMem(icc_content, sizeof(char) * end));
         if(tmpprof)
         {
           dt_colorspaces_color_profile_t *prof = (dt_colorspaces_color_profile_t *)calloc(1, sizeof(dt_colorspaces_color_profile_t));
@@ -1205,22 +1692,20 @@ static GList *load_profile_from_dir(const char *subdir)
           prof->in_pos = -1;
           prof->out_pos = -1;
           prof->display_pos = -1;
-          prof->display2_pos = -1;
           prof->category_pos = -1;
           prof->work_pos = -1;
-          temp_profiles = g_list_append(temp_profiles, prof);
+          temp_profiles = g_list_prepend(temp_profiles, prof);
         }
 
 icc_loading_done:
-        if(fd) fclose(fd);
-        free(icc_content);
+        dt_free(icc_content);
       }
-      g_free(filename);
+      dt_free(filename);
     }
     g_dir_close(dir);
     temp_profiles = g_list_sort(temp_profiles, _sort_profiles);
   }
-  g_free(dirname);
+  dt_free(dirname);
   return temp_profiles;
 }
 
@@ -1230,86 +1715,137 @@ dt_colorspaces_t *dt_colorspaces_init()
 
   dt_colorspaces_t *res = (dt_colorspaces_t *)calloc(1, sizeof(dt_colorspaces_t));
 
+  _compute_prequantized_primaries(&D65xyY, &Rec709_Primaries, &Rec709_Primaries_Prequantized);
+
   pthread_rwlock_init(&res->xprofile_lock, NULL);
 
   int in_pos = -1,
       out_pos = -1,
       display_pos = -1,
-      display2_pos = -1,
       category_pos = -1,
       work_pos = -1;
 
   // init the category profile with NULL profile, the actual profile must be retrieved dynamically by the caller
   res->profiles = g_list_append(res->profiles, _create_profile(DT_COLORSPACE_WORK, NULL, _("work profile"), -1, -1,
-                                                               -1, ++category_pos, -1, -1));
+                                                               -1, ++category_pos, -1));
 
   res->profiles = g_list_append(res->profiles, _create_profile(DT_COLORSPACE_EXPORT, NULL, _("export profile"), -1,
-                                                               -1, -1, ++category_pos, -1, -1));
+                                                               -1, -1, ++category_pos, -1));
 
   res->profiles
       = g_list_append(res->profiles, _create_profile(DT_COLORSPACE_SOFTPROOF, NULL, _("softproof profile"), -1, -1,
-                                                     -1, ++category_pos, -1, -1));
+                                                     -1, ++category_pos, -1));
 
   // init the display profile with srgb so some stupid code that runs before the real profile could be fetched has something to work with
   res->profiles = g_list_append(
       res->profiles, _create_profile(DT_COLORSPACE_DISPLAY, dt_colorspaces_create_srgb_profile(),
-                                     _("system display profile"), -1, -1, ++display_pos, ++category_pos, -1, -1));
-  res->profiles = g_list_append(
-      res->profiles, _create_profile(DT_COLORSPACE_DISPLAY2, dt_colorspaces_create_srgb_profile(),
-                                     _("system display profile"), -1, -1, -1, ++category_pos, -1, ++display2_pos));
+                                     _("System display profile (recommended)"), -1, -1, ++display_pos, ++category_pos, -1));
+
   // we want a v4 with parametric curve for input and a v2 with point trc for output
   // see http://ninedegreesbelow.com/photography/lcms-make-icc-profiles.html#profile-variants-and-versions
   // TODO: what about display?
   res->profiles
       = g_list_append(res->profiles, _create_profile(DT_COLORSPACE_SRGB, dt_colorspaces_create_srgb_profile_v4(),
-                                                     _("sRGB (e.g. JPG)"), ++in_pos, -1, -1, -1, -1, -1));
+                                                     _("sRGB (e.g. JPG)"), ++in_pos, -1, -1, -1, -1));
 
   res->profiles
       = g_list_append(res->profiles, _create_profile(DT_COLORSPACE_SRGB, dt_colorspaces_create_srgb_profile(),
-                                                     _("sRGB (web-safe)"), -1, ++out_pos, ++display_pos,
-                                                     ++category_pos, ++work_pos, ++display2_pos));
+                                                     _("sRGB"), -1, ++out_pos, ++display_pos,
+                                                     ++category_pos, ++work_pos));
 
   res->profiles = g_list_append(res->profiles,
                                 _create_profile(DT_COLORSPACE_ADOBERGB, dt_colorspaces_create_adobergb_profile(),
                                                 _("Adobe RGB (compatible)"), ++in_pos, ++out_pos, ++display_pos,
-                                                ++category_pos, ++work_pos, ++display2_pos));
+                                                ++category_pos, ++work_pos));
 
   res->profiles = g_list_append(
       res->profiles, _create_profile(DT_COLORSPACE_LIN_REC709, dt_colorspaces_create_linear_rec709_rgb_profile(),
                                      _("linear Rec709 RGB"), ++in_pos, ++out_pos, ++display_pos, ++category_pos,
-                                     ++work_pos, ++display2_pos));
+                                     ++work_pos));
 
   res->profiles = g_list_append(res->profiles, _create_profile(DT_COLORSPACE_REC709, dt_colorspaces_create_gamma_rec709_rgb_profile(),
                                      _("gamma Rec709 RGB"), ++in_pos, ++out_pos, -1, -1,
-                                     ++work_pos, -1));
+                                     ++work_pos));
+
+  res->profiles = g_list_append(res->profiles, _create_profile(DT_COLORSPACE_ITUR_BT1886, dt_colorspaces_create_itur_bt1886_rgb_profile(),
+                                     _("ITU-R BT.1886 (gamma 2.4 Rec709)"), ++in_pos, ++out_pos, -1, -1,
+                                     ++work_pos));
 
   res->profiles = g_list_append(
       res->profiles, _create_profile(DT_COLORSPACE_LIN_REC2020, dt_colorspaces_create_linear_rec2020_rgb_profile(),
                                      _("linear Rec2020 RGB"), ++in_pos, ++out_pos, ++display_pos, ++category_pos,
-                                     ++work_pos, ++display2_pos));
+                                     ++work_pos));
+
+  res->profiles = g_list_append(
+      res->profiles, _create_profile(DT_COLORSPACE_PQ_REC2020, dt_colorspaces_create_pq_rec2020_rgb_profile(),
+                                     _("PQ Rec2020 RGB"), ++in_pos, ++out_pos, ++display_pos, ++category_pos,
+                                     ++work_pos));
+
+  res->profiles = g_list_append(
+      res->profiles, _create_profile(DT_COLORSPACE_HLG_REC2020, dt_colorspaces_create_hlg_rec2020_rgb_profile(),
+                                     _("HLG Rec2020 RGB"), ++in_pos, ++out_pos, ++display_pos, ++category_pos,
+                                     ++work_pos));
+
+  res->profiles = g_list_append(
+      res->profiles, _create_profile(DT_COLORSPACE_PQ_P3, dt_colorspaces_create_pq_p3_rgb_profile(),
+                                     _("PQ P3 RGB"), ++in_pos, ++out_pos, ++display_pos, ++category_pos,
+                                     ++work_pos));
+
+  res->profiles = g_list_append(
+      res->profiles, _create_profile(DT_COLORSPACE_HLG_P3, dt_colorspaces_create_hlg_p3_rgb_profile(),
+                                     _("HLG P3 RGB"), ++in_pos, ++out_pos, ++display_pos, ++category_pos,
+                                     ++work_pos));
+
+  res->profiles = g_list_append(
+      res->profiles, _create_profile(DT_COLORSPACE_DISPLAY_P3, dt_colorspaces_create_display_p3_rgb_profile(),
+                                     _("Display P3 RGB"), ++in_pos, ++out_pos, ++display_pos, ++category_pos,
+                                     ++work_pos));
 
   res->profiles = g_list_append(
      res->profiles, _create_profile(DT_COLORSPACE_PROPHOTO_RGB, dt_colorspaces_create_linear_prophoto_rgb_profile(),
-                                    _("linear prophoto RGB"), ++in_pos, ++out_pos, ++display_pos, ++category_pos,
-                                    ++work_pos, ++display2_pos));
+                                    _("linear ProPhoto RGB"), ++in_pos, ++out_pos, ++display_pos, ++category_pos,
+                                    ++work_pos));
 
   res->profiles = g_list_append(
       res->profiles,
       _create_profile(DT_COLORSPACE_XYZ, dt_colorspaces_create_xyz_profile(), _("linear XYZ"), ++in_pos,
-                      dt_conf_get_bool("allow_lab_output") ? ++out_pos : -1, -1, -1, -1, -1));
+                      dt_conf_get_bool("allow_lab_output") ? ++out_pos : -1, -1, -1, -1));
 
   res->profiles = g_list_append(
       res->profiles, _create_profile(DT_COLORSPACE_LAB, dt_colorspaces_create_lab_profile(), _("Lab"), ++in_pos,
-                                     dt_conf_get_bool("allow_lab_output") ? ++out_pos : -1, -1, -1, -1, -1));
+                                     dt_conf_get_bool("allow_lab_output") ? ++out_pos : -1, -1, -1, -1));
 
   res->profiles = g_list_append(
       res->profiles, _create_profile(DT_COLORSPACE_INFRARED, dt_colorspaces_create_linear_infrared_profile(),
-                                     _("linear infrared BGR"), ++in_pos, -1, -1, -1, -1, -1));
+                                     _("linear infrared BGR"), ++in_pos, -1, -1, -1, -1));
 
   res->profiles
       = g_list_append(res->profiles, _create_profile(DT_COLORSPACE_BRG, dt_colorspaces_create_brg_profile(),
                                                      _("BRG (for testing)"), ++in_pos, ++out_pos, ++display_pos,
-                                                     -1, -1, ++display2_pos));
+                                                     -1, -1));
+
+  // init display profile and softproof/gama checking from conf
+  res->display_type = dt_conf_get_int("ui_last/color/display_type");
+  res->softproof_type = dt_conf_get_int("ui_last/color/softproof_type");
+  const char *tmp = dt_conf_get_string_const("ui_last/color/display_filename");
+  g_strlcpy(res->display_filename, tmp, sizeof(res->display_filename));
+  tmp = dt_conf_get_string_const("ui_last/color/softproof_filename");
+  g_strlcpy(res->softproof_filename, tmp, sizeof(res->softproof_filename));
+  res->display_intent = dt_conf_get_int("ui_last/color/display_intent");
+  res->softproof_intent = dt_conf_get_int("ui_last/color/softproof_intent");
+  res->mode = dt_conf_get_int("ui_last/color/mode");
+
+  // sanity checks to ensure the profile filenames are present
+
+  if((unsigned int)res->display_type >= DT_COLORSPACE_LAST
+     || (res->display_type == DT_COLORSPACE_FILE
+         && (!res->display_filename[0] || !g_file_test(res->display_filename, G_FILE_TEST_IS_REGULAR))))
+    res->display_type = DT_COLORSPACE_DISPLAY;
+
+  if((unsigned int)res->softproof_type >= DT_COLORSPACE_LAST
+     || (res->softproof_type == DT_COLORSPACE_FILE
+         && (!res->softproof_filename[0] || !g_file_test(res->softproof_filename, G_FILE_TEST_IS_REGULAR))))
+    res->softproof_type = DT_COLORSPACE_SRGB;
 
   // temporary list of profiles to be added, we keep this separate to be able to sort it before adding
   GList *temp_profiles;
@@ -1328,62 +1864,38 @@ dt_colorspaces_t *dt_colorspaces_init()
   for(GList *iter = temp_profiles; iter; iter = g_list_next(iter))
   {
     dt_colorspaces_color_profile_t *prof = (dt_colorspaces_color_profile_t *)iter->data;
+    // FIXME: do want to filter out non-RGB profiles for cases besides histogram profile? colorin is OK with RGB or XYZ, print is OK with anything which LCMS likes, otherwise things are more choosey
+    const cmsColorSpaceSignature color_space = cmsGetColorSpace(prof->profile);
+    // The histogram profile is used for histogram, clipping indicators and the global color picker.
+    // Some of these also assume a matrix profile. LUT profiles don't make much sense in these applications
+    // so filter out any profile that doesn't implement the relative colorimetric intent as a matrix (+ TRC).
+    // For discussion, see e.g.
+    // https://github.com/darktable-org/darktable/issues/7660#issuecomment-760143437
+    // For the working profile we also require a matrix profile.
+    const gboolean is_valid_matrix_profile
+        = dt_colorspaces_get_matrix_from_output_profile(prof->profile, NULL, NULL, NULL, NULL, 0) == 0
+          && dt_colorspaces_get_matrix_from_input_profile(prof->profile, NULL, NULL, NULL, NULL, 0) == 0;
     prof->out_pos = ++out_pos;
     prof->display_pos = ++display_pos;
-    prof->display2_pos = ++display2_pos;
-    prof->category_pos = ++category_pos;
-    prof->work_pos = ++work_pos;
+    if(is_valid_matrix_profile)
+    {
+      prof->category_pos = ++category_pos;
+      prof->work_pos = ++work_pos;
+    }
+    else
+    {
+      dt_print(DT_DEBUG_DEV,
+               "output profile `%s' color space `%c%c%c%c' not supported for work or histogram profile\n",
+               prof->name, (char)(color_space >> 24), (char)(color_space >> 16), (char)(color_space >> 8),
+               (char)(color_space));
+    }
   }
   res->profiles = g_list_concat(res->profiles, temp_profiles);
 
-  // init display profile and softproof/gama checking from conf
-  res->display_type = dt_conf_get_int("ui_last/color/display_type");
-  res->display2_type = dt_conf_get_int("ui_last/color/display2_type");
-  res->softproof_type = dt_conf_get_int("ui_last/color/softproof_type");
-  res->histogram_type = dt_conf_get_int("ui_last/color/histogram_type");
-  char *tmp = dt_conf_get_string("ui_last/color/display_filename");
-  g_strlcpy(res->display_filename, tmp, sizeof(res->display_filename));
-  g_free(tmp);
-  tmp = dt_conf_get_string("ui_last/color/display2_filename");
-  g_strlcpy(res->display2_filename, tmp, sizeof(res->display2_filename));
-  g_free(tmp);
-  tmp = dt_conf_get_string("ui_last/color/softproof_filename");
-  g_strlcpy(res->softproof_filename, tmp, sizeof(res->softproof_filename));
-  g_free(tmp);
-  tmp = dt_conf_get_string("ui_last/color/histogram_filename");
-  g_strlcpy(res->histogram_filename, tmp, sizeof(res->histogram_filename));
-  g_free(tmp);
-  res->display_intent = dt_conf_get_int("ui_last/color/display_intent");
-  res->display2_intent = dt_conf_get_int("ui_last/color/display2_intent");
-  res->softproof_intent = dt_conf_get_int("ui_last/color/softproof_intent");
-  res->mode = dt_conf_get_int("ui_last/color/mode");
-
-  // sanity checks to ensure the profile filenames are present
-
-  if((unsigned int)res->display_type >= DT_COLORSPACE_LAST
-    || (res->display_type == DT_COLORSPACE_FILE
-        && (!res->display_filename[0] || !g_file_test(res->display_filename, G_FILE_TEST_IS_REGULAR))))
-    res->display_type = DT_COLORSPACE_DISPLAY;
-
-  if((unsigned int)res->display2_type >= DT_COLORSPACE_LAST
-     || (res->display2_type == DT_COLORSPACE_FILE
-         && (!res->display2_filename[0] || !g_file_test(res->display2_filename, G_FILE_TEST_IS_REGULAR))))
-    res->display2_type = DT_COLORSPACE_DISPLAY2;
-
-  if((unsigned int)res->softproof_type >= DT_COLORSPACE_LAST
-    || (res->softproof_type == DT_COLORSPACE_FILE
-        && (!res->softproof_filename[0] || !g_file_test(res->softproof_filename, G_FILE_TEST_IS_REGULAR))))
-    res->softproof_type = DT_COLORSPACE_SRGB;
-
-  if((unsigned int)res->histogram_type >= DT_COLORSPACE_LAST
-    || (res->histogram_type == DT_COLORSPACE_FILE
-        && (!res->histogram_filename[0] || !g_file_test(res->histogram_filename, G_FILE_TEST_IS_REGULAR))))
-    res->histogram_type = DT_COLORSPACE_SRGB;
 
   if((unsigned int)res->mode > DT_PROFILE_GAMUTCHECK) res->mode = DT_PROFILE_NORMAL;
 
   _update_display_transforms(res);
-  _update_display2_transforms(res);
 
   return res;
 }
@@ -1392,15 +1904,10 @@ void dt_colorspaces_cleanup(dt_colorspaces_t *self)
 {
   // remember display profile and softproof/gama checking from conf
   dt_conf_set_int("ui_last/color/display_type", self->display_type);
-  dt_conf_set_int("ui_last/color/display2_type", self->display2_type);
   dt_conf_set_int("ui_last/color/softproof_type", self->softproof_type);
-  dt_conf_set_int("ui_last/color/histogram_type", self->histogram_type);
   dt_conf_set_string("ui_last/color/display_filename", self->display_filename);
-  dt_conf_set_string("ui_last/color/display2_filename", self->display2_filename);
   dt_conf_set_string("ui_last/color/softproof_filename", self->softproof_filename);
-  dt_conf_set_string("ui_last/color/histogram_filename", self->histogram_filename);
   dt_conf_set_int("ui_last/color/display_intent", self->display_intent);
-  dt_conf_set_int("ui_last/color/display2_intent", self->display2_intent);
   dt_conf_set_int("ui_last/color/softproof_intent", self->softproof_intent);
   dt_conf_set_int("ui_last/color/mode", self->mode);
 
@@ -1410,100 +1917,135 @@ void dt_colorspaces_cleanup(dt_colorspaces_t *self)
   if(self->transform_adobe_rgb_to_display) cmsDeleteTransform(self->transform_adobe_rgb_to_display);
   self->transform_adobe_rgb_to_display = NULL;
 
-  if(self->transform_srgb_to_display2) cmsDeleteTransform(self->transform_srgb_to_display2);
-  self->transform_srgb_to_display2 = NULL;
+  if(self->transform_display_to_adobe_rgb) cmsDeleteTransform(self->transform_display_to_adobe_rgb);
+  self->transform_display_to_adobe_rgb = NULL;
 
-  if(self->transform_adobe_rgb_to_display2) cmsDeleteTransform(self->transform_adobe_rgb_to_display2);
-  self->transform_adobe_rgb_to_display2 = NULL;
+  if(self->transform_xyz_to_display) cmsDeleteTransform(self->transform_xyz_to_display);
+  self->transform_xyz_to_display = NULL;
 
   for(GList *iter = self->profiles; iter; iter = g_list_next(iter))
   {
     dt_colorspaces_color_profile_t *p = (dt_colorspaces_color_profile_t *)iter->data;
-    dt_colorspaces_cleanup_profile(p->profile);
+    if(p) dt_colorspaces_cleanup_profile(p->profile);
   }
-  g_list_free_full(self->profiles, free);
+  g_list_free_full(self->profiles, dt_free_gpointer);
+  self->profiles = NULL;
 
   pthread_rwlock_destroy(&self->xprofile_lock);
-  g_free(self->colord_profile_file);
-  g_free(self->xprofile_data);
+  dt_free(self->colord_profile_file);
+  dt_free(self->xprofile_data);
 
-  g_free(self->colord_profile_file2);
-  g_free(self->xprofile_data2);
-
-  free(self);
+  dt_free(self);
 }
 
-const char *dt_colorspaces_get_name(dt_colorspaces_color_profile_type_t type, const char *filename)
+const char *dt_colorspaces_get_name(dt_colorspaces_color_profile_type_t type,
+                                    const char *filename)
 {
-  if(type == DT_COLORSPACE_NONE)
-    return NULL;
-  else if(type != DT_COLORSPACE_FILE)
-    return _(_profile_names[type]);
-  else
-    return filename;
+  switch (type)
+  {
+    case DT_COLORSPACE_NONE:
+      return NULL;
+    case DT_COLORSPACE_FILE:
+      return filename;
+    case DT_COLORSPACE_SRGB:
+      return _("sRGB");
+    case DT_COLORSPACE_ADOBERGB:
+      return _("Adobe RGB (compatible)");
+    case DT_COLORSPACE_LIN_REC709:
+      return _("linear Rec709 RGB");
+    case DT_COLORSPACE_LIN_REC2020:
+      return _("linear Rec2020 RGB");
+    case DT_COLORSPACE_XYZ:
+      return _("linear XYZ");
+    case DT_COLORSPACE_LAB:
+      return _("Lab");
+    case DT_COLORSPACE_INFRARED:
+      return _("linear infrared BGR");
+    case DT_COLORSPACE_DISPLAY:
+      return _("System display profile (recommended)");
+    case DT_COLORSPACE_EMBEDDED_ICC:
+      return _("embedded ICC profile");
+    case DT_COLORSPACE_EMBEDDED_MATRIX:
+      return _("embedded matrix");
+    case DT_COLORSPACE_STANDARD_MATRIX:
+      return _("standard color matrix");
+    case DT_COLORSPACE_ENHANCED_MATRIX:
+      return _("enhanced color matrix");
+    case DT_COLORSPACE_VENDOR_MATRIX:
+      return _("vendor color matrix");
+    case DT_COLORSPACE_ALTERNATE_MATRIX:
+      return _("alternate color matrix");
+    case DT_COLORSPACE_BRG:
+      return _("BRG (experimental)");
+    case DT_COLORSPACE_EXPORT:
+      return _("export profile");
+    case DT_COLORSPACE_SOFTPROOF:
+      return _("softproof profile");
+    case DT_COLORSPACE_WORK:
+      return _("work profile");
+    case DT_COLORSPACE_DISPLAY2:
+      return _("Not used. Shouldn't be here.");
+    case DT_COLORSPACE_REC709:
+      return _("Rec709 RGB");
+    case DT_COLORSPACE_PROPHOTO_RGB:
+      return _("linear ProPhoto RGB");
+    case DT_COLORSPACE_PQ_REC2020:
+      return _("PQ Rec2020");
+    case DT_COLORSPACE_HLG_REC2020:
+      return _("HLG Rec2020");
+    case DT_COLORSPACE_PQ_P3:
+      return _("PQ P3");
+    case DT_COLORSPACE_HLG_P3:
+      return _("HLG P3");
+    case DT_COLORSPACE_DISPLAY_P3:
+      return _("Display P3");
+    case DT_COLORSPACE_ITUR_BT1886:
+      return _("ITU-R BT.1886");
+    case DT_COLORSPACE_LAST:
+      break;
+  }
+
+  return NULL;
 }
 
 #ifdef USE_COLORDGTK
 static void dt_colorspaces_get_display_profile_colord_callback(GObject *source, GAsyncResult *res, gpointer user_data)
 {
-  const dt_colorspaces_color_profile_type_t profile_type
-      = (dt_colorspaces_color_profile_type_t)GPOINTER_TO_INT(user_data);
-
   pthread_rwlock_wrlock(&darktable.color_profiles->xprofile_lock);
 
   int profile_changed = 0;
   CdWindow *window = CD_WINDOW(source);
   GError *error = NULL;
   CdProfile *profile = cd_window_get_profile_finish(window, res, &error);
-  if(error == NULL && profile != NULL)
+  if(IS_NULL_PTR(error) && !IS_NULL_PTR(profile))
   {
     const gchar *filename = cd_profile_get_filename(profile);
     if(filename)
     {
-      if((profile_type == DT_COLORSPACE_DISPLAY2
-          && g_strcmp0(filename, darktable.color_profiles->colord_profile_file2))
-         || (profile_type != DT_COLORSPACE_DISPLAY2
-             && g_strcmp0(filename, darktable.color_profiles->colord_profile_file)))
+      if(g_strcmp0(filename, darktable.color_profiles->colord_profile_file))
       {
         /* the profile has changed (either because the user changed the colord settings or because we are on a
          * different screen now) */
         // update darktable.color_profiles->colord_profile_file
-        if(profile_type == DT_COLORSPACE_DISPLAY2)
-        {
-          g_free(darktable.color_profiles->colord_profile_file2);
-          darktable.color_profiles->colord_profile_file2 = g_strdup(filename);
-        }
-        else
-        {
-          g_free(darktable.color_profiles->colord_profile_file);
-          darktable.color_profiles->colord_profile_file = g_strdup(filename);
-        }
+        dt_free(darktable.color_profiles->colord_profile_file);
+        darktable.color_profiles->colord_profile_file = g_strdup(filename);
+
         // read the file
         guchar *tmp_data = NULL;
         gsize size;
         g_file_get_contents(filename, (gchar **)&tmp_data, &size, NULL);
-        if(profile_type == DT_COLORSPACE_DISPLAY2)
-        {
-          profile_changed = size > 0 && (darktable.color_profiles->xprofile_size2 != size
-                                         || memcmp(darktable.color_profiles->xprofile_data2, tmp_data, size) != 0);
-        }
-        else
-        {
-          profile_changed = size > 0 && (darktable.color_profiles->xprofile_size != size
-                                         || memcmp(darktable.color_profiles->xprofile_data, tmp_data, size) != 0);
-        }
+        profile_changed = size > 0 && (darktable.color_profiles->xprofile_size != size
+                                        || memcmp(darktable.color_profiles->xprofile_data, tmp_data, size) != 0);
+
         if(profile_changed)
         {
-          if(profile_type == DT_COLORSPACE_DISPLAY2)
-            _update_display2_profile(tmp_data, size, NULL, 0);
-          else
-            _update_display_profile(tmp_data, size, NULL, 0);
+          _update_display_profile(tmp_data, size, NULL, 0);
           dt_print(DT_DEBUG_CONTROL,
                    "[color profile] colord gave us a new screen profile: '%s' (size: %zu)\n", filename, size);
         }
         else
         {
-          g_free(tmp_data);
+          dt_free(tmp_data);
         }
       }
     }
@@ -1513,11 +2055,11 @@ static void dt_colorspaces_get_display_profile_colord_callback(GObject *source, 
 
   pthread_rwlock_unlock(&darktable.color_profiles->xprofile_lock);
 
-  if(profile_changed) dt_control_signal_raise(darktable.signals, DT_SIGNAL_CONTROL_PROFILE_CHANGED);
+  if(profile_changed) DT_DEBUG_CONTROL_SIGNAL_RAISE(darktable.signals, DT_SIGNAL_CONTROL_PROFILE_CHANGED);
 }
 #endif
 
-#if GTK_CHECK_VERSION(3, 22, 0) && defined GDK_WINDOWING_X11
+#if defined GDK_WINDOWING_X11
 static int _gtk_get_monitor_num(GdkMonitor *monitor)
 {
   GdkDisplay *display;
@@ -1558,34 +2100,27 @@ void dt_colorspaces_set_display_profile(const dt_colorspaces_color_profile_type_
   gboolean use_xatom = TRUE;
 #if defined USE_COLORDGTK
   gboolean use_colord = TRUE;
-  gchar *display_profile_source = (profile_type == DT_COLORSPACE_DISPLAY2)
-                                      ? dt_conf_get_string("ui_last/display2_profile_source")
-                                      : dt_conf_get_string("ui_last/display_profile_source");
+  const char *display_profile_source = dt_conf_get_string_const("ui_last/display_profile_source");
+
   if(display_profile_source)
   {
     if(!strcmp(display_profile_source, "xatom"))
       use_colord = FALSE;
     else if(!strcmp(display_profile_source, "colord"))
       use_xatom = FALSE;
-    g_free(display_profile_source);
   }
 #endif
 
   /* let's have a look at the xatom, just in case ... */
   if(use_xatom)
   {
-    GtkWidget *widget = (profile_type == DT_COLORSPACE_DISPLAY2) ? darktable.develop->second_window.second_wnd
-                                                                 : dt_ui_center(darktable.gui->ui);
+    GtkWidget *widget = dt_ui_center(darktable.gui->ui);
     GdkWindow *window = gtk_widget_get_window(widget);
     GdkScreen *screen = gtk_widget_get_screen(widget);
-    if(screen == NULL) screen = gdk_screen_get_default();
+    if(IS_NULL_PTR(screen)) screen = gdk_screen_get_default();
 
-#if GTK_CHECK_VERSION(3, 22, 0)
     GdkDisplay *display = gtk_widget_get_display(widget);
     int monitor = _gtk_get_monitor_num(gdk_display_get_monitor_at_window(display, window));
-#else
-    int monitor = gdk_screen_get_monitor_at_window(screen, window);
-#endif
 
     char *atom_name;
     if(monitor > 0)
@@ -1599,7 +2134,7 @@ void dt_colorspaces_set_display_profile(const dt_colorspaces_color_profile_type_
     gint format = 0;
     gdk_property_get(gdk_screen_get_root_window(screen), gdk_atom_intern(atom_name, FALSE), GDK_NONE, 0,
                      64 * 1024 * 1024, FALSE, &type, &format, &buffer_size, &buffer);
-    g_free(atom_name);
+    dt_free(atom_name);
   }
 
 #ifdef USE_COLORDGTK
@@ -1607,9 +2142,7 @@ void dt_colorspaces_set_display_profile(const dt_colorspaces_color_profile_type_
   if(use_colord)
   {
     CdWindow *window = cd_window_new();
-    GtkWidget *center_widget = (profile_type == DT_COLORSPACE_DISPLAY2)
-                                   ? darktable.develop->second_window.second_wnd
-                                   : dt_ui_center(darktable.gui->ui);
+    GtkWidget *center_widget = dt_ui_center(darktable.gui->ui);
     cd_window_get_profile(window, center_widget, NULL, dt_colorspaces_get_display_profile_colord_callback,
                           GINT_TO_POINTER(profile_type));
   }
@@ -1619,7 +2152,7 @@ void dt_colorspaces_set_display_profile(const dt_colorspaces_color_profile_type_
 #if 0
   GtkWidget *widget = (profile_type == DT_COLORSPACE_DISPLAY2) ? darktable.develop->second_window.second_wnd : dt_ui_center(darktable.gui->ui);
   GdkScreen *screen = gtk_widget_get_screen(widget);
-  if(screen == NULL) screen = gdk_screen_get_default();
+  if(IS_NULL_PTR(screen)) screen = gdk_screen_get_default();
   int monitor = gdk_screen_get_monitor_at_window(screen, gtk_widget_get_window(widget));
 
   CGDirectDisplayID ids[monitor + 1];
@@ -1627,7 +2160,7 @@ void dt_colorspaces_set_display_profile(const dt_colorspaces_color_profile_type_
   CMProfileRef prof = NULL;
   if(CGGetOnlineDisplayList(monitor + 1, &ids[0], &total_ids) == kCGErrorSuccess && total_ids == monitor + 1)
     CMGetProfileByAVID(ids[monitor], &prof);
-  if(prof != NULL)
+  if(!IS_NULL_PTR(prof))
   {
     CFDataRef data;
     data = CMProfileCopyICCData(NULL, prof);
@@ -1644,8 +2177,17 @@ void dt_colorspaces_set_display_profile(const dt_colorspaces_color_profile_type_
   profile_source = g_strdup("osx color profile api");
 #endif
 #elif defined G_OS_WIN32
-  HDC hdc = GetDC(NULL);
-  if(hdc != NULL)
+  //HDC hdc = GetDC(NULL);
+  GtkWidget *widget = dt_ui_center(darktable.gui->ui);
+  GdkWindow *window = gtk_widget_get_window(widget);
+  HWND hwnd = (HWND)gdk_win32_window_get_handle(window);  // get window handle
+  HMONITOR hMonitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST); // get monitor handle
+  if(IS_NULL_PTR(hMonitor)){  return;} //TODO log error
+  MONITORINFOEX monitorInfo;
+  monitorInfo.cbSize = sizeof(MONITORINFOEX);
+  if(!GetMonitorInfoW(hMonitor,(LPMONITORINFO) &monitorInfo)) { return;} //get monitor info , TODO log error
+  HDC hdc = CreateIC(L"MONITOR",monitorInfo.szDevice,NULL,NULL); // get device-info context of the monitor
+  if(!IS_NULL_PTR(hdc))
   {
     DWORD len = 0;
     GetICMProfile(hdc, &len, NULL);
@@ -1659,45 +2201,32 @@ void dt_colorspaces_set_display_profile(const dt_colorspaces_color_profile_type_
         gsize size;
         g_file_get_contents(path, (gchar **)&buffer, &size, NULL);
         buffer_size = size;
-        g_free(path);
+        dt_free(path);
       }
     }
-    g_free(wpath);
-    ReleaseDC(NULL, hdc);
+    dt_free(wpath);
+    DeleteDC(hdc);
   }
   profile_source = g_strdup("windows color profile api");
 #endif
 
-  int profile_changed = 0;
-  if(profile_type == DT_COLORSPACE_DISPLAY2)
-  {
-    profile_changed
-        = buffer_size > 0 && (darktable.color_profiles->xprofile_size2 != buffer_size
-                              || memcmp(darktable.color_profiles->xprofile_data2, buffer, buffer_size) != 0);
-  }
-  else
-  {
-    profile_changed
-        = buffer_size > 0 && (darktable.color_profiles->xprofile_size != buffer_size
+  int profile_changed = buffer_size > 0 && (darktable.color_profiles->xprofile_size != buffer_size
                               || memcmp(darktable.color_profiles->xprofile_data, buffer, buffer_size) != 0);
-  }
+
   if(profile_changed)
   {
     char name[512] = { 0 };
-    if(profile_type == DT_COLORSPACE_DISPLAY2)
-      _update_display2_profile(buffer, buffer_size, name, sizeof(name));
-    else
-      _update_display_profile(buffer, buffer_size, name, sizeof(name));
+    _update_display_profile(buffer, buffer_size, name, sizeof(name));
     dt_print(DT_DEBUG_CONTROL, "[color profile] we got a new screen profile `%s' from the %s (size: %d)\n",
              *name ? name : "(unknown)", profile_source, buffer_size);
   }
   else
   {
-    g_free(buffer);
+    dt_free(buffer);
   }
   pthread_rwlock_unlock(&darktable.color_profiles->xprofile_lock);
-  if(profile_changed) dt_control_signal_raise(darktable.signals, DT_SIGNAL_CONTROL_PROFILE_CHANGED);
-  g_free(profile_source);
+  if(profile_changed) DT_DEBUG_CONTROL_SIGNAL_RAISE(darktable.signals, DT_SIGNAL_CONTROL_PROFILE_CHANGED);
+  dt_free(profile_source);
 }
 
 static gboolean _colorspaces_is_base_name(const char *profile)
@@ -1729,7 +2258,242 @@ gboolean dt_colorspaces_is_profile_equal(const char *fullname, const char *filen
   // basename as recorded in an iop.
   return _colorspaces_is_base_name(filename)
     ? !strcmp(_colorspaces_get_base_name(fullname), filename)
-    : !strcmp(fullname, filename);
+    : !strcmp(_colorspaces_get_base_name(fullname), _colorspaces_get_base_name(filename));
+}
+
+dt_colorspaces_color_profile_type_t dt_colorspaces_cicp_to_type(const dt_colorspaces_cicp_t *cicp, const char *filename)
+{
+  switch(cicp->color_primaries)
+  {
+    /* Give up immediately if unspecified */
+    case DT_CICP_COLOR_PRIMARIES_UNSPECIFIED:
+      if(cicp->transfer_characteristics == DT_CICP_TRANSFER_CHARACTERISTICS_UNSPECIFIED
+         && cicp->matrix_coefficients == DT_CICP_MATRIX_COEFFICIENTS_UNSPECIFIED)
+        return DT_COLORSPACE_NONE;
+      break; /* unspecified */
+
+    /* REC709 */
+    case DT_CICP_COLOR_PRIMARIES_REC709:
+
+      switch(cicp->transfer_characteristics)
+      {
+        /* SRGB */
+        case DT_CICP_TRANSFER_CHARACTERISTICS_SRGB:
+
+          switch(cicp->matrix_coefficients)
+          {
+            case DT_CICP_MATRIX_COEFFICIENTS_IDENTITY: /* support RGB (4:4:4 or lossless) */
+            case DT_CICP_MATRIX_COEFFICIENTS_REC709:
+            case DT_CICP_MATRIX_COEFFICIENTS_SYCC:
+            case DT_CICP_MATRIX_COEFFICIENTS_REC601: /* support equivalents just in case of mistagging */
+            case DT_CICP_MATRIX_COEFFICIENTS_CHROMA_DERIVED_NCL: /* support incorrectly tagged files */
+            case DT_CICP_MATRIX_COEFFICIENTS_UNSPECIFIED:
+              return DT_COLORSPACE_SRGB;
+            default:
+              break;
+          }
+
+          break; /* SRGB */
+
+        /* REC709 */
+        case DT_CICP_TRANSFER_CHARACTERISTICS_REC709:
+        case DT_CICP_TRANSFER_CHARACTERISTICS_REC601:      /* support equivalents just in case of mistagging */
+        case DT_CICP_TRANSFER_CHARACTERISTICS_REC2020_10B: /* support equivalents just in case of mistagging */
+        case DT_CICP_TRANSFER_CHARACTERISTICS_REC2020_12B: /* support equivalents just in case of mistagging */
+
+          switch(cicp->matrix_coefficients)
+          {
+            case DT_CICP_MATRIX_COEFFICIENTS_IDENTITY: /* support RGB (4:4:4 or lossless) */
+            case DT_CICP_MATRIX_COEFFICIENTS_REC709:
+            case DT_CICP_MATRIX_COEFFICIENTS_CHROMA_DERIVED_NCL:
+            case DT_CICP_MATRIX_COEFFICIENTS_UNSPECIFIED:
+              return DT_COLORSPACE_REC709;
+            default:
+              break;
+          }
+
+          break; /* REC709 */
+
+        /* LINEAR REC709 */
+        case DT_CICP_TRANSFER_CHARACTERISTICS_LINEAR:
+
+          switch(cicp->matrix_coefficients)
+          {
+            case DT_CICP_MATRIX_COEFFICIENTS_IDENTITY: /* support RGB (4:4:4 or lossless) */
+            case DT_CICP_MATRIX_COEFFICIENTS_REC709:
+            case DT_CICP_MATRIX_COEFFICIENTS_CHROMA_DERIVED_NCL:
+            case DT_CICP_MATRIX_COEFFICIENTS_UNSPECIFIED:
+              return DT_COLORSPACE_LIN_REC709;
+            default:
+              break;
+          }
+
+          break; /* LINEAR REC709 */
+
+        default:
+          break;
+      }
+
+      break; /* REC709 */
+
+    /* REC2020 */
+    case DT_CICP_COLOR_PRIMARIES_REC2020:
+
+      switch(cicp->transfer_characteristics)
+      {
+        /* LINEAR REC2020 */
+        case DT_CICP_TRANSFER_CHARACTERISTICS_LINEAR:
+
+          switch(cicp->matrix_coefficients)
+          {
+            case DT_CICP_MATRIX_COEFFICIENTS_IDENTITY: /* support RGB (4:4:4 or lossless) */
+            case DT_CICP_MATRIX_COEFFICIENTS_REC2020_NCL:
+            case DT_CICP_MATRIX_COEFFICIENTS_CHROMA_DERIVED_NCL:
+            case DT_CICP_MATRIX_COEFFICIENTS_UNSPECIFIED:
+              return DT_COLORSPACE_LIN_REC2020;
+            default:
+              break;
+          }
+
+          break; /* LINEAR REC2020 */
+
+        /* PQ REC2020 */
+        case DT_CICP_TRANSFER_CHARACTERISTICS_PQ:
+
+          switch(cicp->matrix_coefficients)
+          {
+            case DT_CICP_MATRIX_COEFFICIENTS_IDENTITY: /* support RGB (4:4:4 or lossless) */
+            case DT_CICP_MATRIX_COEFFICIENTS_REC2020_NCL:
+            case DT_CICP_MATRIX_COEFFICIENTS_CHROMA_DERIVED_NCL:
+            case DT_CICP_MATRIX_COEFFICIENTS_UNSPECIFIED:
+              return DT_COLORSPACE_PQ_REC2020;
+            default:
+              break;
+          }
+
+          break; /* PQ REC2020 */
+
+        /* HLG REC2020 */
+        case DT_CICP_TRANSFER_CHARACTERISTICS_HLG:
+
+          switch(cicp->matrix_coefficients)
+          {
+            case DT_CICP_MATRIX_COEFFICIENTS_IDENTITY: /* support RGB (4:4:4 or lossless) */
+            case DT_CICP_MATRIX_COEFFICIENTS_REC2020_NCL:
+            case DT_CICP_MATRIX_COEFFICIENTS_CHROMA_DERIVED_NCL:
+            case DT_CICP_MATRIX_COEFFICIENTS_UNSPECIFIED:
+              return DT_COLORSPACE_HLG_REC2020;
+            default:
+              break;
+          }
+
+          break; /* HLG REC2020 */
+
+        default:
+          break;
+      }
+
+      break; /* REC2020 */
+
+    /* P3 */
+    case DT_CICP_COLOR_PRIMARIES_P3:
+
+      switch(cicp->transfer_characteristics)
+      {
+        /* PQ P3 */
+        case DT_CICP_TRANSFER_CHARACTERISTICS_PQ:
+
+          switch(cicp->matrix_coefficients)
+          {
+            case DT_CICP_MATRIX_COEFFICIENTS_IDENTITY: /* support RGB (4:4:4 or lossless) */
+            case DT_CICP_MATRIX_COEFFICIENTS_REC709:
+            case DT_CICP_MATRIX_COEFFICIENTS_SYCC:
+            case DT_CICP_MATRIX_COEFFICIENTS_REC601:
+            case DT_CICP_MATRIX_COEFFICIENTS_CHROMA_DERIVED_NCL:
+            case DT_CICP_MATRIX_COEFFICIENTS_UNSPECIFIED:
+              return DT_COLORSPACE_PQ_P3;
+            default:
+              break;
+          }
+
+          break; /* PQ P3 */
+
+        /* HLG P3 */
+        case DT_CICP_TRANSFER_CHARACTERISTICS_HLG:
+
+          switch(cicp->matrix_coefficients)
+          {
+            case DT_CICP_MATRIX_COEFFICIENTS_IDENTITY: /* support RGB (4:4:4 or lossless) */
+            case DT_CICP_MATRIX_COEFFICIENTS_REC709:
+            case DT_CICP_MATRIX_COEFFICIENTS_SYCC:
+            case DT_CICP_MATRIX_COEFFICIENTS_REC601:
+            case DT_CICP_MATRIX_COEFFICIENTS_CHROMA_DERIVED_NCL:
+            case DT_CICP_MATRIX_COEFFICIENTS_UNSPECIFIED:
+              return DT_COLORSPACE_HLG_P3;
+            default:
+              break;
+          }
+
+          break; /* HLG P3 */
+
+        /* Display P3 */
+        case DT_CICP_TRANSFER_CHARACTERISTICS_SRGB:
+
+          switch(cicp->matrix_coefficients)
+          {
+            case DT_CICP_MATRIX_COEFFICIENTS_IDENTITY: /* support RGB (4:4:4 or lossless) */
+            case DT_CICP_MATRIX_COEFFICIENTS_REC709:
+            case DT_CICP_MATRIX_COEFFICIENTS_SYCC:
+            case DT_CICP_MATRIX_COEFFICIENTS_REC601:
+            case DT_CICP_MATRIX_COEFFICIENTS_CHROMA_DERIVED_NCL:
+            case DT_CICP_MATRIX_COEFFICIENTS_UNSPECIFIED:
+              return DT_COLORSPACE_DISPLAY_P3;
+            default:
+              break;
+          }
+
+          break; /* Display P3 */
+
+        default:
+          break;
+      }
+
+      break; /* P3 */
+
+    /* XYZ */
+    case DT_CICP_COLOR_PRIMARIES_XYZ:
+
+      switch(cicp->transfer_characteristics)
+      {
+        /* LINEAR XYZ */
+        case DT_CICP_TRANSFER_CHARACTERISTICS_LINEAR:
+
+          switch(cicp->matrix_coefficients)
+          {
+            case DT_CICP_MATRIX_COEFFICIENTS_IDENTITY:
+            case DT_CICP_MATRIX_COEFFICIENTS_UNSPECIFIED:
+              return DT_COLORSPACE_XYZ;
+            default:
+              break;
+          }
+
+          break; /* LINEAR XYZ */
+
+        default:
+          break;
+      }
+
+      break; /* XYZ */
+
+    default:
+      break;
+  }
+
+  if(!IS_NULL_PTR(filename))
+    dt_print(DT_DEBUG_IMAGEIO, "[colorin] unsupported CICP color profile for `%s': %d/%d/%d\n", filename,
+             cicp->color_primaries, cicp->transfer_characteristics, cicp->matrix_coefficients);
+
+  return DT_COLORSPACE_NONE;
 }
 
 static const dt_colorspaces_color_profile_t *_get_profile(dt_colorspaces_t *self,
@@ -1743,8 +2507,7 @@ static const dt_colorspaces_color_profile_t *_get_profile(dt_colorspaces_t *self
     if(((direction & DT_PROFILE_DIRECTION_IN && p->in_pos > -1)
         || (direction & DT_PROFILE_DIRECTION_OUT && p->out_pos > -1)
         || (direction & DT_PROFILE_DIRECTION_WORK && p->work_pos > -1)
-        || (direction & DT_PROFILE_DIRECTION_DISPLAY && p->display_pos > -1)
-        || (direction & DT_PROFILE_DIRECTION_DISPLAY2 && p->display2_pos > -1))
+        || (direction & DT_PROFILE_DIRECTION_DISPLAY && p->display_pos > -1))
        && (p->type == type
            && (type != DT_COLORSPACE_FILE || dt_colorspaces_is_profile_equal(p->filename, filename))))
     {
@@ -1763,9 +2526,10 @@ const dt_colorspaces_color_profile_t *dt_colorspaces_get_profile(dt_colorspaces_
 }
 
 // Copied from dcraw's pseudoinverse()
+__DT_CLONE_TARGETS__
 static void dt_colorspaces_pseudoinverse(double (*in)[3], double (*out)[3], int size)
 {
-  double work[3][6], num;
+  double work[3][6];
 
   for(int i = 0; i < 3; i++) {
     for(int j = 0; j < 6; j++)
@@ -1775,7 +2539,7 @@ static void dt_colorspaces_pseudoinverse(double (*in)[3], double (*out)[3], int 
         work[i][j] += in[k][i] * in[k][j];
   }
   for(int i = 0; i < 3; i++) {
-    num = work[i][i];
+    double num = work[i][i];
     for(int j = 0; j < 6; j++)
       work[i][j] /= num;
     for(int k = 0; k < 3; k++) {
@@ -1794,7 +2558,7 @@ static void dt_colorspaces_pseudoinverse(double (*in)[3], double (*out)[3], int 
     }
 }
 
-int dt_colorspaces_conversion_matrices_xyz(const char *name, float in_XYZ_to_CAM[9], double XYZ_to_CAM[4][3], double CAM_to_XYZ[3][4])
+int dt_colorspaces_conversion_matrices_xyz(const float adobe_XYZ_to_CAM[4][3], float in_XYZ_to_CAM[9], double XYZ_to_CAM[4][3], double CAM_to_XYZ[3][4])
 {
   if(!isnan(in_XYZ_to_CAM[0]))
   {
@@ -1805,16 +2569,12 @@ int dt_colorspaces_conversion_matrices_xyz(const char *name, float in_XYZ_to_CAM
   }
   else
   {
-    float adobe_XYZ_to_CAM[4][3];
-    adobe_XYZ_to_CAM[0][0] = NAN;
-
-    dt_dcraw_adobe_coeff(name, (float(*)[12])adobe_XYZ_to_CAM);
     if(isnan(adobe_XYZ_to_CAM[0][0]))
       return FALSE;
 
     for(int i = 0; i < 4; i++)
       for(int j = 0; j < 3; j++)
-        XYZ_to_CAM[i][j] = (double) adobe_XYZ_to_CAM[i][j];
+        XYZ_to_CAM[i][j] = (double)adobe_XYZ_to_CAM[i][j];
   }
 
   // Invert the matrix
@@ -1828,13 +2588,41 @@ int dt_colorspaces_conversion_matrices_xyz(const char *name, float in_XYZ_to_CAM
 }
 
 // Converted from dcraw's cam_xyz_coeff()
-int dt_colorspaces_conversion_matrices_rgb(const char *name, double out_RGB_to_CAM[4][3], double out_CAM_to_RGB[3][4], double mul[4])
+// Build the camera RGB to sRGB conversion matrix
+__DT_CLONE_TARGETS__
+int dt_colorspaces_conversion_matrices_rgb(const float adobe_XYZ_to_CAM[4][3],
+                                           double out_RGB_to_CAM[4][3], double out_CAM_to_RGB[3][4],
+                                           const float *embedded_matrix,
+                                           double mul[4])
 {
   double RGB_to_CAM[4][3];
 
   float XYZ_to_CAM[4][3];
   XYZ_to_CAM[0][0] = NAN;
-  dt_dcraw_adobe_coeff(name, (float(*)[12])XYZ_to_CAM);
+
+  if(IS_NULL_PTR(embedded_matrix) || isnan(embedded_matrix[0]))
+  {
+    for(int k=0; k<4; k++)
+      for(int i=0; i<3; i++)
+        XYZ_to_CAM[k][i] = adobe_XYZ_to_CAM[k][i];
+  }
+  else
+  {
+    // keep in sync with reload_defaults from colorin.c
+    // embedded matrix is used with higher priority than standard one
+    XYZ_to_CAM[0][0] = embedded_matrix[0];
+    XYZ_to_CAM[0][1] = embedded_matrix[1];
+    XYZ_to_CAM[0][2] = embedded_matrix[2];
+
+    XYZ_to_CAM[1][0] = embedded_matrix[3];
+    XYZ_to_CAM[1][1] = embedded_matrix[4];
+    XYZ_to_CAM[1][2] = embedded_matrix[5];
+
+    XYZ_to_CAM[2][0] = embedded_matrix[6];
+    XYZ_to_CAM[2][1] = embedded_matrix[7];
+    XYZ_to_CAM[2][2] = embedded_matrix[8];
+  }
+
   if(isnan(XYZ_to_CAM[0][0]))
     return FALSE;
 
@@ -1882,7 +2670,8 @@ int dt_colorspaces_conversion_matrices_rgb(const char *name, double out_RGB_to_C
   return TRUE;
 }
 
-void dt_colorspaces_cygm_apply_coeffs_to_rgb(float *out, const float *in, int num, double RGB_to_CAM[4][3], double CAM_to_RGB[3][4], float coeffs[4])
+void dt_colorspaces_cygm_apply_coeffs_to_rgb(float *out, const float *in, int num, double RGB_to_CAM[4][3],
+                                             double CAM_to_RGB[3][4], dt_aligned_pixel_t coeffs)
 {
   // Create the CAM to RGB with applied WB matrix
   double CAM_to_RGB_WB[3][4];
@@ -1898,10 +2687,7 @@ void dt_colorspaces_cygm_apply_coeffs_to_rgb(float *out, const float *in, int nu
       for (int c=0; c<4; c++)
         RGB_to_RGB_WB[a][b] += CAM_to_RGB_WB[a][c] * RGB_to_CAM[c][b];
     }
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) shared(in, out, num, RGB_to_RGB_WB) schedule(static)
-#endif
+  __OMP_PARALLEL_FOR__()
   for(int i = 0; i < num; i++)
   {
     const float *inpos = &in[i*4];
@@ -1913,15 +2699,14 @@ void dt_colorspaces_cygm_apply_coeffs_to_rgb(float *out, const float *in, int nu
   }
 }
 
+__DT_CLONE_TARGETS__
 void dt_colorspaces_cygm_to_rgb(float *out, int num, double CAM_to_RGB[3][4])
 {
-#ifdef _OPENMP
-#pragma omp parallel for default(none) shared(out, num, CAM_to_RGB) schedule(static)
-#endif
+  __OMP_PARALLEL_FOR__()
   for(int i = 0; i < num; i++)
   {
     float *in = &out[i*4];
-    float o[3] = {0.0f,0.0f,0.0f};
+    dt_aligned_pixel_t o = {0.0f,0.0f,0.0f};
     for(int c = 0; c < 3; c++)
       for(int k = 0; k < 4; k++)
         o[c] += CAM_to_RGB[c][k] * in[k];
@@ -1932,13 +2717,11 @@ void dt_colorspaces_cygm_to_rgb(float *out, int num, double CAM_to_RGB[3][4])
 
 void dt_colorspaces_rgb_to_cygm(float *out, int num, double RGB_to_CAM[4][3])
 {
-#ifdef _OPENMP
-#pragma omp parallel for default(none) shared(out, num, RGB_to_CAM) schedule(static)
-#endif
+  __OMP_PARALLEL_FOR__()
   for(int i = 0; i < num; i++)
   {
     float *in = &out[i*3];
-    float o[4] = {0.0f,0.0f,0.0f,0.0f};
+    dt_aligned_pixel_t o = {0.0f,0.0f,0.0f,0.0f};
     for(int c = 0; c < 4; c++)
       for(int k = 0; k < 3; k++)
         o[c] += RGB_to_CAM[c][k] * in[k];
@@ -1947,6 +2730,8 @@ void dt_colorspaces_rgb_to_cygm(float *out, int num, double RGB_to_CAM[4][3])
   }
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

@@ -1,18 +1,32 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2010 johannes hanika.
-    copyright (c) 2015 LebedevRI.
-
+    Copyright (C) 2009-2011, 2014 johannes hanika.
+    Copyright (C) 2010 Henrik Andersson.
+    Copyright (C) 2012 Christian Tellefsen.
+    Copyright (C) 2012 Michal Babej.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2012, 2014-2017 Tobias Ellinghaus.
+    Copyright (C) 2012 Ulrich Pegelow.
+    Copyright (C) 2013-2016 Roman Lebedev.
+    Copyright (C) 2019, 2022, 2025-2026 Aurélien PIERRE.
+    Copyright (C) 2019-2021 Pascal Obry.
+    Copyright (C) 2019 Philippe Weyland.
+    Copyright (C) 2020 Heiko Bauke.
+    Copyright (C) 2020 Hubert Kowalski.
+    Copyright (C) 2021 Miloš Komarčević.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2023-2024 Alynx Zhou.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -25,6 +39,7 @@
 #include "common/exif.h"
 #include "common/imageio.h"
 #include "common/imageio_jpeg.h"
+#include "develop/imageop.h"         // for IOP_CS_RGB
 #include <setjmp.h>
 
 // error functions
@@ -82,10 +97,10 @@ static void dt_imageio_jpeg_term_source(j_decompress_ptr cinfo)
  * (64K), we need provisions to split it into multiple markers.  The format
  * defined by the ICC specifies one or more APP2 markers containing the
  * following data:
- *	Identifying string	ASCII "ICC_PROFILE\0"  (12 bytes)
- *	Marker sequence number	1 for first APP2, 2 for next, etc (1 byte)
- *	Number of markers	Total number of APP2's used (1 byte)
- *      Profile data		(remainder of APP2 data)
+ *  Identifying string  ASCII "ICC_PROFILE\0"  (12 bytes)
+ *  Marker sequence number  1 for first APP2, 2 for next, etc (1 byte)
+ *  Number of markers Total number of APP2's used (1 byte)
+ *      Profile data    (remainder of APP2 data)
  * Decoders should use the marker sequence numbers to reassemble the profile,
  * rather than assuming that the APP2 markers appear in the correct sequence.
  */
@@ -174,13 +189,15 @@ static int decompress_jsc(dt_imageio_jpeg_t *jpg, uint8_t *out)
 static int decompress_plain(dt_imageio_jpeg_t *jpg, uint8_t *out)
 {
   JSAMPROW row_pointer[1];
-  row_pointer[0] = (uint8_t *)malloc(jpg->dinfo.output_width * jpg->dinfo.num_components);
+  row_pointer[0] = (uint8_t *)dt_pixelpipe_cache_alloc_align_cache(
+      (size_t)jpg->dinfo.output_width * jpg->dinfo.num_components, 0);
+  if(row_pointer[0] == NULL) return 1;
   uint8_t *tmp = out;
   while(jpg->dinfo.output_scanline < jpg->dinfo.image_height)
   {
     if(jpeg_read_scanlines(&(jpg->dinfo), row_pointer, 1) != 1)
     {
-      free(row_pointer[0]);
+      dt_pixelpipe_cache_free_align(row_pointer[0]);
       return 1;
     }
     for(unsigned int i = 0; i < jpg->dinfo.image_width; i++)
@@ -189,7 +206,8 @@ static int decompress_plain(dt_imageio_jpeg_t *jpg, uint8_t *out)
     }
     tmp += 4 * jpg->width;
   }
-  free(row_pointer[0]);
+
+  dt_pixelpipe_cache_free_align(row_pointer[0]);
   return 0;
 }
 
@@ -260,6 +278,7 @@ int dt_imageio_jpeg_decompress(dt_imageio_jpeg_t *jpg, uint8_t *out)
   return 0;
 }
 
+// TODO: find out why this function is not used anymore. Where do we compress ???
 int dt_imageio_jpeg_compress(const uint8_t *in, uint8_t *out, const int width, const int height,
                              const int quality)
 {
@@ -269,7 +288,7 @@ int dt_imageio_jpeg_compress(const uint8_t *in, uint8_t *out, const int width, c
   jpg.dest.empty_output_buffer = dt_imageio_jpeg_empty_output_buffer;
   jpg.dest.term_destination = dt_imageio_jpeg_term_destination;
   jpg.dest.next_output_byte = (JOCTET *)out;
-  jpg.dest.free_in_buffer = 4 * width * height * sizeof(uint8_t);
+  jpg.dest.free_in_buffer = sizeof(uint8_t) * 4 * width * height;
 
   jpg.cinfo.err = jpeg_std_error(&jerr.pub);
   jerr.pub.error_exit = dt_imageio_jpeg_error_exit;
@@ -290,21 +309,19 @@ int dt_imageio_jpeg_compress(const uint8_t *in, uint8_t *out, const int width, c
   if(quality > 90) jpg.cinfo.comp_info[0].v_samp_factor = 1;
   if(quality > 92) jpg.cinfo.comp_info[0].h_samp_factor = 1;
   jpeg_start_compress(&(jpg.cinfo), TRUE);
-  uint8_t *row = malloc((size_t)3 * width * sizeof(uint8_t));
+  JSAMPARRAY row = (*jpg.cinfo.mem->alloc_sarray)((j_common_ptr)&jpg.cinfo, JPOOL_IMAGE,
+                                                  (JDIMENSION)(3 * width), 1);
   const uint8_t *buf;
   while(jpg.cinfo.next_scanline < jpg.cinfo.image_height)
   {
-    JSAMPROW tmp[1];
     buf = in + jpg.cinfo.next_scanline * jpg.cinfo.image_width * 4;
     for(int i = 0; i < width; i++)
-      for(int k = 0; k < 3; k++) row[3 * i + k] = buf[4 * i + k];
-    tmp[0] = row;
-    jpeg_write_scanlines(&(jpg.cinfo), tmp, 1);
+      for(int k = 0; k < 3; k++) row[0][3 * i + k] = buf[4 * i + k];
+    jpeg_write_scanlines(&(jpg.cinfo), row, 1);
   }
   jpeg_finish_compress(&(jpg.cinfo));
-  free(row);
   jpeg_destroy_compress(&(jpg.cinfo));
-  return 4 * width * height * sizeof(uint8_t) - jpg.dest.free_in_buffer;
+  return sizeof(uint8_t) * 4 * width * height - jpg.dest.free_in_buffer;
 }
 
 
@@ -320,7 +337,6 @@ static void write_icc_profile(j_compress_ptr cinfo, const JOCTET *icc_data_ptr, 
 {
   unsigned int num_markers; /* total number of markers we'll write */
   int cur_marker = 1;       /* per spec, counting starts at 1 */
-  unsigned int length;      /* number of bytes to write in this marker */
 
   /* Calculate the number of markers we'll need, rounding up of course */
   num_markers = icc_data_len / MAX_DATA_BYTES_IN_MARKER;
@@ -329,7 +345,7 @@ static void write_icc_profile(j_compress_ptr cinfo, const JOCTET *icc_data_ptr, 
   while(icc_data_len > 0)
   {
     /* length of profile to put in this marker */
-    length = icc_data_len;
+    unsigned int length = icc_data_len;
     if(length > MAX_DATA_BYTES_IN_MARKER) length = MAX_DATA_BYTES_IN_MARKER;
     icc_data_len -= length;
 
@@ -395,7 +411,7 @@ static boolean marker_is_icc(jpeg_saved_marker_ptr marker)
  * returned data, and *icc_data_len is set to its length.
  *
  * IMPORTANT: the data at **icc_data_ptr has been allocated with malloc()
- * and must be freed by the caller with free() when the caller no longer
+ * and must be freed by the caller with g_free() when the caller no longer
  * needs it.  (Alternatively, we could write this routine to use the
  * IJG library's memory allocator, so that the data would be freed implicitly
  * at jpeg_finish_decompress() time.  But it seems likely that many apps
@@ -426,7 +442,7 @@ static boolean read_icc_profile(j_decompress_ptr dinfo, JOCTET **icc_data_ptr, u
 
   for(seq_no = 1; seq_no <= MAX_SEQ_NO; seq_no++) marker_present[seq_no] = 0;
 
-  for(marker = dinfo->marker_list; marker != NULL; marker = marker->next)
+  for(marker = dinfo->marker_list; !IS_NULL_PTR(marker); marker = marker->next)
   {
     if(marker_is_icc(marker))
     {
@@ -459,11 +475,10 @@ static boolean read_icc_profile(j_decompress_ptr dinfo, JOCTET **icc_data_ptr, u
   if(total_length == 0) return FALSE; /* found only empty markers? */
 
   /* Allocate space for assembled data */
-  icc_data = (JOCTET *)calloc(total_length, sizeof(JOCTET));
-  if(icc_data == NULL) return FALSE; /* oops, out of memory */
+  icc_data = (JOCTET *)g_malloc(total_length * sizeof(JOCTET));
 
   /* and fill it in */
-  for(marker = dinfo->marker_list; marker != NULL; marker = marker->next)
+  for(marker = dinfo->marker_list; !IS_NULL_PTR(marker); marker = marker->next)
   {
     if(marker_is_icc(marker))
     {
@@ -495,7 +510,7 @@ static boolean read_icc_profile(j_decompress_ptr dinfo, JOCTET **icc_data_ptr, u
 
 int dt_imageio_jpeg_write_with_icc_profile(const char *filename, const uint8_t *in, const int width,
                                            const int height, const int quality, const void *exif, int exif_len,
-                                           int imgid)
+                                           int32_t imgid)
 {
   struct dt_imageio_jpeg_error_mgr jerr;
   dt_imageio_jpeg_t jpg;
@@ -509,7 +524,7 @@ int dt_imageio_jpeg_write_with_icc_profile(const char *filename, const uint8_t *
   }
   jpeg_create_compress(&(jpg.cinfo));
   FILE *f = g_fopen(filename, "wb");
-  if(!f) return 1;
+  if(IS_NULL_PTR(f)) return 1;
   jpeg_stdio_dest(&(jpg.cinfo), f);
 
   jpg.cinfo.image_width = width;
@@ -526,33 +541,32 @@ int dt_imageio_jpeg_write_with_icc_profile(const char *filename, const uint8_t *
   {
     // the code in this block is never being used. should that ever change make sure to honour the
     // color profile overwriting the one set in colorout, too. dt_colorspaces_get_output_profile() doesn't do that!
-    cmsHPROFILE out_profile = dt_colorspaces_get_output_profile(imgid, DT_COLORSPACE_NONE, "")->profile;
+    dt_colorspaces_color_profile_type_t type = DT_COLORSPACE_NONE;
+    cmsHPROFILE out_profile = dt_colorspaces_get_output_profile(imgid, &type, "")->profile;
     uint32_t len = 0;
     cmsSaveProfileToMem(out_profile, 0, &len);
     if(len > 0)
     {
-      unsigned char *buf = malloc((size_t)len * sizeof(unsigned char));
+      unsigned char *buf = dt_pixelpipe_cache_alloc_align_cache(sizeof(unsigned char) * len, 0);
       cmsSaveProfileToMem(out_profile, buf, &len);
       write_icc_profile(&(jpg.cinfo), buf, len);
-      free(buf);
+      dt_pixelpipe_cache_free_align(buf);
     }
   }
 
   if(exif && exif_len > 0 && exif_len < 65534) jpeg_write_marker(&(jpg.cinfo), JPEG_APP0 + 1, exif, exif_len);
 
-  uint8_t *row = malloc((size_t)3 * width * sizeof(uint8_t));
+  JSAMPARRAY row = (*jpg.cinfo.mem->alloc_sarray)((j_common_ptr)&jpg.cinfo, JPOOL_IMAGE,
+                                                  (JDIMENSION)(3 * width), 1);
   const uint8_t *buf;
   while(jpg.cinfo.next_scanline < jpg.cinfo.image_height)
   {
-    JSAMPROW tmp[1];
     buf = in + jpg.cinfo.next_scanline * jpg.cinfo.image_width * 4;
     for(int i = 0; i < width; i++)
-      for(int k = 0; k < 3; k++) row[3 * i + k] = buf[4 * i + k];
-    tmp[0] = row;
-    jpeg_write_scanlines(&(jpg.cinfo), tmp, 1);
+      for(int k = 0; k < 3; k++) row[0][3 * i + k] = buf[4 * i + k];
+    jpeg_write_scanlines(&(jpg.cinfo), row, 1);
   }
   jpeg_finish_compress(&(jpg.cinfo));
-  free(row);
   jpeg_destroy_compress(&(jpg.cinfo));
   fclose(f);
   return 0;
@@ -567,7 +581,7 @@ int dt_imageio_jpeg_write(const char *filename, const uint8_t *in, const int wid
 int dt_imageio_jpeg_read_header(const char *filename, dt_imageio_jpeg_t *jpg)
 {
   jpg->f = g_fopen(filename, "rb");
-  if(!jpg->f) return 1;
+  if(IS_NULL_PTR(jpg->f)) return 1;
 
   struct dt_imageio_jpeg_error_mgr jerr;
   jpg->dinfo.err = jpeg_std_error(&jerr.pub);
@@ -615,14 +629,15 @@ static int read_jsc(dt_imageio_jpeg_t *jpg, uint8_t *out)
 static int read_plain(dt_imageio_jpeg_t *jpg, uint8_t *out)
 {
   JSAMPROW row_pointer[1];
-  row_pointer[0] = (uint8_t *)malloc(jpg->dinfo.output_width * jpg->dinfo.num_components);
+  row_pointer[0] = (uint8_t *)dt_pixelpipe_cache_alloc_align_cache(
+      (size_t)jpg->dinfo.output_width * jpg->dinfo.num_components, 0);
   uint8_t *tmp = out;
   while(jpg->dinfo.output_scanline < jpg->dinfo.image_height)
   {
     if(jpeg_read_scanlines(&(jpg->dinfo), row_pointer, 1) != 1)
     {
       jpeg_destroy_decompress(&(jpg->dinfo));
-      free(row_pointer[0]);
+      dt_pixelpipe_cache_free_align(row_pointer[0]);
       fclose(jpg->f);
       return 1;
     }
@@ -630,7 +645,7 @@ static int read_plain(dt_imageio_jpeg_t *jpg, uint8_t *out)
       for(int k = 0; k < 3; k++) tmp[4 * i + k] = row_pointer[0][3 * i + k];
     tmp += 4 * jpg->width;
   }
-  free(row_pointer[0]);
+  dt_pixelpipe_cache_free_align(row_pointer[0]);
   return 0;
 }
 
@@ -715,7 +730,7 @@ int dt_imageio_jpeg_read_profile(dt_imageio_jpeg_t *jpg, uint8_t **out)
 
 dt_colorspaces_color_profile_type_t dt_imageio_jpeg_read_color_space(dt_imageio_jpeg_t *jpg)
 {
-  for(jpeg_saved_marker_ptr marker = jpg->dinfo.marker_list; marker != NULL; marker = marker->next)
+  for(jpeg_saved_marker_ptr marker = jpg->dinfo.marker_list; !IS_NULL_PTR(marker); marker = marker->next)
   {
     if(marker->marker == EXIF_MARKER && marker->data_length > 6)
       return dt_exif_get_color_space(marker->data + 6, marker->data_length - 6);
@@ -739,32 +754,51 @@ dt_imageio_retval_t dt_imageio_open_jpeg(dt_image_t *img, const char *filename, 
   img->width = jpg.width;
   img->height = jpg.height;
 
-  uint8_t *tmp = (uint8_t *)malloc(sizeof(uint8_t) * jpg.width * jpg.height * 4);
+  img->dsc.channels = 4;
+  img->dsc.datatype = TYPE_FLOAT;
+  img->dsc.bpp = 4 * sizeof(float);
+  img->dsc.cst = IOP_CS_RGB; // jpeg is always RGB
+  img->dsc.filters = 0u;
+  img->flags &= ~DT_IMAGE_RAW;
+  img->flags &= ~DT_IMAGE_S_RAW;
+  img->flags &= ~DT_IMAGE_HDR;
+  img->flags |= DT_IMAGE_LDR;
+  img->loader = LOADER_JPEG;
+
+  if(IS_NULL_PTR(mbuf))
+  {
+    jpeg_destroy_decompress(&(jpg.dinfo));
+    fclose(jpg.f);
+    return DT_IMAGEIO_OK;
+  }
+
+  uint8_t *tmp = (uint8_t *)dt_pixelpipe_cache_alloc_align_cache(
+      sizeof(uint8_t) * 4 * jpg.width * jpg.height,
+      0);
   if(dt_imageio_jpeg_read(&jpg, tmp))
   {
-    free(tmp);
+    dt_pixelpipe_cache_free_align(tmp);
     return DT_IMAGEIO_FILE_CORRUPTED;
   }
 
-  img->buf_dsc.channels = 4;
-  img->buf_dsc.datatype = TYPE_FLOAT;
   void *buf = dt_mipmap_cache_alloc(mbuf, img);
-  if(!buf)
+  if(IS_NULL_PTR(buf))
   {
-    free(tmp);
+    dt_pixelpipe_cache_free_align(tmp);
     return DT_IMAGEIO_CACHE_FULL;
   }
 
   dt_imageio_flip_buffers_ui8_to_float((float *)buf, tmp, 0.0f, 255.0f, 4, jpg.width, jpg.height, jpg.width,
                                        jpg.height, 4 * jpg.width, 0);
 
-  free(tmp);
-
+  dt_pixelpipe_cache_free_align(tmp);
   return DT_IMAGEIO_OK;
 }
 
 
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

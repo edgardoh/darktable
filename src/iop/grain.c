@@ -1,17 +1,49 @@
 /*
     This file is part of darktable,
-    copyright (c) 2010-2012 Henrik Andersson.
-
+    Copyright (C) 2010 Alexandre Prokoudine.
+    Copyright (C) 2010 Bruce Guenter.
+    Copyright (C) 2010-2012 Henrik Andersson.
+    Copyright (C) 2010-2013, 2016 johannes hanika.
+    Copyright (C) 2010 José Carlos García Sogo.
+    Copyright (C) 2010-2011, 2013 Pascal de Bruijn.
+    Copyright (C) 2010 Stuart Henderson.
+    Copyright (C) 2011 Antony Dovgal.
+    Copyright (C) 2011 Olivier Tribout.
+    Copyright (C) 2011 Robert Bieber.
+    Copyright (C) 2011-2014, 2016, 2019 Tobias Ellinghaus.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2012, 2014 Ulrich Pegelow.
+    Copyright (C) 2013, 2018-2020, 2022 Pascal Obry.
+    Copyright (C) 2013-2016 Roman Lebedev.
+    Copyright (C) 2013 Simon Spannagel.
+    Copyright (C) 2013 Thomas Pryds.
+    Copyright (C) 2015 Pedro Côrte-Real.
+    Copyright (C) 2016-2017 Andrea Volpato.
+    Copyright (C) 2016 arctee.
+    Copyright (C) 2017 Heiko Bauke.
+    Copyright (C) 2018-2020, 2023, 2025-2026 Aurélien PIERRE.
+    Copyright (C) 2018 Edgardo Hoszowski.
+    Copyright (C) 2018 Maurizio Paglia.
+    Copyright (C) 2018 rawfiner.
+    Copyright (C) 2019 Andreas Schneider.
+    Copyright (C) 2019 Diederik ter Rahe.
+    Copyright (C) 2020 Aldric Renaudin.
+    Copyright (C) 2020, 2022 Diederik Ter Rahe.
+    Copyright (C) 2020 Ralf Brown.
+    Copyright (C) 2021 Chris Elston.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 Philipp Lutz.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -19,15 +51,16 @@
 #include "config.h"
 #endif
 #include <assert.h>
-#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "bauhaus/bauhaus.h"
+#include "common/math.h"
 #include "control/control.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
-#include "gui/accelerators.h"
+#include "develop/imageop_gui.h"
+
 #include "gui/gtk.h"
 #include "iop/iop_api.h"
 #include <gtk/gtk.h>
@@ -47,7 +80,6 @@
 #define GRAIN_LUT_DELTA_MIN 0.0001
 #define GRAIN_LUT_PAPER_GAMMA 1.0
 
-#define CLIP(x) ((x < 0) ? 0.0 : (x > 1.0) ? 1.0 : x)
 DT_MODULE_INTROSPECTION(2, dt_iop_grain_params_t)
 
 
@@ -61,17 +93,18 @@ typedef enum _dt_iop_grain_channel_t
 
 typedef struct dt_iop_grain_params_t
 {
-  _dt_iop_grain_channel_t channel;
-  float scale;
-  float strength;
-  float midtones_bias;
+  _dt_iop_grain_channel_t channel; // $DEFAULT: DT_GRAIN_CHANNEL_LIGHTNESS
+  float scale;                     /* $MIN: 20.0/GRAIN_SCALE_FACTOR
+                                      $MAX: 6400.0/GRAIN_SCALE_FACTOR
+                                      $DEFAULT: 1600.0/GRAIN_SCALE_FACTOR
+                                      $DESCRIPTION: "coarseness" */
+  float strength;      // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 25.0
+  float midtones_bias; // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 100.0 $DESCRIPTION: "mid-tones bias"
 } dt_iop_grain_params_t;
 
 typedef struct dt_iop_grain_gui_data_t
 {
-  GtkBox *vbox;
-  GtkWidget *label1, *label2, *label3; // channel, scale, strength
-  GtkWidget *scale1, *scale2, *scale3; // scale, strength, midtones_bias
+  GtkWidget *scale, *strength, *midtones_bias; // scale, strength, midtones_bias
 } dt_iop_grain_gui_data_t;
 
 typedef struct dt_iop_grain_data_t
@@ -143,14 +176,14 @@ static void _simplex_noise_init()
 {
   for(int i = 0; i < 512; i++) perm[i] = permutation[i & 255];
 }
-static double dot(int g[], double x, double y, double z)
+static inline __attribute__((always_inline)) double dot(int g[], double x, double y, double z)
 {
   return g[0] * x + g[1] * y + g[2] * z;
 }
 
 #define FASTFLOOR(x) (x > 0 ? (int)(x) : (int)(x)-1)
 
-static double _simplex_noise(double xin, double yin, double zin)
+static inline __attribute__((always_inline)) double _simplex_noise(double xin, double yin, double zin)
 {
   double n0, n1, n2, n3; // Noise contributions from the four corners
                          // Skew the input space to determine which simplex cell we're in
@@ -302,7 +335,7 @@ static double _simplex_noise(double xin, double yin, double zin)
   return ( 1.0 - (( (n * (n * n * 15731 + 789221) +1376312589) & 0x7fffffff) / 1073741824.0));
 }
 
-static double __value_smooth_noise(uint32_t level,double x,double y)
+static inline __attribute__((always_inline)) double __value_smooth_noise(uint32_t level,double x,double y)
 {
   double corners = ( __value_noise(level,x-1, y-1)+__value_noise(level,x+1, y-1)+__value_noise(level,x-1,
 y+1)+__value_noise(level,x+1, y+1) ) / 16;
@@ -312,14 +345,14 @@ y+1)+__value_noise(level,x+1, y+1) ) / 16;
   return corners + sides + center;
 }
 
-static double __preline_cosine_interpolate(double a,double b,double x)
+static inline __attribute__((always_inline)) double __preline_cosine_interpolate(double a,double b,double x)
 {
   double ft = x * 3.1415927;
   double f = (1 - cos(ft)) * .5;
   return  a*(1-f) + b*f;
 }
 
-static double __value_interpolate(uint32_t level,double x,double y)
+static inline __attribute__((always_inline)) double __value_interpolate(uint32_t level,double x,double y)
 {
   double fx = x - (uint32_t)x;
   double fy = y - (uint32_t)y;
@@ -334,6 +367,7 @@ static double __value_interpolate(uint32_t level,double x,double y)
 
   return __preline_cosine_interpolate(i1 , i2 , fy);
 }
+__DT_CLONE_TARGETS__
 static double _perlin_2d_noise(double x,double y,uint32_t octaves,double persistance,double z)
 {
   double f=1,a=1,total=0;
@@ -346,6 +380,7 @@ static double _perlin_2d_noise(double x,double y,uint32_t octaves,double persist
   return total;
 }*/
 
+__DT_CLONE_TARGETS__
 static double _simplex_2d_noise(double x, double y, uint32_t octaves, double persistance, double z)
 {
   double total = 0;
@@ -388,7 +423,7 @@ static void evaluate_grain_lut(float *grain_lut, const float mb)
   }
 }
 
-static float dt_lut_lookup_2d_1c(const float *grain_lut, const float x, const float y)
+static inline __attribute__((always_inline)) float dt_lut_lookup_2d_1c(const float *grain_lut, const float x, const float y)
 {
   const float _x = CLAMPS((x + 0.5) * (GRAIN_LUT_SIZE - 1), 0, GRAIN_LUT_SIZE - 1);
   const float _y = CLAMPS(y * (GRAIN_LUT_SIZE - 1), 0, GRAIN_LUT_SIZE - 1);
@@ -418,74 +453,72 @@ const char *name()
   return _("grain");
 }
 
+const char **description(struct dt_iop_module_t *self)
+{
+  return dt_iop_set_description(self, _("simulate silver grains from film"),
+                                      _("creative"),
+                                      _("non-linear, Lab, display-referred"),
+                                      _("non-linear, Lab"),
+                                      _("non-linear, Lab, display-referred"));
+}
+
 int flags()
 {
-  return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING;
+  return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_DEPRECATED;
 }
 
 int default_group()
 {
-  return IOP_GROUP_EFFECT;
+  return IOP_GROUP_EFFECTS;
 }
 
-int default_colorspace(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
+int default_colorspace(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece)
 {
-  return iop_cs_Lab;
+  return IOP_CS_LAB;
 }
 
-#if 0 // BAUHAUS doesn't support keyaccels yet...
-void init_key_accels(dt_iop_module_so_t *self)
+void input_format(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece,
+                  dt_iop_buffer_dsc_t *dsc)
 {
-  dt_accel_register_slider_iop(self, FALSE, NC_("accel", "coarseness"));
-  dt_accel_register_slider_iop(self, FALSE, NC_("accel", "strength"));
+  default_input_format(self, pipe, piece, dsc);
+  dsc->channels = 4;
+  dsc->datatype = TYPE_FLOAT;
 }
-
-void connect_key_accels(dt_iop_module_t *self)
-{
-  dt_iop_grain_gui_data_t *g = (dt_iop_grain_gui_data_t*)self->gui_data;
-
-  dt_accel_connect_slider_iop(self, "coarseness", GTK_WIDGET(g->scale1));
-  dt_accel_connect_slider_iop(self, "strength", GTK_WIDGET(g->scale2));
-}
-
-#endif
 
 // see: http://eternallyconfuzzled.com/tuts/algorithms/jsw_tut_hashing.aspx
 // this is the modified bernstein
-static unsigned int _hash_string(char *s)
+__DT_CLONE_TARGETS__
+static unsigned int _hash_string(const char *s)
 {
   unsigned int h = 0;
   while(*s) h = 33 * h ^ *s++;
   return h;
 }
 
-void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
-             void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+__DT_CLONE_TARGETS__
+int process(struct dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
+             void *const ovoid)
 {
+  const dt_iop_roi_t *const roi_out = &piece->roi_out;
   dt_iop_grain_data_t *data = (dt_iop_grain_data_t *)piece->data;
 
-  unsigned int hash = _hash_string(piece->pipe->image.filename) % (int)fmax(roi_out->width * 0.3, 1.0);
+  unsigned int hash = _hash_string(pipe->image.filename) % (int)fmax(roi_out->width * 0.3, 1.0);
 
-  const int ch = piece->colors;
+  const int ch = 4;
   // Apply grain to image
   const double strength = (data->strength / 100.0);
   const double octaves = 3;
   // double zoom=1.0+(8*(data->scale/100.0));
   const double wd = fminf(piece->buf_in.width, piece->buf_in.height);
   const double zoom = (1.0 + 8 * data->scale / 100) / 800.0;
-  const int filter = fabsf(roi_out->scale - 1.0f) > 0.01;
+  // in fastpipe mode, skip the downsampling for zoomed-out views
+  const int filter = fabs(roi_out->scale - 1.0f) > 0.01;
   // filter width depends on world space (i.e. reverse wd norm and roi->scale, as well as buffer input to
   // pixelpipe iscale)
-  const double filtermul = piece->iscale / (roi_out->scale * wd);
+  const double filtermul = 1.f / (roi_out->scale * wd);
   const float fib1 = 34.0, fib2 = 21.0;
   const float fib1div2 = fib1 / fib2;
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(ch, filter, filtermul, ivoid, ovoid, roi_out, strength, \
-                      wd, zoom, octaves, fib2, fib1div2) \
-  shared(data, hash)
-#endif
+  __OMP_PARALLEL_FOR__()
   for(int j = 0; j < roi_out->height; j++)
   {
     float *in = ((float *)ivoid) + (size_t)roi_out->width * j * ch;
@@ -528,33 +561,7 @@ void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const 
       in += ch;
     }
   }
-}
-
-static void scale_callback(GtkWidget *slider, gpointer user_data)
-{
-  dt_iop_module_t *self = (dt_iop_module_t *)user_data;
-  if(self->dt->gui->reset) return;
-  dt_iop_grain_params_t *p = (dt_iop_grain_params_t *)self->params;
-  p->scale = dt_bauhaus_slider_get(slider) / GRAIN_SCALE_FACTOR;
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-static void strength_callback(GtkWidget *slider, gpointer user_data)
-{
-  dt_iop_module_t *self = (dt_iop_module_t *)user_data;
-  if(self->dt->gui->reset) return;
-  dt_iop_grain_params_t *p = (dt_iop_grain_params_t *)self->params;
-  p->strength = dt_bauhaus_slider_get(slider);
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-static void midtones_bias_callback(GtkWidget *slider, gpointer user_data)
-{
-  dt_iop_module_t *self = (dt_iop_module_t *)user_data;
-  if(self->dt->gui->reset) return;
-  dt_iop_grain_params_t *p = (dt_iop_grain_params_t *)self->params;
-  p->midtones_bias = dt_bauhaus_slider_get(slider);
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  return 0;
 }
 
 void commit_params(struct dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
@@ -573,87 +580,43 @@ void commit_params(struct dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pix
 
 void init_pipe(struct dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = calloc(1, sizeof(dt_iop_grain_data_t));
-  self->commit_params(self, self->default_params, pipe, piece);
+  piece->data = dt_calloc_align(sizeof(dt_iop_grain_data_t));
+  piece->data_size = sizeof(dt_iop_grain_data_t);
 }
 
 void cleanup_pipe(struct dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  free(piece->data);
+  dt_free_align(piece->data);
   piece->data = NULL;
 }
 
-void gui_update(struct dt_iop_module_t *self)
-{
-  dt_iop_module_t *module = (dt_iop_module_t *)self;
-  dt_iop_grain_gui_data_t *g = (dt_iop_grain_gui_data_t *)self->gui_data;
-  dt_iop_grain_params_t *p = (dt_iop_grain_params_t *)module->params;
-
-  dt_bauhaus_slider_set(g->scale1, p->scale * GRAIN_SCALE_FACTOR);
-  dt_bauhaus_slider_set(g->scale2, p->strength);
-  dt_bauhaus_slider_set(g->scale3, p->midtones_bias);
-}
-
-void init(dt_iop_module_t *module)
+void init_global(struct dt_iop_module_so_t *self)
 {
   _simplex_noise_init();
-  module->params = calloc(1, sizeof(dt_iop_grain_params_t));
-  module->default_params = calloc(1, sizeof(dt_iop_grain_params_t));
-  module->default_enabled = 0;
-  module->params_size = sizeof(dt_iop_grain_params_t);
-  module->gui_data = NULL;
-  dt_iop_grain_params_t tmp
-      = (dt_iop_grain_params_t){ DT_GRAIN_CHANNEL_LIGHTNESS, 1600.0 / GRAIN_SCALE_FACTOR, 25.0, 100.0 };
-  memcpy(module->params, &tmp, sizeof(dt_iop_grain_params_t));
-  memcpy(module->default_params, &tmp, sizeof(dt_iop_grain_params_t));
-}
-
-void cleanup(dt_iop_module_t *module)
-{
-  free(module->params);
-  module->params = NULL;
 }
 
 void gui_init(struct dt_iop_module_t *self)
 {
-  self->gui_data = malloc(sizeof(dt_iop_grain_gui_data_t));
-  dt_iop_grain_gui_data_t *g = (dt_iop_grain_gui_data_t *)self->gui_data;
-  dt_iop_grain_params_t *p = (dt_iop_grain_params_t *)self->params;
-
-  self->widget = gtk_box_new(GTK_ORIENTATION_VERTICAL, DT_BAUHAUS_SPACE);
-  dt_gui_add_help_link(self->widget, dt_get_help_url(self->op));
+  dt_iop_grain_gui_data_t *g = IOP_GUI_ALLOC(grain);
 
   /* courseness */
-  g->scale1 = dt_bauhaus_slider_new_with_range(self, 20.0, 6400.0, 20.0, p->scale * GRAIN_SCALE_FACTOR, 0);
-  dt_bauhaus_widget_set_label(g->scale1, NULL, _("coarseness"));
-  dt_bauhaus_slider_set_format(g->scale1, "%.0fISO");
-  gtk_box_pack_start(GTK_BOX(self->widget), GTK_WIDGET(g->scale1), TRUE, TRUE, 0);
-  gtk_widget_set_tooltip_text(g->scale1, _("the grain size (~ISO of the film)"));
-  g_signal_connect(G_OBJECT(g->scale1), "value-changed", G_CALLBACK(scale_callback), self);
+  g->scale = dt_bauhaus_slider_from_params(self, "scale");
+  dt_bauhaus_slider_set_factor(g->scale, GRAIN_SCALE_FACTOR);
+  dt_bauhaus_slider_set_digits(g->scale, 0);
+  dt_bauhaus_slider_set_format(g->scale, " ISO");
+  gtk_widget_set_tooltip_text(g->scale, _("the grain size (~ISO of the film)"));
 
-  /* strength */
-  g->scale2 = dt_bauhaus_slider_new_with_range(self, 0.0, 100.0, 1.0, p->strength, 2);
-  dt_bauhaus_widget_set_label(g->scale2, NULL, _("strength"));
-  dt_bauhaus_slider_set_format(g->scale2, "%.0f%%");
-  gtk_box_pack_start(GTK_BOX(self->widget), GTK_WIDGET(g->scale2), TRUE, TRUE, 0);
-  gtk_widget_set_tooltip_text(g->scale2, _("the strength of applied grain"));
-  g_signal_connect(G_OBJECT(g->scale2), "value-changed", G_CALLBACK(strength_callback), self);
+  g->strength = dt_bauhaus_slider_from_params(self, N_("strength"));
+  dt_bauhaus_slider_set_format(g->strength, "%");
+  gtk_widget_set_tooltip_text(g->strength, _("the strength of applied grain"));
 
-  /* midtones bias */
-  g->scale3 = dt_bauhaus_slider_new_with_range(self, 0.0, 100.0, 1.0, p->midtones_bias, 2);
-  dt_bauhaus_widget_set_label(g->scale3, NULL, _("midtones bias"));
-  dt_bauhaus_slider_set_format(g->scale3, "%.0f%%");
-  gtk_box_pack_start(GTK_BOX(self->widget), GTK_WIDGET(g->scale3), TRUE, TRUE, 0);
-  gtk_widget_set_tooltip_text(g->scale3, _("amount of midtones bias from the photographic paper response modeling. the greater the bias, the more pronounced the fall off of the grain in shadows and highlights"));
-  g_signal_connect(G_OBJECT(g->scale3), "value-changed", G_CALLBACK(midtones_bias_callback), self);
+  g->midtones_bias = dt_bauhaus_slider_from_params(self, "midtones_bias");
+  dt_bauhaus_slider_set_format(g->midtones_bias, "%");
+  gtk_widget_set_tooltip_text(g->midtones_bias, _("amount of mid-tones bias from the photographic paper response modeling. the greater the bias, the more pronounced the fall off of the grain in shadows and highlights"));
 }
 
-void gui_cleanup(struct dt_iop_module_t *self)
-{
-  free(self->gui_data);
-  self->gui_data = NULL;
-}
-
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

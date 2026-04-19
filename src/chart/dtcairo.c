@@ -1,17 +1,23 @@
 /*
  *    This file is part of darktable,
- *    copyright (c) 2016 tobias ellinghaus.
- *
+ *    Copyright (C) 2016 johannes hanika.
+ *    Copyright (C) 2016-2017, 2020 Tobias Ellinghaus.
+ *    Copyright (C) 2019 Andreas Schneider.
+ *    Copyright (C) 2020-2021 Pascal Obry.
+ *    Copyright (C) 2021 Ralf Brown.
+ *    Copyright (C) 2021 Sakari Kapanen.
+ *    Copyright (C) 2022 Martin Bařinka.
+ *    
  *    darktable is free software: you can redistribute it and/or modify
  *    it under the terms of the GNU General Public License as published by
  *    the Free Software Foundation, either version 3 of the License, or
  *    (at your option) any later version.
- *
+ *    
  *    darktable is distributed in the hope that it will be useful,
  *    but WITHOUT ANY WARRANTY; without even the implied warranty of
  *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  *    GNU General Public License for more details.
- *
+ *    
  *    You should have received a copy of the GNU General Public License
  *    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
  */
@@ -46,7 +52,7 @@ void draw_cross(cairo_t *cr, point_t center)
   cairo_line_to(cr, center.x, center.y + 10);
 }
 
-void draw_box(cairo_t *cr, box_t box, point_t *bb)
+void draw_box(cairo_t *cr, box_t box, const float *homography)
 {
   point_t p[4];
   p[TOP_LEFT] = p[TOP_RIGHT] = p[BOTTOM_RIGHT] = p[BOTTOM_LEFT] = box.p;
@@ -55,7 +61,7 @@ void draw_box(cairo_t *cr, box_t box, point_t *bb)
   p[BOTTOM_RIGHT].y += box.h;
   p[BOTTOM_LEFT].y += box.h;
 
-  for(int i = 0; i < 4; i++) p[i] = transform_coords(p[i], bb);
+  for(int i = 0; i < 4; i++) p[i] = apply_homography(p[i], homography);
 
   //   cairo_new_sub_path(cr);
   cairo_move_to(cr, p[TOP_LEFT].x, p[TOP_LEFT].y);
@@ -89,22 +95,20 @@ void draw_boundingbox(cairo_t *cr, point_t *bb)
   for(int i = 0; i < 4; i++) draw_line(cr, bb[i], bb[(i + 1) % 4]);
 }
 
-void draw_f_boxes(cairo_t *cr, point_t *bb, chart_t *chart)
+void draw_f_boxes(cairo_t *cr, const float *homography, chart_t *chart)
 {
-  GList *iter = chart->f_list;
-  while(iter)
+  for(GList *iter = chart->f_list; iter; iter = g_list_next(iter))
   {
     f_line_t *f = iter->data;
     for(int i = 0; i < 4; i++)
     {
-      point_t p = transform_coords(f->p[i], bb);
+      point_t p = apply_homography(f->p[i], homography);
       draw_cross(cr, p);
     }
-    iter = g_list_next(iter);
   }
 }
 
-static void _draw_boxes(cairo_t *cr, point_t *bb, GHashTable *table)
+static void _draw_boxes(cairo_t *cr, const float *homography, GHashTable *table)
 {
   GHashTableIter table_iter;
   gpointer key, value;
@@ -113,21 +117,22 @@ static void _draw_boxes(cairo_t *cr, point_t *bb, GHashTable *table)
   while(g_hash_table_iter_next(&table_iter, &key, &value))
   {
     box_t *box = (box_t *)value;
-    draw_box(cr, *box, bb);
+    draw_box(cr, *box, homography);
   }
 }
 
-void draw_d_boxes(cairo_t *cr, point_t *bb, chart_t *chart)
+void draw_d_boxes(cairo_t *cr, const float *homography, chart_t *chart)
 {
-  _draw_boxes(cr, bb, chart->d_table);
+  _draw_boxes(cr, homography, chart->d_table);
 }
 
-void draw_color_boxes_outline(cairo_t *cr, point_t *bb, chart_t *chart)
+void draw_color_boxes_outline(cairo_t *cr, const float *homography, chart_t *chart)
 {
-  _draw_boxes(cr, bb, chart->box_table);
+  _draw_boxes(cr, homography, chart->box_table);
 }
 
-void draw_color_boxes_inside(cairo_t *cr, point_t *bb, chart_t *chart, float shrink, float line_width, gboolean colored)
+void draw_color_boxes_inside(cairo_t *cr, const float *homography, chart_t *chart, float shrink, float line_width,
+                               gboolean colored)
 {
   GHashTableIter table_iter;
   gpointer key, value;
@@ -146,7 +151,7 @@ void draw_color_boxes_inside(cairo_t *cr, point_t *bb, chart_t *chart, float shr
     inner_box.p.y += y_shrink;
     inner_box.w -= 2.0 * x_shrink;
     inner_box.h -= 2.0 * y_shrink;
-    draw_box(cr, inner_box, bb);
+    draw_box(cr, inner_box, homography);
 
     if(colored) cairo_set_source_rgb(cr, box->rgb[0], box->rgb[1], box->rgb[2]);
 
@@ -167,7 +172,7 @@ void stroke_boxes(cairo_t *cr, float line_width)
 
 void set_offset_and_scale(image_t *image, float width, float height)
 {
-  if(!image->image) return;
+  if(IS_NULL_PTR(image->image)) return;
 
   cairo_matrix_t matrix;
   const float s_w = (float)image->width / width;
@@ -185,19 +190,13 @@ static cairo_user_data_key_t source_data_buffer_key;
 cairo_surface_t *cairo_surface_create_from_xyz_data(const float *const image, const int width, const int height)
 {
   unsigned char *rgbbuf = (unsigned char *)malloc(sizeof(unsigned char) * height * width * 4);
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(height, image, width) \
-  shared(rgbbuf) \
-  schedule(static)
-#endif
+  __OMP_PARALLEL_FOR__()
   for(int y = 0; y < height; y++)
   {
     const float *iter = image + y * width * 3;
     for(int x = 0; x < width; x++, iter += 3)
     {
-      float sRGB[3];
+      dt_aligned_pixel_t sRGB;
       int32_t pixel = 0;
       dt_XYZ_to_sRGB_clipped(iter, sRGB);
       for(int c = 0; c < 3; c++) pixel |= ((int)(sRGB[c] * 255) & 0xff) << (16 - c * 8);
@@ -213,7 +212,9 @@ cairo_surface_t *cairo_surface_create_from_xyz_data(const float *const image, co
   return surface;
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
-// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces
-// modified;
+// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on
+

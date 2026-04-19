@@ -1,17 +1,24 @@
 /*
     This file is part of darktable,
-    copyright (c) 2011 johannes hanika.
-
+    Copyright (C) 2011-2012 johannes hanika.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2012, 2014, 2016 Tobias Ellinghaus.
+    Copyright (C) 2016 Roman Lebedev.
+    Copyright (C) 2020 Pascal Obry.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2024 Alynx Zhou.
+    Copyright (C) 2026 Aurélien PIERRE.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -19,7 +26,6 @@
 
 #define DT_UNIT_TEST
 // define dt alloc, so we don't need to include the rest of dt:
-#define dt_alloc_align(A, B) malloc(B)
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 
 // unit test for the concurrent hopscotch hashmap and the LRU cache built on top of it.
@@ -48,10 +54,7 @@ int main(int argc, char *arg[])
   // really hammer it, make quota insanely low:
   dt_cache_init(&cache, 110000, 16, 64, 100);
   dt_cache_set_allocate_callback(&cache, alloc_dummy, NULL);
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) schedule(guided) shared(cache, stderr) num_threads(16)
-#endif
+  __OMP_PARALLEL_FOR__(schedule(guided) shared(cache, stderr) num_threads(16))
   for(int k = 0; k < 100000; k++)
   {
     void *data = (void *)(long int)k;
@@ -91,10 +94,7 @@ int main(int argc, char *arg[])
     // capacity 1 num threads 1 cache line size 64 ignored, quota 2 (80% => 1)
     dt_cache_init(&cache2, 1, 1, 64, 2);
     dt_cache_set_allocate_callback(&cache2, alloc_dummy, NULL);
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) schedule(guided) shared(cache2, stderr) num_threads(16)
-#endif
+    __OMP_PARALLEL_FOR__(schedule(guided) shared(cache2, stderr) num_threads(16))
     for(int k = 0; k < 100000; k++)
     {
       void *data = (void *)(long int)k;
@@ -127,6 +127,9 @@ int main(int argc, char *arg[])
 
   exit(0);
 }
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on
+

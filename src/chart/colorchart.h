@@ -1,17 +1,22 @@
 /*
  *    This file is part of darktable,
- *    copyright (c) 2016 tobias ellinghaus.
- *
+ *    Copyright (C) 2016 johannes hanika.
+ *    Copyright (C) 2016-2017 Tobias Ellinghaus.
+ *    Copyright (C) 2020 Aurélien PIERRE.
+ *    Copyright (C) 2020 Pascal Obry.
+ *    Copyright (C) 2021 Ralf Brown.
+ *    Copyright (C) 2022 Martin Bařinka.
+ *    
  *    darktable is free software: you can redistribute it and/or modify
  *    it under the terms of the GNU General Public License as published by
  *    the Free Software Foundation, either version 3 of the License, or
  *    (at your option) any later version.
- *
+ *    
  *    darktable is distributed in the hope that it will be useful,
  *    but WITHOUT ANY WARRANTY; without even the implied warranty of
  *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  *    GNU General Public License for more details.
- *
+ *    
  *    You should have received a copy of the GNU General Public License
  *    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
  */
@@ -40,8 +45,8 @@ typedef struct box_t
   float w, h;
   // color
   dt_colorspaces_color_profile_type_t color_space;
-  float color[3]; // either XYZ or Lab, depending on color_space
-  float rgb[3];   // color converted to sRGB for rough displaying of patches
+  dt_aligned_pixel_t color; // either XYZ or Lab, depending on color_space
+  dt_aligned_pixel_t rgb;   // color converted to sRGB for rough displaying of patches
 } box_t;
 
 typedef struct chart_t
@@ -64,9 +69,12 @@ typedef struct chart_t
 void free_chart(chart_t *chart);
 chart_t *parse_cht(const char *filename);
 int parse_it8(const char *filename, chart_t *chart);
-void set_color(box_t *box, dt_colorspaces_color_profile_type_t color_space, float c0, float c1, float c2);
+void checker_set_color(box_t *box, dt_colorspaces_color_profile_type_t color_space, float c0, float c1, float c2);
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
-// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces
-// modified;
+// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on
+

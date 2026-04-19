@@ -1,8 +1,31 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2012, 2016 johannes hanika.
+    Copyright (C) 2020 Hubert Kowalski.
+    Copyright (C) 2021 Pascal Obry.
+    Copyright (C) 2021 Ralf Brown.
+    
+    darktable is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+    
+    darktable is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+    
+    You should have received a copy of the GNU General Public License
+    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
+*/
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <assert.h>
 #include <string.h>
+#include <glib/gstdio.h>
+
+typedef float dt_aligned_pixel_t[4];
 
 typedef float elem_type;
 #define ELEM_SWAP(a,b) { elem_type t=(a);(a)=(b);(b)=t; }
@@ -12,15 +35,15 @@ Function :   kth_smallest()
 In       :   array of elements, # of elements in the array, rank k
 Out      :   one element
 Job      :   find the kth smallest element in the array
-Notice   :   use the median() macro defined below to get the median. 
+Notice   :   use the median() macro defined below to get the median.
 
 Reference:
 
-Author: Wirth, Niklaus 
-Title: Algorithms + data structures = programs 
-Publisher: Englewood Cliffs: Prentice-Hall, 1976 
-Physical description: 366 p. 
-Series: Prentice-Hall Series in Automatic Computation 
+Author: Wirth, Niklaus
+Title: Algorithms + data structures = programs
+Publisher: Englewood Cliffs: Prentice-Hall, 1976
+Physical description: 366 p.
+Series: Prentice-Hall Series in Automatic Computation
 
 ---------------------------------------------------------------------------*/
 
@@ -56,7 +79,7 @@ kth_smallest(elem_type a[], int n, int k)
 static float*
 read_pfm(const char *filename, int *wd, int*ht)
 {
-  FILE *f = fopen(filename, "rb");
+  FILE *f = g_fopen(filename, "rb");
   if(!f) return 0;
   fscanf(f, "PF\n%d %d\n%*[^\n]", wd, ht);
   fgetc(f); // eat only one newline
@@ -72,7 +95,7 @@ static float*
 read_histogram(const char *filename, int *bins)
 {
   *bins = 0;
-  FILE *f = fopen(filename, "rb");
+  FILE *f = g_fopen(filename, "rb");
   if(!f) return 0;
 
   while(!feof(f))
@@ -82,7 +105,7 @@ read_histogram(const char *filename, int *bins)
   }
   fseek(f, 0, SEEK_SET);
   // second round, alloc and read
-  float *hist = (float *)malloc(3*sizeof(float)*(*bins));
+  float *hist = (float *)malloc(sizeof(float) * 3 * (*bins));
   int k=0;
   while(!feof(f))
   {
@@ -123,7 +146,7 @@ invert_histogram(
 static void
 write_pfm(const char *filename, float *buf, int wd, int ht)
 {
-  FILE *f = fopen(filename, "wb");
+  FILE *f = g_fopen(filename, "wb");
   if(!f) return;
   fprintf(f, "PF\n%d %d\n-1.0\n", wd, ht);
   fwrite(buf, sizeof(float)*3, wd*ht, f);
@@ -132,15 +155,12 @@ write_pfm(const char *filename, float *buf, int wd, int ht)
 #endif
 
 
-#define MIN(a,b) ((a>b)?b:a)
-#define MAX(a,b) ((a>b)?a:b)
-
 #define N 300
 
 static inline float
 clamp(float f, float m, float M)
 {
-  return MAX(MIN(f, M), m);
+  return fmaxf(fminf(f, M), m);
 }
 
 int compare_llhh(const void *a, const void *b)
@@ -164,7 +184,8 @@ int main(int argc, char *arg[])
   // correction requested?
   if(argc >= 9 && !strcmp(arg[2], "-c"))
   {
-    const float a[3] = {atof(arg[3]), atof(arg[4]), atof(arg[5])}, b[3] = {atof(arg[6]), atof(arg[7]), atof(arg[8])};
+    const dt_aligned_pixel_t a = { atof(arg[3]), atof(arg[4]), atof(arg[5]) };
+    const dt_aligned_pixel_t b = { atof(arg[6]), atof(arg[7]), atof(arg[8]) };
     // const float m[3] = {1, 1, 1};
     //   2.0f*sqrt(a[0]*1.0f+b[0])/a[0],
     //   2.0f*sqrt(a[1]*1.0f+b[1])/a[1],
@@ -202,7 +223,7 @@ int main(int argc, char *arg[])
   {
     int bins = 0;
     float *hist = read_histogram(arg[3], &bins);
-    float *inv_hist = (float *)malloc(3*sizeof(float)*bins);
+    float *inv_hist = (float *)malloc(sizeof(float) * 3 * bins);
     invert_histogram(hist, inv_hist, bins);
 #if 1
     // output curves and their inverse:
@@ -343,10 +364,10 @@ int main(int argc, char *arg[])
       for(int k=0;k<3;k++) std[i][k] *= max;
   // output variance per brightness level:
   // fprintf(stdout, "# bin std_r std_g std_b hist_r hist_g hist_b cdf_r cdf_g cdf_b\n");
-  float sum[3] = {0.0f};
+  dt_aligned_pixel_t sum = { 0.0f };
   for(int i=0;i<N;i++)
     for(int k=0;k<3;k++) sum[k] += std[i][k];
-  float cdf[3] = {0.0f};
+  dt_aligned_pixel_t cdf = { 0.0f };
   for(int i=0;i<N;i++)
   {
     fprintf(stdout, "%f %f %f %f %f %f %f %f %f %f\n", i/(float)N, std[i][0], std[i][1], std[i][2],
@@ -360,4 +381,3 @@ int main(int argc, char *arg[])
   free(input);
   exit(0);
 }
-

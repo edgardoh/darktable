@@ -1,21 +1,58 @@
 /*
     This file is part of darktable,
-    copyright (c) 2010-2012 Henrik Andersson.
-
+    Copyright (C) 2010-2011 Bruce Guenter.
+    Copyright (C) 2010-2012 Henrik Andersson.
+    Copyright (C) 2010-2014, 2016, 2018 johannes hanika.
+    Copyright (C) 2010 Milan Knížek.
+    Copyright (C) 2011 Antony Dovgal.
+    Copyright (C) 2011 Brian Teague.
+    Copyright (C) 2011 Olivier Tribout.
+    Copyright (C) 2011 Robert Bieber.
+    Copyright (C) 2011 Rostyslav Pidgornyi.
+    Copyright (C) 2011-2014, 2016, 2019 Tobias Ellinghaus.
+    Copyright (C) 2012-2013, 2019-2020 Aldric Renaudin.
+    Copyright (C) 2012 Pascal de Bruijn.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2012-2014, 2017 Ulrich Pegelow.
+    Copyright (C) 2013 Dennis Gnad.
+    Copyright (C) 2013-2016 Roman Lebedev.
+    Copyright (C) 2013 Simon Spannagel.
+    Copyright (C) 2013 Thomas Pryds.
+    Copyright (C) 2015 Pedro Côrte-Real.
+    Copyright (C) 2017, 2019-2020 Heiko Bauke.
+    Copyright (C) 2018, 2020, 2022-2023, 2025-2026 Aurélien PIERRE.
+    Copyright (C) 2018-2019 Edgardo Hoszowski.
+    Copyright (C) 2018 Maurizio Paglia.
+    Copyright (C) 2018-2022 Pascal Obry.
+    Copyright (C) 2018 rawfiner.
+    Copyright (C) 2019 Andreas Schneider.
+    Copyright (C) 2019-2020, 2022 Diederik Ter Rahe.
+    Copyright (C) 2019 Diederik ter Rahe.
+    Copyright (C) 2020, 2022 Chris Elston.
+    Copyright (C) 2020 Nicolas Auffray.
+    Copyright (C) 2020-2021 Ralf Brown.
+    Copyright (C) 2021 Hubert Kowalski.
+    Copyright (C) 2022 Hanno Schwalm.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 Philipp Lutz.
+    Copyright (C) 2023 Luca Zulberti.
+    Copyright (C) 2025, 2026 Guillaume Stutin.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 #ifdef HAVE_CONFIG_H
+#include "common/darktable.h"
 #include "config.h"
 #endif
 #include <assert.h>
@@ -26,35 +63,32 @@
 #include "bauhaus/bauhaus.h"
 #include "common/colorspaces.h"
 #include "common/debug.h"
+#include "common/math.h"
 #include "common/opencl.h"
 #include "control/control.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
 #include "develop/imageop_math.h"
+#include "develop/imageop_gui.h"
 #include "develop/tiling.h"
 #include "dtgtk/gradientslider.h"
-#include "gui/accelerators.h"
+
 #include "gui/color_picker_proxy.h"
+#include "gui/draw.h"
 #include "gui/gtk.h"
 #include "gui/presets.h"
 #include "iop/iop_api.h"
-
-#if defined(__SSE__)
-#include <xmmintrin.h>
-#endif
-
-#define CLIP(x) ((x < 0.0f) ? 0.0f : (x > 1.0f) ? 1.0f : x)
 
 DT_MODULE_INTROSPECTION(1, dt_iop_graduatednd_params_t)
 
 typedef struct dt_iop_graduatednd_params_t
 {
-  float density;     // The density of filter 0-8 EV
-  float compression; // Default 0% = soft and 100% = hard
-  float rotation;    // 2*PI -180 - +180
-  float offset;      // Default 50%, centered, can be offsetted...
-  float hue;         // the hue
-  float saturation;  // the saturation
+  float density;     // $MIN: -8.0 $MAX: 8.0 $DEFAULT: 1.0 $DESCRIPTION: "density" The density of filter 0-8 EV
+  float hardness;    // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 0.0 $DESCRIPTION: "hardness" 0% = soft and 100% = hard
+  float rotation;    // $MIN: -180.0 $MAX: 180.0 $DEFAULT: 0.0 $DESCRIPTION: "rotation" 2*PI -180 - +180
+  float offset;      // $DEFAULT: 50.0 $DESCRIPTION: "offset" centered, can be offsetted...
+  float hue;         // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "hue"
+  float saturation;  // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "saturation"
 } dt_iop_graduatednd_params_t;
 
 typedef struct dt_iop_graduatednd_global_data_t
@@ -66,71 +100,80 @@ typedef struct dt_iop_graduatednd_global_data_t
 
 void init_presets(dt_iop_module_so_t *self)
 {
-  DT_DEBUG_SQLITE3_EXEC(dt_database_get(darktable.db), "BEGIN", NULL, NULL, NULL);
+  dt_database_start_transaction(darktable.db);
 
   dt_gui_presets_add_generic(_("neutral gray ND2 (soft)"), self->op, self->version(),
                              &(dt_iop_graduatednd_params_t){ 1, 0, 0, 50, 0, 0 },
-                             sizeof(dt_iop_graduatednd_params_t), 1);
+                             sizeof(dt_iop_graduatednd_params_t), 1, DEVELOP_BLEND_CS_RGB_DISPLAY);
   dt_gui_presets_add_generic(_("neutral gray ND4 (soft)"), self->op, self->version(),
                              &(dt_iop_graduatednd_params_t){ 2, 0, 0, 50, 0, 0 },
-                             sizeof(dt_iop_graduatednd_params_t), 1);
+                             sizeof(dt_iop_graduatednd_params_t), 1, DEVELOP_BLEND_CS_RGB_DISPLAY);
   dt_gui_presets_add_generic(_("neutral gray ND8 (soft)"), self->op, self->version(),
                              &(dt_iop_graduatednd_params_t){ 3, 0, 0, 50, 0, 0 },
-                             sizeof(dt_iop_graduatednd_params_t), 1);
+                             sizeof(dt_iop_graduatednd_params_t), 1, DEVELOP_BLEND_CS_RGB_DISPLAY);
   dt_gui_presets_add_generic(_("neutral gray ND2 (hard)"), self->op, self->version(),
                              &(dt_iop_graduatednd_params_t){ 1, 75, 0, 50, 0, 0 },
-                             sizeof(dt_iop_graduatednd_params_t), 1);
+                             sizeof(dt_iop_graduatednd_params_t), 1, DEVELOP_BLEND_CS_RGB_DISPLAY);
+
   dt_gui_presets_add_generic(_("neutral gray ND4 (hard)"), self->op, self->version(),
                              &(dt_iop_graduatednd_params_t){ 2, 75, 0, 50, 0, 0 },
-                             sizeof(dt_iop_graduatednd_params_t), 1);
+                             sizeof(dt_iop_graduatednd_params_t), 1, DEVELOP_BLEND_CS_RGB_DISPLAY);
   dt_gui_presets_add_generic(_("neutral gray ND8 (hard)"), self->op, self->version(),
                              &(dt_iop_graduatednd_params_t){ 3, 75, 0, 50, 0, 0 },
-                             sizeof(dt_iop_graduatednd_params_t), 1);
+                             sizeof(dt_iop_graduatednd_params_t), 1, DEVELOP_BLEND_CS_RGB_DISPLAY);
+
   dt_gui_presets_add_generic(_("orange ND2 (soft)"), self->op, self->version(),
                              &(dt_iop_graduatednd_params_t){ 1, 0, 0, 50, 0.102439, 0.8 },
-                             sizeof(dt_iop_graduatednd_params_t), 1);
+                             sizeof(dt_iop_graduatednd_params_t), 1, DEVELOP_BLEND_CS_RGB_DISPLAY);
   dt_gui_presets_add_generic(_("yellow ND2 (soft)"), self->op, self->version(),
                              &(dt_iop_graduatednd_params_t){ 1, 0, 0, 50, 0.151220, 0.5 },
-                             sizeof(dt_iop_graduatednd_params_t), 1);
+                             sizeof(dt_iop_graduatednd_params_t), 1, DEVELOP_BLEND_CS_RGB_DISPLAY);
+
   dt_gui_presets_add_generic(_("purple ND2 (soft)"), self->op, self->version(),
                              &(dt_iop_graduatednd_params_t){ 1, 0, 0, 50, 0.824390, 0.5 },
-                             sizeof(dt_iop_graduatednd_params_t), 1);
+                             sizeof(dt_iop_graduatednd_params_t), 1, DEVELOP_BLEND_CS_RGB_DISPLAY);
+
   dt_gui_presets_add_generic(_("green ND2 (soft)"), self->op, self->version(),
                              &(dt_iop_graduatednd_params_t){ 1, 0, 0, 50, 0.302439, 0.5 },
-                             sizeof(dt_iop_graduatednd_params_t), 1);
+                             sizeof(dt_iop_graduatednd_params_t), 1, DEVELOP_BLEND_CS_RGB_DISPLAY);
+
   dt_gui_presets_add_generic(_("red ND2 (soft)"), self->op, self->version(),
                              &(dt_iop_graduatednd_params_t){ 1, 0, 0, 50, 0, 0.5 },
-                             sizeof(dt_iop_graduatednd_params_t), 1);
+                             sizeof(dt_iop_graduatednd_params_t), 1, DEVELOP_BLEND_CS_RGB_DISPLAY);
   dt_gui_presets_add_generic(_("blue ND2 (soft)"), self->op, self->version(),
                              &(dt_iop_graduatednd_params_t){ 1, 0, 0, 50, 0.663415, 0.5 },
-                             sizeof(dt_iop_graduatednd_params_t), 1);
+                             sizeof(dt_iop_graduatednd_params_t), 1, DEVELOP_BLEND_CS_RGB_DISPLAY);
+
   dt_gui_presets_add_generic(_("brown ND4 (soft)"), self->op, self->version(),
                              &(dt_iop_graduatednd_params_t){ 2, 0, 0, 50, 0.082927, 0.25 },
-                             sizeof(dt_iop_graduatednd_params_t), 1);
+                             sizeof(dt_iop_graduatednd_params_t), 1, DEVELOP_BLEND_CS_RGB_DISPLAY);
 
-  DT_DEBUG_SQLITE3_EXEC(dt_database_get(darktable.db), "COMMIT", NULL, NULL, NULL);
+  dt_database_release_transaction(darktable.db);
 }
 
+typedef struct grad_point_t
+{
+  float x;
+  float y;
+} grad_point_t;
 typedef struct dt_iop_graduatednd_gui_data_t
 {
-  GtkBox *vbox;
-  GtkWidget *label1, *label2, *label3, *label5, *label6; // density, compression, rotation, hue, saturation
-  GtkWidget *scale1, *scale2, *scale3;                   // density, compression, rotation
-  GtkWidget *gslider1, *gslider2;                        // hue, saturation
-
-  dt_iop_color_picker_t color_picker;
+  GtkWidget *density, *hardness, *rotation, *hue, *saturation;
 
   int selected;
   int dragging;
 
   gboolean define;
-  float xa, ya, xb, yb, oldx, oldy;
+  float oldx;
+  float oldy;
+  grad_point_t a;
+  grad_point_t b;
 } dt_iop_graduatednd_gui_data_t;
 
 typedef struct dt_iop_graduatednd_data_t
 {
   float density;     // The density of filter 0-8 EV
-  float compression; // Default 0% = soft and 100% = hard
+  float hardness; // Default 0% = soft and 100% = hard
   float rotation;    // 2*PI -180 - +180
   float offset;      // Default 50%, centered, can be offsetted...
   float color[4];    // RGB color of gradient
@@ -143,6 +186,15 @@ const char *name()
   return _("graduated density");
 }
 
+const char **description(struct dt_iop_module_t *self)
+{
+  return dt_iop_set_description(self, _("simulate an optical graduated neutral density filter"),
+                                      _("corrective and creative"),
+                                      _("linear or non-linear, RGB, scene-referred"),
+                                      _("non-linear, RGB"),
+                                      _("non-linear, RGB, display-referred"));
+}
+
 int flags()
 {
   return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_ALLOW_TILING
@@ -151,26 +203,12 @@ int flags()
 
 int default_group()
 {
-  return IOP_GROUP_EFFECT;
+  return IOP_GROUP_EFFECTS;
 }
 
-int default_colorspace(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
+int default_colorspace(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece)
 {
-  return iop_cs_rgb;
-}
-
-void init_key_accels(dt_iop_module_so_t *self)
-{
-  dt_accel_register_slider_iop(self, FALSE, NC_("accel", "density"));
-  dt_accel_register_slider_iop(self, FALSE, NC_("accel", "compression"));
-}
-
-void connect_key_accels(dt_iop_module_t *self)
-{
-  dt_iop_graduatednd_gui_data_t *g = (dt_iop_graduatednd_gui_data_t *)self->gui_data;
-
-  dt_accel_connect_slider_iop(self, "density", GTK_WIDGET(g->scale1));
-  dt_accel_connect_slider_iop(self, "compression", GTK_WIDGET(g->scale2));
+  return IOP_CS_RGB;
 }
 
 static inline float f(const float t, const float c, const float x)
@@ -184,247 +222,186 @@ typedef struct dt_iop_vector_2d_t
   double y;
 } dt_iop_vector_2d_t;
 
-// determine the distance between the segment [(xa,ya)(xb,yb)] and the point (xc,yc)
-static float dist_seg(float xa, float ya, float xb, float yb, float xc, float yc)
+// determine the distance between the segment [(ax,ay)(bx,by)] and the point (xc,yc)
+static float _dist_seg(grad_point_t a, grad_point_t b, grad_point_t c)
 {
-  if(xa == xb && ya == yb) return (xc - xa) * (xc - xa) + (yc - ya) * (yc - ya);
+  grad_point_t s = { b.x - a.x, b.y - a.y };
+  grad_point_t u = { c.x - a.x, c.y - a.y };
+  const float sn2 = s.x * s.x + s.y * s.y;
+  if(sn2 <= 0.0f) return u.x * u.x + u.y * u.y;
 
-  float sx = xb - xa;
-  float sy = yb - ya;
-
-  float ux = xc - xa;
-  float uy = yc - ya;
-
-  float dp = sx * ux + sy * uy;
-  if(dp < 0) return (xc - xa) * (xc - xa) + (yc - ya) * (yc - ya);
-
-  float sn2 = sx * sx + sy * sy;
-  if(dp > sn2) return (xc - xb) * (xc - xb) + (yc - yb) * (yc - yb);
-
-  float ah2 = dp * dp / sn2;
-  float un2 = ux * ux + uy * uy;
-  return un2 - ah2;
+  const float t = CLAMP((s.x * u.x + s.y * u.y) / sn2, 0.0f, 1.0f);
+  const float dx = u.x - t * s.x;
+  const float dy = u.y - t * s.y;
+  return dx * dx + dy * dy;
 }
 
-static int set_grad_from_points(struct dt_iop_module_t *self, float xa, float ya, float xb, float yb,
+/**
+ * @brief Draw one triangular endpoint marker on the graduated line.
+ *
+ * The marker geometry is built from the active endpoint and the opposite endpoint, then mirrored with
+ * @p normal_sign so the two markers keep opposite winding while sharing the same drawing path.
+ */
+static void _draw_end_marker(cairo_t *cr, const grad_point_t endpoint, const grad_point_t opposite, const float zoom_scale,
+                                  const float normal_sign, const gboolean active)
+{
+  grad_point_t e_1 = { 0.0f, 0.0f };
+  grad_point_t e_2 = { 0.0f, 0.0f };
+  const float dx = opposite.x - endpoint.x;
+  const float dy = opposite.y - endpoint.y;
+  const float length = dt_fast_hypotf(dx, dy);
+  const float x = DT_PIXEL_APPLY_DPI_DPP(15.0f) / zoom_scale;
+  const float inv_len = 1.0f / length;
+  const float ux = dx * inv_len;
+  const float uy = dy * inv_len;
+  const float px = -uy;
+  const float py = ux;
+
+  // e_1 is at distance x from endpoint along [endpoint, opposite].
+  e_1.x = endpoint.x + ux * x;
+  e_1.y = endpoint.y + uy * x;
+  // e_2 is the midpoint of [endpoint, e_1], offset by x * normal_sign on the perpendicular.
+  const float mx = (endpoint.x + e_1.x) * 0.5f;
+  const float my = (endpoint.y + e_1.y) * 0.5f;
+  e_2.x = mx + px * (x * normal_sign);
+  e_2.y = my + py * (x * normal_sign);
+
+  cairo_move_to(cr, endpoint.x, endpoint.y);
+  cairo_line_to(cr, e_1.x, e_1.y);
+  cairo_line_to(cr, e_2.x, e_2.y);
+  cairo_close_path(cr);
+  cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(1.0f) / zoom_scale);
+
+  dt_draw_set_color_overlay(cr, TRUE, active ? 1.0f : 0.5f);
+  cairo_fill_preserve(cr);
+  dt_draw_set_color_overlay(cr, FALSE, active ? 1.0f : 0.5f);
+  cairo_stroke(cr);
+
+  dt_draw_node(cr, TRUE, active, FALSE, zoom_scale, endpoint.x, endpoint.y);
+}
+
+static int set_grad_from_points(struct dt_iop_module_t *self, const grad_point_t *a, const grad_point_t *b,
                                 float *rotation, float *offset)
 {
-  // we want absolute positions
-  float pts[4]
-      = { xa * self->dev->preview_pipe->backbuf_width, ya * self->dev->preview_pipe->backbuf_height,
-          xb * self->dev->preview_pipe->backbuf_width, yb * self->dev->preview_pipe->backbuf_height };
-  dt_dev_distort_backtransform_plus(self->dev, self->dev->preview_pipe, self->iop_order, DT_DEV_TRANSFORM_DIR_FORW_EXCL, pts, 2);
-  dt_dev_pixelpipe_iop_t *piece = dt_dev_distort_get_iop_pipe(self->dev, self->dev->preview_pipe, self);
+  // we want absolute preview positions
+  float pts[4] = { a->x, a->y, b->x, b->y };
+  dt_dev_coordinates_image_norm_to_image_abs(self->dev, pts, 2);
+  dt_dev_distort_backtransform_plus(self->dev, self->dev->virtual_pipe, self->iop_order, DT_DEV_TRANSFORM_DIR_FORW_EXCL, pts, 2);
+  dt_dev_pixelpipe_iop_t *piece = dt_dev_distort_get_iop_pipe(self->dev, self->dev->virtual_pipe, self);
   pts[0] /= (float)piece->buf_out.width;
   pts[2] /= (float)piece->buf_out.width;
   pts[1] /= (float)piece->buf_out.height;
   pts[3] /= (float)piece->buf_out.height;
 
-  // we first need to find the rotation angle
-  // weird dichotomic solution : we may use something more cool ...
-  float v1 = -M_PI;
-  float v2 = M_PI;
-  float sinv, cosv, r1, r2, v, r;
-
-  sinv = sinf(v1), cosv = cosf(v1);
-  r1 = pts[1] * cosv - pts[0] * sinv + pts[2] * sinv - pts[3] * cosv;
-
-  // we search v2 so r2 as not the same sign as r1
-  const float pas = M_PI / 16.0;
-
-  do
-  {
-    v2 += pas;
-    sinv = sinf(v2), cosv = cosf(v2);
-    r2 = pts[1] * cosv - pts[0] * sinv + pts[2] * sinv - pts[3] * cosv;
-    if(r1 * r2 < 0) break;
-  } while(v2 <= M_PI);
-
-  if(v2 == M_PI) return 9;
-
-  // set precision for the iterative check
+  // directly compute the line angle from segment AB and keep one representative modulo PI
   const float eps = .0001f;
-
-  int iter = 0;
-  do
-  {
-    v = (v1 + v2) / 2.0;
-    sinv = sinf(v), cosv = cosf(v);
-    r = pts[1] * cosv - pts[0] * sinv + pts[2] * sinv - pts[3] * cosv;
-
-    if(r < eps && r > -eps) break;
-
-    if(r * r2 < 0)
-      v1 = v;
-    else
-    {
-      r2 = r;
-      v2 = v;
-    }
-
-  } while(iter++ < 1000);
-
-  if(iter >= 1000) return 8; // generally in less than 20 iterations all is good, so we are over conservative
-
-  // be careful to the gnd direction
-
   const float diff_x = pts[2] - pts[0];
-  const float MPI2 = (M_PI / 2.0f);
-
-  if(diff_x > eps)
-  {
-    if(v >=  MPI2) v -= M_PI;
-    if(v <  -MPI2) v += M_PI;
-  }
-  else if(diff_x < -eps)
-  {
-    if(v <  MPI2 && v >= 0) v -= M_PI;
-    if(v > -MPI2 && v < 0)  v += M_PI;
-  }
-  else // let's pretend that we are at PI/2
-  {
-    if(v <0) v = -MPI2;
-    else v = MPI2;
-  }
-
-  *rotation = -v * 180.0 / M_PI;
+  const float diff_y = pts[3] - pts[1];
+  if(fabsf(diff_x) <= eps && fabsf(diff_y) <= eps) return 9;
+  float v = atan2f(diff_y, diff_x);
+  *rotation = -v * 180.0f / M_PI;
 
   // and now we go for the offset (more easy)
-  sinv = sinf(v);
-  cosv = cosf(v);
-  float ofs = -2.0 * sinv * pts[0] + sinv - cosv + 1.0 + 2.0 * cosv * pts[1];
-  *offset = ofs * 50.0;
+  const float sinv = sinf(v);
+  const float cosv = cosf(v);
+  const float ofs = (-2.0f * sinv * pts[0]) + sinv - cosv + 1.0f + (2.0f * cosv * pts[1]);
+
+  *offset = ofs * 50.0f;
 
   return 1;
 }
 
-static int set_points_from_grad(struct dt_iop_module_t *self, float *xa, float *ya, float *xb, float *yb,
-                                float rotation, float offset)
+static int set_points_from_grad(struct dt_iop_module_t *self, grad_point_t *a, grad_point_t *b,
+                                const float rotation, const float offset)
 {
   // we get the extremities of the line
   const float v = (-rotation / 180) * M_PI;
-  const float sinv = sin(v);
-  float pts[4];
+  const float sinv = sinf(v);
+  const float cosv = cosf(v);
+  const float eps = 1e-6f;
+  dt_boundingbox_t pts;
 
-  dt_dev_pixelpipe_iop_t *piece = dt_dev_distort_get_iop_pipe(self->dev, self->dev->preview_pipe, self);
-  if(!piece) return 0;
+  dt_dev_pixelpipe_iop_t *piece = dt_dev_distort_get_iop_pipe(self->dev, self->dev->virtual_pipe, self);
+  if(IS_NULL_PTR(piece)) return 0;
   float wp = piece->buf_out.width, hp = piece->buf_out.height;
 
-  // if sinv=0 then this is just the offset
-  if(sinv == 0)
+  const float off = offset / 100.0f;
+
+  if(fabsf(sinv) <= eps) // horizontal: swap x ends and y offset sign depending on rotation direction
   {
-    if(v == 0)
-    {
-      pts[0] = wp * 0.1;
-      pts[2] = wp * 0.9;
-      pts[1] = pts[3] = hp * offset / 100.0;
-    }
-    else
-    {
-      pts[2] = wp * 0.1;
-      pts[0] = wp * 0.9;
-      pts[1] = pts[3] = hp * (1.0 - offset / 100.0);
-    }
+    const int fwd = (cosv > 0.0f);
+    pts[0] = wp * (fwd ? 0.1f : 0.9f);
+    pts[2] = wp * (fwd ? 0.9f : 0.1f);
+    pts[1] = pts[3] = hp * (fwd ? off : (1.0f - off));
+  }
+  else if(fabsf(fabsf(sinv) - 1.0f) <= eps) // vertical: swap y ends and x offset sign depending on rotation direction
+  {
+    const int fwd = (sinv < 0.0f);
+    pts[0] = pts[2] = wp * (fwd ? off : (1.0f - off));
+    pts[1] = hp * (fwd ? 0.9f : 0.1f);
+    pts[3] = hp * (fwd ? 0.1f : 0.9f);
   }
   else
   {
     // otherwise we determine the extremities
-    const float cosv = cos(v);
-    float xx1 = (sinv - cosv + 1.0 - offset / 50.0) * wp * 0.5 / sinv;
-    float xx2 = (sinv + cosv + 1.0 - offset / 50.0) * wp * 0.5 / sinv;
-    float yy1 = 0;
+    float xx1 = (sinv - cosv + 1.0f - offset / 50.0f) * wp * 0.5f / sinv;
+    float xx2 = (sinv + cosv + 1.0f - offset / 50.0f) * wp * 0.5f / sinv;
+    float yy1 = 0.0f;
     float yy2 = hp;
-    float a = hp / (xx2 - xx1);
-    float b = -xx1 * a;
-    // now ensure that the line isn't outside image borders
-    if(xx2 > wp)
-    {
-      yy2 = a * wp + b;
-      xx2 = wp;
-    }
-    if(xx2 < 0)
-    {
-      yy2 = b;
-      xx2 = 0;
-    }
-    if(xx1 > wp)
-    {
-      yy1 = a * wp + b;
-      xx1 = wp;
-    }
-    if(xx1 < 0)
-    {
-      yy1 = b;
-      xx1 = 0;
-    }
+    const float aa = hp / (xx2 - xx1);
+    const float bb = -xx1 * aa;
 
-    // we want extremities not to be on image border
-    xx2 -= (xx2 - xx1) * 0.1;
-    xx1 += (xx2 - xx1) * 0.1;
-    yy2 -= (yy2 - yy1) * 0.1;
-    yy1 += (yy2 - yy1) * 0.1;
+    // clamp extremities to image width and recompute y from the line equation y = a*x + b
+    xx1 = CLAMP(xx1, 0.0f, wp);
+    yy1 = aa * xx1 + bb;
+    xx2 = CLAMP(xx2, 0.0f, wp);
+    yy2 = aa * xx2 + bb;
 
-    // now we have to decide which point is where, depending of the angle
-    /*xx1 /= wd;
-    xx2 /= wd;
-    yy1 /= ht;
-    yy2 /= ht;*/
-    if(v < M_PI * 0.5 && v > -M_PI * 0.5)
+    // inset extremities away from image border by 10%
+    const float dx = xx2 - xx1;
+    const float dy = yy2 - yy1;
+    xx1 += dx * 0.1f;
+    yy1 += dy * 0.1f;
+    xx2 -= dx * 0.1f;
+    yy2 -= dy * 0.1f;
+
+    // near rotation: ax < bx; far rotation: bx < ax — in both cases just pick which end goes first
+    const int first_is_xx1 = (rotation < 90.0f && rotation > -90.0f) ? (xx1 < xx2) : (xx1 > xx2);
+    if(first_is_xx1)
     {
-      // we want xa < xb
-      if(xx1 < xx2)
-      {
-        pts[0] = xx1;
-        pts[1] = yy1;
-        pts[2] = xx2;
-        pts[3] = yy2;
-      }
-      else
-      {
-        pts[2] = xx1;
-        pts[3] = yy1;
-        pts[0] = xx2;
-        pts[1] = yy2;
-      }
+      pts[0] = xx1;
+      pts[1] = yy1;
+      pts[2] = xx2;
+      pts[3] = yy2;
     }
     else
     {
-      // we want xb < xa
-      if(xx2 < xx1)
-      {
-        pts[0] = xx1;
-        pts[1] = yy1;
-        pts[2] = xx2;
-        pts[3] = yy2;
-      }
-      else
-      {
-        pts[2] = xx1;
-        pts[3] = yy1;
-        pts[0] = xx2;
-        pts[1] = yy2;
-      }
+      pts[0] = xx2;
+      pts[1] = yy2;
+      pts[2] = xx1;
+      pts[3] = yy1;
     }
   }
   // now we want that points to take care of distort modules
 
-  if(!dt_dev_distort_transform_plus(self->dev, self->dev->preview_pipe, self->iop_order, DT_DEV_TRANSFORM_DIR_FORW_EXCL, pts, 2))
+  if(!dt_dev_distort_transform_plus(self->dev, self->dev->virtual_pipe, self->iop_order, DT_DEV_TRANSFORM_DIR_FORW_EXCL, pts, 2))
     return 0;
-  *xa = pts[0] / self->dev->preview_pipe->backbuf_width;
-  *ya = pts[1] / self->dev->preview_pipe->backbuf_height;
-  *xb = pts[2] / self->dev->preview_pipe->backbuf_width;
-  *yb = pts[3] / self->dev->preview_pipe->backbuf_height;
+  dt_dev_coordinates_image_abs_to_image_norm(self->dev, pts, 2);
+  a->x = pts[0];
+  a->y = pts[1];
+  b->x = pts[2];
+  b->y = pts[3];
   return 1;
 }
 
 static inline void update_saturation_slider_end_color(GtkWidget *slider, float hue)
 {
-  float rgb[3];
+  dt_aligned_pixel_t rgb;
   hsl2rgb(rgb, hue, 1.0, 0.5);
   dt_bauhaus_slider_set_stop(slider, 1.0, rgb[0], rgb[1], rgb[2]);
 }
 
-static void _iop_color_picker_apply(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece)
+void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
   dt_iop_graduatednd_gui_data_t *g = (dt_iop_graduatednd_gui_data_t *)self->gui_data;
   dt_iop_graduatednd_params_t *p = (dt_iop_graduatednd_params_t *)self->params;
@@ -442,14 +419,13 @@ static void _iop_color_picker_apply(struct dt_iop_module_t *self, dt_dev_pixelpi
   p->hue        = H;
   p->saturation = S;
 
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-  dt_bauhaus_slider_set(g->gslider1, p->hue);
-  dt_bauhaus_slider_set(g->gslider2, p->saturation);
-  update_saturation_slider_end_color(g->gslider2, p->hue);
-  darktable.gui->reset = reset;
+  ++darktable.gui->reset;
+  dt_bauhaus_slider_set(g->hue, p->hue);
+  dt_bauhaus_slider_set(g->saturation, p->saturation);
+  update_saturation_slider_end_color(g->saturation, p->hue);
+  --darktable.gui->reset;
 
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
 }
 
 void gui_reset(struct dt_iop_module_t *self)
@@ -464,129 +440,78 @@ void gui_post_expose(struct dt_iop_module_t *self, cairo_t *cr, int32_t width, i
   dt_iop_graduatednd_gui_data_t *g = (dt_iop_graduatednd_gui_data_t *)self->gui_data;
   dt_iop_graduatednd_params_t *p = (dt_iop_graduatednd_params_t *)self->params;
 
-  float wd = dev->preview_pipe->backbuf_width;
-  float ht = dev->preview_pipe->backbuf_height;
-  float zoom_y = dt_control_get_dev_zoom_y();
-  float zoom_x = dt_control_get_dev_zoom_x();
-  dt_dev_zoom_t zoom = dt_control_get_dev_zoom();
-  int closeup = dt_control_get_dev_closeup();
-  float zoom_scale = dt_dev_get_zoom_scale(dev, zoom, 1<<closeup, 1);
-
-  cairo_translate(cr, width / 2.0, height / 2.0f);
-  cairo_scale(cr, zoom_scale, zoom_scale);
-  cairo_translate(cr, -.5f * wd - zoom_x * wd, -.5f * ht - zoom_y * ht);
+  const float zoom_scale = dev->roi.scaling;
+  dt_dev_rescale_roi(dev, cr, width, height);
 
   // we get the extremities of the line
   if(g->define == 0)
   {
-    if(!set_points_from_grad(self, &g->xa, &g->ya, &g->xb, &g->yb, p->rotation, p->offset)) return;
+    if(!set_points_from_grad(self, &g->a, &g->b, p->rotation, p->offset))
+      return;
     g->define = 1;
   }
 
-  float xa = g->xa * wd, xb = g->xb * wd, ya = g->ya * ht, yb = g->yb * ht;
+  float line[4] = { g->a.x, g->a.y, g->b.x, g->b.y };
+  dt_dev_coordinates_image_norm_to_preview_abs(dev, line, 2);
+  grad_point_t a = { line[0], line[1] };
+  grad_point_t b = { line[2], line[3] };
+
   // the lines
   cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
   if(g->selected == 3 || g->dragging == 3)
     cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(5.0) / zoom_scale);
   else
     cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(3.0) / zoom_scale);
-  cairo_set_source_rgba(cr, .3, .3, .3, .8);
+  dt_draw_set_color_overlay(cr, FALSE, 0.8);
 
-  cairo_move_to(cr, xa, ya);
-  cairo_line_to(cr, xb, yb);
+  cairo_move_to(cr, a.x, a.y);
+  cairo_line_to(cr, b.x, b.y);
   cairo_stroke(cr);
 
   if(g->selected == 3 || g->dragging == 3)
     cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(2.0) / zoom_scale);
   else
     cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(1.0) / zoom_scale);
-  cairo_set_source_rgba(cr, .8, .8, .8, .8);
-  cairo_move_to(cr, xa, ya);
-  cairo_line_to(cr, xb, yb);
+  dt_draw_set_color_overlay(cr, TRUE, 0.8);
+  cairo_move_to(cr, a.x, a.y);
+  cairo_line_to(cr, b.x, b.y);
   cairo_stroke(cr);
 
   // the extremities
-  float x1, y1, x2, y2;
-  float l = sqrt((xb - xa) * (xb - xa) + (yb - ya) * (yb - ya));
-  const float ext = wd * 0.01f / zoom_scale;
-  x1 = xa + (xb - xa) * ext / l;
-  y1 = ya + (yb - ya) * ext / l;
-  x2 = (xa + x1) / 2.0;
-  y2 = (ya + y1) / 2.0;
-  y2 += (x1 - xa);
-  x2 -= (y1 - ya);
-  cairo_move_to(cr, xa, ya);
-  cairo_line_to(cr, x1, y1);
-  cairo_line_to(cr, x2, y2);
-  cairo_close_path(cr);
-  cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(1.0) / zoom_scale);
-  if(g->selected == 1 || g->dragging == 1)
-    cairo_set_source_rgba(cr, .8, .8, .8, 1.0);
-  else
-    cairo_set_source_rgba(cr, .8, .8, .8, .5);
-  cairo_fill_preserve(cr);
-  if(g->selected == 1 || g->dragging == 1)
-    cairo_set_source_rgba(cr, .3, .3, .3, 1.0);
-  else
-    cairo_set_source_rgba(cr, .3, .3, .3, .5);
-  cairo_stroke(cr);
-
-  x1 = xb - (xb - xa) * ext / l;
-  y1 = yb - (yb - ya) * ext / l;
-  x2 = (xb + x1) / 2.0;
-  y2 = (yb + y1) / 2.0;
-  y2 += (xb - x1);
-  x2 -= (yb - y1);
-  cairo_move_to(cr, xb, yb);
-  cairo_line_to(cr, x1, y1);
-  cairo_line_to(cr, x2, y2);
-  cairo_close_path(cr);
-  cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(1.0) / zoom_scale);
-  if(g->selected == 2 || g->dragging == 2)
-    cairo_set_source_rgba(cr, .8, .8, .8, 1.0);
-  else
-    cairo_set_source_rgba(cr, .8, .8, .8, .5);
-  cairo_fill_preserve(cr);
-  if(g->selected == 2 || g->dragging == 2)
-    cairo_set_source_rgba(cr, .3, .3, .3, 1.0);
-  else
-    cairo_set_source_rgba(cr, .3, .3, .3, .5);
-  cairo_stroke(cr);
+  _draw_end_marker(cr, a, b, zoom_scale, 1.0f, g->selected == 1 || g->dragging == 1);
+  _draw_end_marker(cr, b, a, zoom_scale, -1.0f, g->selected == 2 || g->dragging == 2);
 }
 
 int mouse_moved(struct dt_iop_module_t *self, double x, double y, double pressure, int which)
 {
   dt_iop_graduatednd_gui_data_t *g = (dt_iop_graduatednd_gui_data_t *)self->gui_data;
-  dt_dev_zoom_t zoom = dt_control_get_dev_zoom();
-  int closeup = dt_control_get_dev_closeup();
-  float zoom_scale = dt_dev_get_zoom_scale(self->dev, zoom, 1<<closeup, 1);
-  float pzx, pzy;
-  dt_dev_get_pointer_zoom_pos(self->dev, x, y, &pzx, &pzy);
-  pzx += 0.5f;
-  pzy += 0.5f;
+  float pzxpy[2] = { (float)x, (float)y };
+  dt_dev_coordinates_widget_to_image_norm(self->dev, pzxpy, 1);
+  float pzx = pzxpy[0];
+  float pzy = pzxpy[1];
 
   // are we dragging something ?
   if(g->dragging > 0)
   {
     if(g->dragging == 1)
     {
-      // we are dragging xa,ya
-      g->xa = pzx;
-      g->ya = pzy;
+      // we are dragging a
+      g->a.x = pzx;
+      g->a.y = pzy;
     }
     else if(g->dragging == 2)
     {
-      // we are dragging xb,yb
-      g->xb = pzx;
-      g->yb = pzy;
+      // we are dragging b
+      g->b.x = pzx;
+      g->b.y = pzy;
     }
     else if(g->dragging == 3)
     {
       // we are dragging the entire line
-      g->xa += pzx - g->oldx;
-      g->xb += pzx - g->oldx;
-      g->ya += pzy - g->oldy;
-      g->yb += pzy - g->oldy;
+      g->a.x += pzx - g->oldx;
+      g->b.x += pzx - g->oldx;
+      g->a.y += pzy - g->oldy;
+      g->b.y += pzy - g->oldy;
       g->oldx = pzx;
       g->oldy = pzy;
     }
@@ -594,21 +519,33 @@ int mouse_moved(struct dt_iop_module_t *self, double x, double y, double pressur
   else
   {
     g->selected = 0;
-    const float ext = DT_PIXEL_APPLY_DPI(0.02f) / zoom_scale;
+    float ext[2] = { DT_GUI_MOUSE_EFFECT_RADIUS_SCALED, 0 };
+    dt_dev_coordinates_image_abs_to_image_norm(self->dev, ext, 1);
+
+    const float ext2 = ext[0] * ext[0];
+
+    const grad_point_t pz = { pzx, pzy };
+    const float da_x = pz.x - g->a.x;
+    const float da_y = pz.y - g->a.y;
+    const float db_x = pz.x - g->b.x;
+    const float db_y = pz.y - g->b.y;
+
     // are we near extermity ?
-    if(pzy > g->ya - ext && pzy < g->ya + ext && pzx > g->xa - ext && pzx < g->xa + ext)
+    if(da_x * da_x + da_y * da_y < ext2)
     {
       g->selected = 1;
     }
-    else if(pzy > g->yb - ext && pzy < g->yb + ext && pzx > g->xb - ext && pzx < g->xb + ext)
+    else if(db_x * db_x + db_y * db_y < ext2)
     {
       g->selected = 2;
     }
-    else if(dist_seg(g->xa, g->ya, g->xb, g->yb, pzx, pzy) < ext * ext * 0.5)
+    else if(_dist_seg(g->a, g->b, pz) < ext2 * 0.5f)
       g->selected = 3;
   }
 
-  dt_control_queue_redraw_center();
+  if(g->selected > 0 || g->dragging > 0)
+    dt_control_queue_redraw_center();
+
   return 1;
 }
 
@@ -616,18 +553,19 @@ int button_pressed(struct dt_iop_module_t *self, double x, double y, double pres
                    uint32_t state)
 {
   dt_iop_graduatednd_gui_data_t *g = (dt_iop_graduatednd_gui_data_t *)self->gui_data;
-  float pzx, pzy;
-  dt_dev_get_pointer_zoom_pos(self->dev, x, y, &pzx, &pzy);
-  pzx += 0.5f;
-  pzy += 0.5f;
+  float pzxpy[2] = { (float)x, (float)y };
+  dt_dev_coordinates_widget_to_image_norm(self->dev, pzxpy, 1);
+  float pzx = pzxpy[0];
+  float pzy = pzxpy[1];
 
   if(which == 3)
   {
+    // creating a line with right click
     g->dragging = 2;
-    g->xa = pzx;
-    g->ya = pzy;
-    g->xb = pzx;
-    g->yb = pzy;
+    g->a.x = pzx;
+    g->a.y = pzy;
+    g->b.x = pzx;
+    g->b.y = pzy;
     g->oldx = pzx;
     g->oldy = pzy;
     return 1;
@@ -649,38 +587,26 @@ int button_released(struct dt_iop_module_t *self, double x, double y, int which,
   dt_iop_graduatednd_params_t *p = (dt_iop_graduatednd_params_t *)self->params;
   if(g->dragging > 0)
   {
-    // dt_iop_graduatednd_params_t *p   = (dt_iop_graduatednd_params_t *)self->params;
-    // float wd = self->dev->preview_pipe->backbuf_width;
-    // float ht = self->dev->preview_pipe->backbuf_height;
-    float pzx, pzy;
-    dt_dev_get_pointer_zoom_pos(self->dev, x, y, &pzx, &pzy);
-    pzx += 0.5f;
-    pzy += 0.5f;
-
-    float r = 0.0, o = 0.0;
-    // float pts[4];
-    // dt_dev_distort_backtransform(self->dev,pts,2);
-    set_grad_from_points(self, g->xa, g->ya, g->xb, g->yb, &r, &o);
+    float rotation = 0.0;
+    float offset = 0.0;
+    set_grad_from_points(self, &g->a, &g->b, &rotation, &offset);
 
     // if this is a "line dragging, we reset extremities, to be sure they are not outside the image
     if(g->dragging == 3)
     {
-      /*
-       * whole line dragging should not change rotation, so we should reuse
-       * old rotation to avoid rounding issues
-       */
-      r = p->rotation;
-      set_points_from_grad(self, &g->xa, &g->ya, &g->xb, &g->yb, r, o);
+      // whole line dragging should not change rotation, so we should reuse
+      // old rotation to avoid rounding issues
+
+      rotation = p->rotation;
+      set_points_from_grad(self, &g->a, &g->b, rotation, offset);
     }
-    const int reset = darktable.gui->reset;
-    darktable.gui->reset = 1;
-    dt_bauhaus_slider_set(g->scale3, r);
-    // dt_bauhaus_slider_set(g->scale4,o);
-    darktable.gui->reset = reset;
-    p->rotation = r;
-    p->offset = o;
+    ++darktable.gui->reset;
+    dt_bauhaus_slider_set(g->rotation, rotation);
+    --darktable.gui->reset;
+    p->rotation = rotation;
+    p->offset = offset;
     g->dragging = 0;
-    dt_dev_add_history_item(darktable.develop, self, TRUE);
+    dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
   }
 
   g->dragging = 0;
@@ -691,7 +617,7 @@ int scrolled(dt_iop_module_t *self, double x, double y, int up, uint32_t state)
 {
   dt_iop_graduatednd_gui_data_t *g = (dt_iop_graduatednd_gui_data_t *)self->gui_data;
   dt_iop_graduatednd_params_t *p = (dt_iop_graduatednd_params_t *)self->params;
-  if((state & GDK_CONTROL_MASK) == GDK_CONTROL_MASK)
+  if(dt_modifier_is(state, GDK_CONTROL_MASK))
   {
     float dens;
     if(up)
@@ -700,303 +626,150 @@ int scrolled(dt_iop_module_t *self, double x, double y, int up, uint32_t state)
       dens = fmaxf(-8.0, p->density - 0.1);
     if(dens != p->density)
     {
-      dt_bauhaus_slider_set(g->scale1, dens);
+      dt_bauhaus_slider_set(g->density, dens);
     }
     return 1;
   }
-  if((state & GDK_SHIFT_MASK) == GDK_SHIFT_MASK)
+  if(dt_modifier_is(state, GDK_SHIFT_MASK))
   {
     float comp;
     if(up)
-      comp = fminf(100.0, p->compression + 1.0);
+      comp = fminf(100.0, p->hardness + 1.0);
     else
-      comp = fmaxf(0.0, p->compression - 1.0);
-    if(comp != p->compression)
+      comp = fmaxf(0.0, p->hardness - 1.0);
+    if(comp != p->hardness)
     {
-      dt_bauhaus_slider_set(g->scale2, comp);
+      dt_bauhaus_slider_set(g->hardness, comp);
     }
     return 1;
   }
   return 0;
 }
 
-void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
-             void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+__OMP_DECLARE_SIMD__(simdlen(4))
+static inline float density_times_length(const float dens, const float length)
 {
+//  return (dens * CLIP(0.5f + length) / 8.0f);
+  return (dens * CLAMP(0.5f + length, 0.0f, 1.0f) / 8.0f);
+}
+
+__OMP_DECLARE_SIMD__(simdlen(4))
+static inline float compute_density(const float dens, const float length)
+{
+#if 1
+  // !!! approximation is ok only when highest density is 8
+  // for input x = (data->density * CLIP( 0.5+length ), calculate 2^x as (e^(ln2*x/8))^8
+  // use exp2f approximation to calculate e^(ln2*x/8)
+  // in worst case - density==8,CLIP(0.5-length) == 1.0 it gives 0.6% of error
+  const float t = DT_M_LN2f * density_times_length(dens,length);
+  const float d1 = t * t * 0.5f;
+  const float d2 = d1 * t * 0.333333333f;
+  const float d3 = d2 * t * 0.25f;
+  const float d = 1 + t + d1 + d2 + d3; /* taylor series for e^x till x^4 */
+  // printf("%d %d  %f\n",y,x,d);
+  float density = d * d;
+  density = density * density;
+  density = density * density;
+#else
+  // use fair exp2f
+  const float density = exp2f(dens * CLIP(0.5f + length));
+#endif
+  return density;
+}
+
+__DT_CLONE_TARGETS__
+int process(struct dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
+             void *const ovoid)
+{
+  const dt_iop_roi_t *const roi_in = &piece->roi_in;
+  const dt_iop_roi_t *const roi_out = &piece->roi_out;
   const dt_iop_graduatednd_data_t *const data = (const dt_iop_graduatednd_data_t *const)piece->data;
-  const int ch = piece->colors;
+  const int ch = piece->dsc_in.channels;
 
   const int ix = (roi_in->x);
   const int iy = (roi_in->y);
   const float iw = piece->buf_in.width * roi_out->scale;
   const float ih = piece->buf_in.height * roi_out->scale;
-  const float hw = iw / 2.0;
-  const float hh = ih / 2.0;
-  const float hw_inv = 1.0 / hw;
-  const float hh_inv = 1.0 / hh;
+  const float hw = iw / 2.0f;
+  const float hh = ih / 2.0f;
+  const float hw_inv = 1.0f / hw;
+  const float hh_inv = 1.0f / hh;
   const float v = (-data->rotation / 180) * M_PI;
-  const float sinv = sin(v);
-  const float cosv = cos(v);
-  const float filter_radie = sqrt((hh * hh) + (hw * hw)) / hh;
-  const float offset = data->offset / 100.0 * 2;
+  const float sinv = sinf(v);
+  const float cosv = cosf(v);
+  const float filter_radie = sqrtf((hh * hh) + (hw * hw)) / hh;
+  const float offset = data->offset / 100.0f * 2;
 
-#if 1
-  const float filter_compression
-      = 1.0 / filter_radie / (1.0 - (0.5 + (data->compression / 100.0) * 0.9 / 2.0)) * 0.5;
-#else
-  const float compression = data->compression / 100.0f;
-  const float t = 1.0f - .8f / (.8f + compression);
-  const float c = 1.0f + 1000.0f * powf(4.0, compression);
-#endif
+  const float filter_hardness = 1.0 / filter_radie / (1.0 - (0.5 + (data->hardness / 100.0) * 0.9 / 2.0)) * 0.5;
 
-
+  const int width = roi_out->width;
+  const int height = roi_out->height;
   if(data->density > 0)
   {
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-    dt_omp_firstprivate(ch, cosv, data, filter_compression, hh_inv, hw_inv, \
-                        ivoid, ix, iy, offset, ovoid, roi_out, sinv) \
-    schedule(static)
-#endif
-    for(int y = 0; y < roi_out->height; y++)
+    __OMP_PARALLEL_FOR__()
+    for(int y = 0; y < height; y++)
     {
-      size_t k = (size_t)roi_out->width * y * ch;
-      const float *in = (float *)ivoid + k;
-      float *out = (float *)ovoid + k;
+      const size_t k = (size_t)width * y * ch;
+      const float *const restrict in = (float *)ivoid + k;
+      float *const restrict out = (float *)ovoid + k;
 
       float length = (sinv * (-1.0 + ix * hw_inv) - cosv * (-1.0 + (iy + y) * hh_inv) - 1.0 + offset)
-                     * filter_compression;
-      const float length_inc = sinv * hw_inv * filter_compression;
+                     * filter_hardness;
+      const float length_inc = sinv * hw_inv * filter_hardness;
 
-      for(int x = 0; x < roi_out->width; x++, in += ch, out += ch)
+      for(int x = 0; x < width; x++)
       {
-#if 1
-        // !!! approximation is ok only when highest density is 8
-        // for input x = (data->density * CLIP( 0.5+length ), calculate 2^x as (e^(ln2*x/8))^8
-        // use exp2f approximation to calculate e^(ln2*x/8)
-        // in worst case - density==8,CLIP(0.5-length) == 1.0 it gives 0.6% of error
-        const float t = 0.693147181f /* ln2 */ * (data->density * CLIP(0.5f + length) / 8.0f);
-        float d1 = t * t * 0.5f;
-        float d2 = d1 * t * 0.333333333f;
-        float d3 = d2 * t * 0.25f;
-        float d = 1 + t + d1 + d2 + d3; /* taylor series for e^x till x^4 */
-        // printf("%d %d  %f\n",y,x,d);
-        float density = d;
-        density = density * density;
-        density = density * density;
-        density = density * density;
-#else
-        // use fair exp2f
-        float density = exp2f(data->density * CLIP(0.5f + length));
-#endif
-
-        for(int l = 0; l < 3; l++)
+        const float density = compute_density(data->density, length);
+        __OMP_SIMD__(aligned(in, out : 16))
+        for(int l = 0; l < 4; l++)
         {
-          out[l] = MAX(0.0f, (in[l] / (data->color[l] + data->color1[l] * density)));
+          out[ch*x+l] = MAX(0.0f, (in[ch*x+l] / (data->color[l] + data->color1[l] * density)));
         }
-
         length += length_inc;
       }
     }
   }
   else
   {
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-    dt_omp_firstprivate(ch, cosv, data, filter_compression, hh_inv, hw_inv, \
-                        ivoid, ix, iy, offset, ovoid, roi_out, sinv) \
-    schedule(static)
-#endif
-    for(int y = 0; y < roi_out->height; y++)
+    __OMP_PARALLEL_FOR__()
+    for(int y = 0; y < height; y++)
     {
-      size_t k = (size_t)roi_out->width * y * ch;
-      const float *in = (float *)ivoid + k;
-      float *out = (float *)ovoid + k;
+      const size_t k = (size_t)width * y * ch;
+      const float *const restrict in = (float *)ivoid + k;
+      float *const restrict out = (float *)ovoid + k;
 
       float length = (sinv * (-1.0f + ix * hw_inv) - cosv * (-1.0f + (iy + y) * hh_inv) - 1.0f + offset)
-                     * filter_compression;
-      const float length_inc = sinv * hw_inv * filter_compression;
+                     * filter_hardness;
+      const float length_inc = sinv * hw_inv * filter_hardness;
 
-      for(int x = 0; x < roi_out->width; x++, in += ch, out += ch)
+      for(int x = 0; x < width; x++)
       {
-#if 1
-        // !!! approximation is ok only when lowest density is -8
-        // for input x = (-data->density * CLIP( 0.5-length ), calculate 2^x as (e^(ln2*x/8))^8
-        // use exp2f approximation to calculate e^(ln2*x/8)
-        // in worst case - density==-8,CLIP(0.5-length) == 1.0 it gives 0.6% of error
-        const float t = 0.693147181f /* ln2 */ * (-data->density * CLIP(0.5f - length) / 8.0f);
-        float d1 = t * t * 0.5f;
-        float d2 = d1 * t * 0.333333333f;
-        float d3 = d2 * t * 0.25f;
-        float d = 1 + t + d1 + d2 + d3; /* taylor series for e^x till x^4 */
-        float density = d;
-        density = density * density;
-        density = density * density;
-        density = density * density;
-#else
-        float density = exp2f(-data->density * CLIP(0.5f - length));
-#endif
-
-        for(int l = 0; l < 3; l++)
+        const float density = compute_density(-data->density, -length);
+        __OMP_SIMD__(aligned(in, out : 16))
+        for(int l = 0; l < 4; l++)
         {
-          out[l] = MAX(0.0f, (in[l] * (data->color[l] + data->color1[l] * density)));
+          out[ch*x+l] = MAX(0.0f, (in[ch*x+l] * (data->color[l] + data->color1[l] * density)));
         }
-
         length += length_inc;
       }
     }
   }
 
-  if(piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK) dt_iop_alpha_copy(ivoid, ovoid, roi_out->width, roi_out->height);
+  if(pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK)
+    dt_iop_alpha_copy(ivoid, ovoid, roi_out->width, roi_out->height);
+  return 0;
 }
-
-#if defined(__SSE__)
-void process_sse2(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
-                  void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_graduatednd_data_t *const data = (const dt_iop_graduatednd_data_t *const)piece->data;
-  const int ch = piece->colors;
-
-  const int ix = (roi_in->x);
-  const int iy = (roi_in->y);
-  const float iw = piece->buf_in.width * roi_out->scale;
-  const float ih = piece->buf_in.height * roi_out->scale;
-  const float hw = iw / 2.0;
-  const float hh = ih / 2.0;
-  const float hw_inv = 1.0 / hw;
-  const float hh_inv = 1.0 / hh;
-  const float v = (-data->rotation / 180) * M_PI;
-  const float sinv = sin(v);
-  const float cosv = cos(v);
-  const float filter_radie = sqrt((hh * hh) + (hw * hw)) / hh;
-  const float offset = data->offset / 100.0 * 2;
-
-#if 1
-  const float filter_compression = 1.0 / filter_radie
-                                   / (1.0 - (0.5 + (data->compression / 100.0) * 0.9 / 2.0)) * 0.5;
-#else
-  const float compression = data->compression / 100.0f;
-  const float t = 1.0f - .8f / (.8f + compression);
-  const float c = 1.0f + 1000.0f * powf(4.0, compression);
-#endif
-
-
-  if(data->density > 0)
-  {
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-    dt_omp_firstprivate(ch, cosv, data, filter_compression, hh_inv, hw_inv, \
-                        ivoid, ix, iy, offset, ovoid, roi_out, sinv) \
-    schedule(static)
-#endif
-    for(int y = 0; y < roi_out->height; y++)
-    {
-      size_t k = (size_t)roi_out->width * y * ch;
-      const float *in = (float *)ivoid + k;
-      float *out = (float *)ovoid + k;
-
-      float length = (sinv * (-1.0 + ix * hw_inv) - cosv * (-1.0 + (iy + y) * hh_inv) - 1.0 + offset)
-                     * filter_compression;
-      const float length_inc = sinv * hw_inv * filter_compression;
-
-      __m128 c = _mm_set_ps(0, data->color[2], data->color[1], data->color[0]);
-      __m128 c1 = _mm_sub_ps(_mm_set1_ps(1.0f), c);
-
-      for(int x = 0; x < roi_out->width; x++, in += ch, out += ch)
-      {
-#if 1
-        // !!! approximation is ok only when highest density is 8
-        // for input x = (data->density * CLIP( 0.5+length ), calculate 2^x as (e^(ln2*x/8))^8
-        // use exp2f approximation to calculate e^(ln2*x/8)
-        // in worst case - density==8,CLIP(0.5-length) == 1.0 it gives 0.6% of error
-        const float t = 0.693147181f /* ln2 */ * (data->density * CLIP(0.5f + length) / 8.0f);
-        float d1 = t * t * 0.5f;
-        float d2 = d1 * t * 0.333333333f;
-        float d3 = d2 * t * 0.25f;
-        float d = 1 + t + d1 + d2 + d3; /* taylor series for e^x till x^4 */
-        // printf("%d %d  %f\n",y,x,d);
-        __m128 density = _mm_set1_ps(d);
-        density = _mm_mul_ps(density, density);
-        density = _mm_mul_ps(density, density);
-        density = _mm_mul_ps(density, density);
-#else
-        // use fair exp2f
-        __m128 density = _mm_set1_ps(exp2f(data->density * CLIP(0.5f + length)));
-#endif
-
-        /* max(0,in / (c + (1-c)*density)) */
-        _mm_stream_ps(out, _mm_max_ps(_mm_set1_ps(0.0f),
-                                      _mm_div_ps(_mm_load_ps(in), _mm_add_ps(c, _mm_mul_ps(c1, density)))));
-
-        length += length_inc;
-      }
-    }
-  }
-  else
-  {
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-    dt_omp_firstprivate(ch, cosv, data, filter_compression, hh_inv, hw_inv, \
-                        ivoid, ix, iy, offset, ovoid, roi_out, sinv) \
-    schedule(static)
-#endif
-    for(int y = 0; y < roi_out->height; y++)
-    {
-      size_t k = (size_t)roi_out->width * y * ch;
-      const float *in = (float *)ivoid + k;
-      float *out = (float *)ovoid + k;
-
-      float length = (sinv * (-1.0f + ix * hw_inv) - cosv * (-1.0f + (iy + y) * hh_inv) - 1.0f + offset)
-                     * filter_compression;
-      const float length_inc = sinv * hw_inv * filter_compression;
-
-      __m128 c = _mm_set_ps(0, data->color[2], data->color[1], data->color[0]);
-      __m128 c1 = _mm_sub_ps(_mm_set1_ps(1.0f), c);
-
-      for(int x = 0; x < roi_out->width; x++, in += ch, out += ch)
-      {
-#if 1
-        // !!! approximation is ok only when lowest density is -8
-        // for input x = (-data->density * CLIP( 0.5-length ), calculate 2^x as (e^(ln2*x/8))^8
-        // use exp2f approximation to calculate e^(ln2*x/8)
-        // in worst case - density==-8,CLIP(0.5-length) == 1.0 it gives 0.6% of error
-        const float t = 0.693147181f /* ln2 */ * (-data->density * CLIP(0.5f - length) / 8.0f);
-        float d1 = t * t * 0.5f;
-        float d2 = d1 * t * 0.333333333f;
-        float d3 = d2 * t * 0.25f;
-        float d = 1 + t + d1 + d2 + d3; /* taylor series for e^x till x^4 */
-        __m128 density = _mm_set1_ps(d);
-        density = _mm_mul_ps(density, density);
-        density = _mm_mul_ps(density, density);
-        density = _mm_mul_ps(density, density);
-#else
-        __m128 density = _mm_set1_ps(exp2f(-data->density * CLIP(0.5f - length)));
-#endif
-
-        /* max(0,in * (c + (1-c)*density)) */
-        _mm_stream_ps(out, _mm_max_ps(_mm_set1_ps(0.0f),
-                                      _mm_mul_ps(_mm_load_ps(in), _mm_add_ps(c, _mm_mul_ps(c1, density)))));
-
-        length += length_inc;
-      }
-    }
-  }
-  _mm_sfence();
-
-  if(piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK) dt_iop_alpha_copy(ivoid, ovoid, roi_out->width, roi_out->height);
-}
-#endif
-
 
 #ifdef HAVE_OPENCL
-int process_cl(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+int process_cl(struct dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out)
 {
+  const dt_iop_roi_t *const roi_in = &piece->roi_in;
+  const dt_iop_roi_t *const roi_out = &piece->roi_out;
   dt_iop_graduatednd_data_t *data = (dt_iop_graduatednd_data_t *)piece->data;
   dt_iop_graduatednd_global_data_t *gd = (dt_iop_graduatednd_global_data_t *)self->global_data;
 
   cl_int err = -999;
-  const int devid = piece->pipe->devid;
+  const int devid = pipe->devid;
   const int width = roi_in->width;
   const int height = roi_in->height;
 
@@ -1004,32 +777,32 @@ int process_cl(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_m
   const int iy = (roi_in->y);
   const float iw = piece->buf_in.width * roi_out->scale;
   const float ih = piece->buf_in.height * roi_out->scale;
-  const float hw = iw / 2.0;
-  const float hh = ih / 2.0;
-  const float hw_inv = 1.0 / hw;
-  const float hh_inv = 1.0 / hh;
+  const float hw = iw / 2.0f;
+  const float hh = ih / 2.0f;
+  const float hw_inv = 1.0f / hw;
+  const float hh_inv = 1.0f / hh;
   const float v = (-data->rotation / 180) * M_PI;
-  const float sinv = sin(v);
-  const float cosv = cos(v);
-  const float filter_radie = sqrt((hh * hh) + (hw * hw)) / hh;
-  const float offset = data->offset / 100.0 * 2;
+  const float sinv = sinf(v);
+  const float cosv = cosf(v);
+  const float filter_radie = sqrtf((hh * hh) + (hw * hw)) / hh;
+  const float offset = data->offset / 100.0f * 2;
   const float density = data->density;
 
 #if 1
-  const float filter_compression = 1.0 / filter_radie
-                                   / (1.0 - (0.5 + (data->compression / 100.0) * 0.9 / 2.0)) * 0.5;
+  const float filter_hardness = 1.0 / filter_radie
+                                   / (1.0 - (0.5 + (data->hardness / 100.0) * 0.9 / 2.0)) * 0.5;
 #else
-  const float compression = data->compression / 100.0f;
-  const float t = 1.0f - .8f / (.8f + compression);
-  const float c = 1.0f + 1000.0f * powf(4.0, compression);
+  const float hardness = data->hardness / 100.0f;
+  const float t = 1.0f - .8f / (.8f + hardness);
+  const float c = 1.0f + 1000.0f * powf(4.0, hardness);
 #endif
 
   const float length_base = (sinv * (-1.0 + ix * hw_inv) - cosv * (-1.0 + iy * hh_inv) - 1.0 + offset)
-                            * filter_compression;
-  const float length_inc_y = -cosv * hh_inv * filter_compression;
-  const float length_inc_x = sinv * hw_inv * filter_compression;
+                            * filter_hardness;
+  const float length_inc_y = -cosv * hh_inv * filter_hardness;
+  const float length_inc_x = sinv * hw_inv * filter_hardness;
 
-  size_t sizes[] = { ROUNDUPWD(width), ROUNDUPHT(height), 1 };
+  size_t sizes[] = { ROUNDUPDWD(width, devid), ROUNDUPDHT(height, devid), 1 };
 
   int kernel = density > 0 ? gd->kernel_graduatedndp : gd->kernel_graduatedndm;
 
@@ -1067,40 +840,22 @@ void cleanup_global(dt_iop_module_so_t *module)
   dt_iop_graduatednd_global_data_t *gd = (dt_iop_graduatednd_global_data_t *)module->data;
   dt_opencl_free_kernel(gd->kernel_graduatedndp);
   dt_opencl_free_kernel(gd->kernel_graduatedndm);
-  free(module->data);
-  module->data = NULL;
+  dt_free(module->data);
 }
 
-
-static void density_callback(GtkWidget *slider, gpointer user_data)
+void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
 {
-  dt_iop_module_t *self = (dt_iop_module_t *)user_data;
-  if(self->dt->gui->reset) return;
-  dt_iop_graduatednd_params_t *p = (dt_iop_graduatednd_params_t *)self->params;
-  p->density = dt_bauhaus_slider_get(slider);
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-static void compression_callback(GtkWidget *slider, gpointer user_data)
-{
-  dt_iop_module_t *self = (dt_iop_module_t *)user_data;
-  if(self->dt->gui->reset) return;
-  dt_iop_graduatednd_params_t *p = (dt_iop_graduatednd_params_t *)self->params;
-  p->compression = dt_bauhaus_slider_get(slider);
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-static void rotation_callback(GtkWidget *slider, gpointer user_data)
-{
-  dt_iop_module_t *self = (dt_iop_module_t *)user_data;
-  if(self->dt->gui->reset) return;
   dt_iop_graduatednd_params_t *p = (dt_iop_graduatednd_params_t *)self->params;
   dt_iop_graduatednd_gui_data_t *g = (dt_iop_graduatednd_gui_data_t *)self->gui_data;
-  // float wd = self->dev->preview_pipe->backbuf_width;
-  // float ht = self->dev->preview_pipe->backbuf_height;
-  p->rotation = dt_bauhaus_slider_get(slider);
-  set_points_from_grad(self, &g->xa, &g->ya, &g->xb, &g->yb, p->rotation, p->offset);
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  if(w == g->rotation)
+  {
+    set_points_from_grad(self, &g->a, &g->b, p->rotation, p->offset);
+  }
+  else if(w == g->hue)
+  {
+    update_saturation_slider_end_color(g->saturation, p->hue);
+    gtk_widget_queue_draw(g->saturation);
+  }
 }
 
 void commit_params(struct dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
@@ -1110,7 +865,7 @@ void commit_params(struct dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pix
   dt_iop_graduatednd_data_t *d = (dt_iop_graduatednd_data_t *)piece->data;
 
   d->density = p->density;
-  d->compression = p->compression;
+  d->hardness = p->hardness;
   d->rotation = p->rotation;
   d->offset = p->offset;
 
@@ -1125,193 +880,70 @@ void commit_params(struct dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pix
 
 void init_pipe(struct dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = calloc(1, sizeof(dt_iop_graduatednd_data_t));
-  self->commit_params(self, self->default_params, pipe, piece);
+  piece->data = dt_calloc_align(sizeof(dt_iop_graduatednd_data_t));
+  piece->data_size = sizeof(dt_iop_graduatednd_data_t);
 }
 
 void cleanup_pipe(struct dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  free(piece->data);
+  dt_free_align(piece->data);
   piece->data = NULL;
 }
 
 void gui_update(struct dt_iop_module_t *self)
 {
-  dt_iop_module_t *module = (dt_iop_module_t *)self;
   dt_iop_graduatednd_gui_data_t *g = (dt_iop_graduatednd_gui_data_t *)self->gui_data;
-  dt_iop_graduatednd_params_t *p = (dt_iop_graduatednd_params_t *)module->params;
+  dt_iop_graduatednd_params_t *p = (dt_iop_graduatednd_params_t *)self->params;
 
   dt_iop_color_picker_reset(self, TRUE);
 
-  dt_bauhaus_slider_set(g->scale1, p->density);
-  dt_bauhaus_slider_set(g->scale2, p->compression);
-  dt_bauhaus_slider_set(g->scale3, p->rotation);
-  dt_bauhaus_slider_set(g->gslider1, p->hue);
-  dt_bauhaus_slider_set(g->gslider2, p->saturation);
-
-  // float wd = self->dev->preview_pipe->backbuf_width;
-  // float ht = self->dev->preview_pipe->backbuf_height;
   g->define = 0;
-  // set_points_from_grad(self,&g->xa,&g->ya,&g->xb,&g->yb,p->rotation,p->offset);
-  update_saturation_slider_end_color(g->gslider2, p->hue);
+  update_saturation_slider_end_color(g->saturation, p->hue);
 }
-
-void init(dt_iop_module_t *module)
-{
-  module->params = calloc(1, sizeof(dt_iop_graduatednd_params_t));
-  module->default_params = calloc(1, sizeof(dt_iop_graduatednd_params_t));
-  module->default_enabled = 0;
-  module->params_size = sizeof(dt_iop_graduatednd_params_t);
-  module->gui_data = NULL;
-  dt_iop_graduatednd_params_t tmp = (dt_iop_graduatednd_params_t){ 1.0, 0, 0, 50, 0, 0 };
-  memcpy(module->params, &tmp, sizeof(dt_iop_graduatednd_params_t));
-  memcpy(module->default_params, &tmp, sizeof(dt_iop_graduatednd_params_t));
-}
-
-void cleanup(dt_iop_module_t *module)
-{
-  free(module->params);
-  module->params = NULL;
-}
-
-static void hue_callback(GtkWidget *slider, gpointer user_data)
-{
-  dt_iop_module_t *self = (dt_iop_module_t *)user_data;
-  dt_iop_graduatednd_params_t *p = (dt_iop_graduatednd_params_t *)self->params;
-  dt_iop_graduatednd_gui_data_t *g = (dt_iop_graduatednd_gui_data_t *)self->gui_data;
-
-  const float hue = dt_bauhaus_slider_get(g->gslider1);
-  // fprintf(stderr," hue: %f, saturation: %f\n",hue,dtgtk_gradient_slider_get_value(g->gslider2));
-
-  update_saturation_slider_end_color(g->gslider2, hue);
-
-  if(self->dt->gui->reset) return;
-  gtk_widget_queue_draw(GTK_WIDGET(g->gslider2));
-
-  p->hue = hue;
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-static void saturation_callback(GtkWidget *slider, gpointer user_data)
-{
-  dt_iop_module_t *self = (dt_iop_module_t *)user_data;
-  dt_iop_graduatednd_params_t *p = (dt_iop_graduatednd_params_t *)self->params;
-
-  p->saturation = dt_bauhaus_slider_get(slider);
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
 
 void gui_init(struct dt_iop_module_t *self)
 {
-  self->gui_data = malloc(sizeof(dt_iop_graduatednd_gui_data_t));
-  dt_iop_graduatednd_gui_data_t *g = (dt_iop_graduatednd_gui_data_t *)self->gui_data;
-  dt_iop_graduatednd_params_t *p = (dt_iop_graduatednd_params_t *)self->params;
+  dt_iop_graduatednd_gui_data_t *g = IOP_GUI_ALLOC(graduatednd);
 
-  self->widget = gtk_box_new(GTK_ORIENTATION_VERTICAL, DT_BAUHAUS_SPACE);
-  dt_gui_add_help_link(self->widget, dt_get_help_url(self->op));
+  g->density = dt_bauhaus_slider_from_params(self, "density");
+  dt_bauhaus_slider_set_format(g->density, _(" EV"));
+  gtk_widget_set_tooltip_text(g->density, _("the density in EV for the filter"));
 
-  /* density */
-  g->scale1 = dt_bauhaus_slider_new_with_range(self, -8.0, 8.0, 0.1, p->density, 2);
-  dt_bauhaus_slider_set_format(g->scale1, "%.2fev");
-  dt_bauhaus_widget_set_label(g->scale1, NULL, _("density"));
-  gtk_widget_set_tooltip_text(g->scale1, _("the density in EV for the filter"));
-  g_signal_connect(G_OBJECT(g->scale1), "value-changed", G_CALLBACK(density_callback), self);
-
-  /* compression */
-  g->scale2 = dt_bauhaus_slider_new_with_range(self, 0.0, 100.0, 1.0, p->compression, 0);
-  dt_bauhaus_slider_set_format(g->scale2, "%.0f%%");
-  dt_bauhaus_widget_set_label(g->scale2, NULL, _("compression"));
+  g->hardness = dt_bauhaus_slider_from_params(self, "hardness");
+  dt_bauhaus_slider_set_format(g->hardness, "%");
   /* xgettext:no-c-format */
-  gtk_widget_set_tooltip_text(g->scale2, _("compression of graduation:\n0% = soft, 100% = hard"));
-  g_signal_connect(G_OBJECT(g->scale2), "value-changed", G_CALLBACK(compression_callback), self);
+  gtk_widget_set_tooltip_text(g->hardness, _("hardness of graduation:\n0% = soft, 100% = hard"));
 
-  /* rotation */
-  g->scale3 = dt_bauhaus_slider_new_with_range(self, -180, 180, 0.5, p->rotation, 2);
-  dt_bauhaus_widget_set_label(g->scale3, NULL, _("rotation"));
-  dt_bauhaus_slider_set_format(g->scale3, "%.2f°");
-  gtk_widget_set_tooltip_text(g->scale3, _("rotation of filter -180 to 180 degrees"));
-  g_signal_connect(G_OBJECT(g->scale3), "value-changed", G_CALLBACK(rotation_callback), self);
+  g->rotation = dt_bauhaus_slider_from_params(self, "rotation");
+  dt_bauhaus_slider_set_format(g->rotation, "\302\260");
+  gtk_widget_set_tooltip_text(g->rotation, _("rotation of filter -180 to 180 degrees"));
 
-  /* add widgets to ui */
-  gtk_box_pack_start(GTK_BOX(self->widget), GTK_WIDGET(g->scale1), TRUE, TRUE, 0);
-  gtk_box_pack_start(GTK_BOX(self->widget), GTK_WIDGET(g->scale2), TRUE, TRUE, 0);
-  gtk_box_pack_start(GTK_BOX(self->widget), GTK_WIDGET(g->scale3), TRUE, TRUE, 0);
+  g->hue = dt_color_picker_new(self, DT_COLOR_PICKER_POINT, dt_bauhaus_slider_from_params(self, "hue"));
+  dt_bauhaus_slider_set_feedback(g->hue, 0);
+  dt_bauhaus_slider_set_factor(g->hue, 360.0f);
+  dt_bauhaus_slider_set_format(g->hue, "\302\260");
+  dt_bauhaus_slider_set_stop(g->hue, 0.0f, 1.0f, 0.0f, 0.0f);
+  dt_bauhaus_slider_set_stop(g->hue, 0.166f, 1.0f, 1.0f, 0.0f);
+  dt_bauhaus_slider_set_stop(g->hue, 0.322f, 0.0f, 1.0f, 0.0f);
+  dt_bauhaus_slider_set_stop(g->hue, 0.498f, 0.0f, 1.0f, 1.0f);
+  dt_bauhaus_slider_set_stop(g->hue, 0.664f, 0.0f, 0.0f, 1.0f);
+  dt_bauhaus_slider_set_stop(g->hue, 0.830f, 1.0f, 0.0f, 1.0f);
+  dt_bauhaus_slider_set_stop(g->hue, 1.0f, 1.0f, 0.0f, 0.0f);
+  gtk_widget_set_tooltip_text(g->hue, _("select the hue tone of filter"));
 
-  /* hue slider */
-  g->gslider1 = dt_bauhaus_slider_new_with_range_and_feedback(self, 0.0f, 1.0f, 0.01f, 0.0f, 2, 0);
-  dt_bauhaus_slider_set_stop(g->gslider1, 0.0f, 1.0f, 0.0f, 0.0f);
-  // dt_bauhaus_slider_set_format(g->gslider1, "");
-  dt_bauhaus_widget_set_label(g->gslider1, NULL, _("hue"));
-  dt_bauhaus_slider_set_stop(g->gslider1, 0.166f, 1.0f, 1.0f, 0.0f);
-  dt_bauhaus_slider_set_stop(g->gslider1, 0.322f, 0.0f, 1.0f, 0.0f);
-  dt_bauhaus_slider_set_stop(g->gslider1, 0.498f, 0.0f, 1.0f, 1.0f);
-  dt_bauhaus_slider_set_stop(g->gslider1, 0.664f, 0.0f, 0.0f, 1.0f);
-  dt_bauhaus_slider_set_stop(g->gslider1, 0.830f, 1.0f, 0.0f, 1.0f);
-  dt_bauhaus_slider_set_stop(g->gslider1, 1.0f, 1.0f, 0.0f, 0.0f);
-  gtk_widget_set_tooltip_text(g->gslider1, _("select the hue tone of filter"));
-  g_signal_connect(G_OBJECT(g->gslider1), "value-changed", G_CALLBACK(hue_callback), self);
-  dt_bauhaus_widget_set_quad_paint(g->gslider1, dtgtk_cairo_paint_colorpicker, CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
-  dt_bauhaus_widget_set_quad_toggle(g->gslider1, TRUE);
-  g_signal_connect(G_OBJECT(g->gslider1), "quad-pressed", G_CALLBACK(dt_iop_color_picker_callback), &g->color_picker);
-
-  /* saturation slider */
-  g->gslider2 = dt_bauhaus_slider_new_with_range(self, 0.0f, 1.0f, 0.01f, 0.0f, 2);
-  dt_bauhaus_widget_set_label(g->gslider2, NULL, _("saturation"));
-  dt_bauhaus_slider_set_stop(g->gslider2, 0.0f, 0.2f, 0.2f, 0.2f);
-  dt_bauhaus_slider_set_stop(g->gslider2, 1.0f, 1.0f, 1.0f, 1.0f);
-  gtk_widget_set_tooltip_text(g->gslider2, _("select the saturation of filter"));
-  g_signal_connect(G_OBJECT(g->gslider2), "value-changed", G_CALLBACK(saturation_callback), self);
-
-  gtk_box_pack_start(GTK_BOX(self->widget), GTK_WIDGET(g->gslider1), TRUE, TRUE, 0);
-  gtk_box_pack_start(GTK_BOX(self->widget), GTK_WIDGET(g->gslider2), TRUE, TRUE, 0);
+  g->saturation = dt_bauhaus_slider_from_params(self, "saturation");
+  dt_bauhaus_slider_set_format(g->saturation, "%");
+  dt_bauhaus_slider_set_stop(g->saturation, 0.0f, 0.2f, 0.2f, 0.2f);
+  dt_bauhaus_slider_set_stop(g->saturation, 1.0f, 1.0f, 1.0f, 1.0f);
+  gtk_widget_set_tooltip_text(g->saturation, _("select the saturation of filter"));
 
   g->selected = 0;
   g->dragging = 0;
   g->define = 0;
-
-  dt_iop_init_single_picker(&g->color_picker,
-                     self,
-                     g->gslider1,
-                     DT_COLOR_PICKER_POINT,
-                     _iop_color_picker_apply);
 }
 
-void gui_cleanup(struct dt_iop_module_t *self)
-{
-  free(self->gui_data);
-  self->gui_data = NULL;
-}
-
-GSList *mouse_actions(struct dt_iop_module_t *self)
-{
-  GSList *lm = NULL;
-  dt_mouse_action_t *a = NULL;
-
-  a = (dt_mouse_action_t *)calloc(1, sizeof(dt_mouse_action_t));
-  a->action = DT_MOUSE_ACTION_LEFT_DRAG;
-  g_snprintf(a->name, sizeof(a->name), _("[%s on nodes] change line rotation"), self->name(self));
-  lm = g_slist_append(lm, a);
-
-  a = (dt_mouse_action_t *)calloc(1, sizeof(dt_mouse_action_t));
-  a->action = DT_MOUSE_ACTION_LEFT_DRAG;
-  g_snprintf(a->name, sizeof(a->name), _("[%s on line] move line"), self->name(self));
-  lm = g_slist_append(lm, a);
-
-  a = (dt_mouse_action_t *)calloc(1, sizeof(dt_mouse_action_t));
-  a->key.accel_mods = GDK_CONTROL_MASK;
-  a->action = DT_MOUSE_ACTION_SCROLL;
-  g_snprintf(a->name, sizeof(a->name), _("[%s on line] change density"), self->name(self));
-  lm = g_slist_append(lm, a);
-
-  a = (dt_mouse_action_t *)calloc(1, sizeof(dt_mouse_action_t));
-  a->key.accel_mods = GDK_SHIFT_MASK;
-  a->action = DT_MOUSE_ACTION_SCROLL;
-  g_snprintf(a->name, sizeof(a->name), _("[%s on line] change compression"), self->name(self));
-  lm = g_slist_append(lm, a);
-
-  return lm;
-}
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

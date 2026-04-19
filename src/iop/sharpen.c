@@ -1,34 +1,65 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2010 johannes hanika.
-
+    Copyright (C) 2009-2013, 2016 johannes hanika.
+    Copyright (C) 2010-2011 Bruce Guenter.
+    Copyright (C) 2010-2011 Henrik Andersson.
+    Copyright (C) 2010 jan rinze.
+    Copyright (C) 2010-2011 Pascal de Bruijn.
+    Copyright (C) 2011 Antony Dovgal.
+    Copyright (C) 2011 Jérémy Rosen.
+    Copyright (C) 2011 Kanstantsin Shautsou.
+    Copyright (C) 2011 Olivier Tribout.
+    Copyright (C) 2011 Robert Bieber.
+    Copyright (C) 2011 Rostyslav Pidgornyi.
+    Copyright (C) 2011-2014, 2016, 2019 Tobias Ellinghaus.
+    Copyright (C) 2011-2012, 2014, 2016-2017 Ulrich Pegelow.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2013 Simon Spannagel.
+    Copyright (C) 2014, 2018, 2020, 2022 Pascal Obry.
+    Copyright (C) 2014-2016 Roman Lebedev.
+    Copyright (C) 2015 Edouard Gomez.
+    Copyright (C) 2015 Pedro Côrte-Real.
+    Copyright (C) 2017 Heiko Bauke.
+    Copyright (C) 2018-2020, 2022-2023, 2025-2026 Aurélien PIERRE.
+    Copyright (C) 2018 Edgardo Hoszowski.
+    Copyright (C) 2018 Maurizio Paglia.
+    Copyright (C) 2018 rawfiner.
+    Copyright (C) 2019 Andreas Schneider.
+    Copyright (C) 2020 Aldric Renaudin.
+    Copyright (C) 2020, 2022 Diederik Ter Rahe.
+    Copyright (C) 2020 Hubert Kowalski.
+    Copyright (C) 2020-2021 Ralf Brown.
+    Copyright (C) 2022 Hanno Schwalm.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 Philipp Lutz.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 #ifdef HAVE_CONFIG_H
+#include "common/darktable.h"
 #include "config.h"
 #endif
-#if defined(__SSE__)
-#include <xmmintrin.h>
-#endif
 #include "bauhaus/bauhaus.h"
+#include "common/imagebuf.h"
 #include "common/opencl.h"
 #include "control/control.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
 #include "develop/imageop_math.h"
+#include "develop/imageop_gui.h"
 #include "develop/tiling.h"
-#include "gui/accelerators.h"
+
 #include "gui/gtk.h"
 #include "gui/presets.h"
 #include "iop/iop_api.h"
@@ -46,12 +77,14 @@ DT_MODULE_INTROSPECTION(1, dt_iop_sharpen_params_t)
 
 typedef struct dt_iop_sharpen_params_t
 {
-  float radius, amount, threshold;
+  float radius;    // $MIN: 0.0 $MAX: 99.0 $DEFAULT: 2.0
+  float amount;    // $MIN: 0.0 $MAX: 2.0 $DEFAULT: 0.5
+  float threshold; // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 0.5
 } dt_iop_sharpen_params_t;
 
 typedef struct dt_iop_sharpen_gui_data_t
 {
-  GtkWidget *scale1, *scale2, *scale3;
+  GtkWidget *radius, *amount, *threshold;
 } dt_iop_sharpen_gui_data_t;
 
 typedef struct dt_iop_sharpen_data_t
@@ -74,62 +107,66 @@ const char *name()
 
 int default_group()
 {
-  return IOP_GROUP_CORRECT;
+  return IOP_GROUP_SHARPNESS;
 }
 
 int flags()
 {
-  return IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_ALLOW_TILING;
+  return IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_ALLOW_TILING | IOP_FLAGS_DEPRECATED;
 }
 
-int default_colorspace(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
+int default_colorspace(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece)
 {
-  return iop_cs_Lab;
+  return IOP_CS_LAB;
+}
+
+const char **description(struct dt_iop_module_t *self)
+{
+  return dt_iop_set_description(self, _("sharpen the details in the image using a standard UnSharp Mask (USM)"),
+                                      _("corrective"),
+                                      _("linear or non-linear, Lab, display or scene-referred"),
+                                      _("frequential, Lab"),
+                                      _("quasi-linear, Lab, display or scene-referred"));
 }
 
 void init_presets(dt_iop_module_so_t *self)
 {
   dt_iop_sharpen_params_t tmp = (dt_iop_sharpen_params_t){ 2.0, 0.5, 0.5 };
   // add the preset.
-  dt_gui_presets_add_generic(_("sharpen"), self->op, self->version(), &tmp, sizeof(dt_iop_sharpen_params_t),
-                             1);
+  dt_gui_presets_add_generic(_("sharpen"), self->op,
+                             self->version(), &tmp, sizeof(dt_iop_sharpen_params_t),
+                             1, DEVELOP_BLEND_CS_RGB_DISPLAY);
   // restrict to raw images
-  dt_gui_presets_update_ldr(_("sharpen"), self->op, self->version(), FOR_RAW);
-  // make it auto-apply if needed for matching images:
-  const gboolean auto_apply = dt_conf_get_bool("plugins/darkroom/sharpen/auto_apply");
-  dt_gui_presets_update_autoapply(_("sharpen"), self->op, self->version(), auto_apply);
+  dt_gui_presets_update_ldr(_("sharpen"), self->op,
+                            self->version(), FOR_RAW);
 }
 
-void init_key_accels(dt_iop_module_so_t *self)
+__DT_CLONE_TARGETS__
+static float *const init_gaussian_kernel(const int rad, const size_t mat_size, const float sigma2)
 {
-  dt_accel_register_slider_iop(self, FALSE, NC_("accel", "radius"));
-  dt_accel_register_slider_iop(self, FALSE, NC_("accel", "amount"));
-  dt_accel_register_slider_iop(self, FALSE, NC_("accel", "threshold"));
-}
-
-void connect_key_accels(dt_iop_module_t *self)
-{
-  dt_iop_sharpen_gui_data_t *g = (dt_iop_sharpen_gui_data_t *)self->gui_data;
-
-  dt_accel_connect_slider_iop(self, "radius", g->scale1);
-  dt_accel_connect_slider_iop(self, "amount", g->scale2);
-  dt_accel_connect_slider_iop(self, "threshold", g->scale3);
+  float weight = 0.0f;
+  float *const mat = dt_pixelpipe_cache_alloc_align_float_cache(mat_size, 0);
+  if(IS_NULL_PTR(mat)) return NULL;
+  memset(mat, 0, sizeof(float) * mat_size);
+  for(int l = -rad; l <= rad; l++) weight += mat[l + rad] = expf(-l * l / (2.f * sigma2));
+  for(int l = -rad; l <= rad; l++) mat[l + rad] /= weight;
+  return mat;
 }
 
 #ifdef HAVE_OPENCL
-int process_cl(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+int process_cl(struct dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out)
 {
+  const dt_iop_roi_t *const roi_in = &piece->roi_in;
   dt_iop_sharpen_data_t *d = (dt_iop_sharpen_data_t *)piece->data;
   dt_iop_sharpen_global_data_t *gd = (dt_iop_sharpen_global_data_t *)self->global_data;
   cl_mem dev_m = NULL;
   cl_mem dev_tmp = NULL;
   cl_int err = -999;
 
-  const int devid = piece->pipe->devid;
+  const int devid = pipe->devid;
   const int width = roi_in->width;
   const int height = roi_in->height;
-  const int rad = MIN(MAXR, ceilf(d->radius * roi_in->scale / piece->iscale));
+  const int rad = MIN(MAXR, ceilf(d->radius * roi_in->scale));
   const int wd = 2 * rad + 1;
   float *mat = NULL;
 
@@ -153,15 +190,10 @@ int process_cl(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_m
     return TRUE;
   }
 
-  mat = malloc(wd * sizeof(float));
-
-  // init gaussian kernel
-  float *m = mat + rad;
-  const float sigma2 = (1.0f / (2.5 * 2.5)) * (d->radius * roi_in->scale / piece->iscale)
-                       * (d->radius * roi_in->scale / piece->iscale);
-  float weight = 0.0f;
-  for(int l = -rad; l <= rad; l++) weight += m[l] = expf(-(l * l) / (2.f * sigma2));
-  for(int l = -rad; l <= rad; l++) m[l] /= weight;
+  const float sigma2 = (1.0f / (2.5 * 2.5)) * (d->radius * roi_in->scale)
+                       * (d->radius * roi_in->scale);
+  mat = init_gaussian_kernel(rad, wd, sigma2);
+  if(IS_NULL_PTR(mat)) goto error;
 
   int hblocksize;
   dt_opencl_local_buffer_t hlocopt
@@ -192,15 +224,15 @@ int process_cl(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_m
   size_t sizes[3];
   size_t local[3];
 
-  dev_tmp = dt_opencl_alloc_device(devid, width, height, 4 * sizeof(float));
-  if(dev_tmp == NULL) goto error;
+  dev_tmp = dt_opencl_alloc_device(devid, width, height, sizeof(float) * 4);
+  if(IS_NULL_PTR(dev_tmp)) goto error;
 
   dev_m = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * wd, mat);
-  if(dev_m == NULL) goto error;
+  if(IS_NULL_PTR(dev_m)) goto error;
 
   /* horizontal blur */
   sizes[0] = bwidth;
-  sizes[1] = ROUNDUPHT(height);
+  sizes[1] = ROUNDUPDHT(height, devid);
   sizes[2] = 1;
   local[0] = hblocksize;
   local[1] = 1;
@@ -217,7 +249,7 @@ int process_cl(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_m
   if(err != CL_SUCCESS) goto error;
 
   /* vertical blur */
-  sizes[0] = ROUNDUPWD(width);
+  sizes[0] = ROUNDUPDWD(width, devid);
   sizes[1] = bheight;
   sizes[2] = 1;
   local[0] = 1;
@@ -235,8 +267,8 @@ int process_cl(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_m
   if(err != CL_SUCCESS) goto error;
 
   /* mixing tmp and in -> out */
-  sizes[0] = ROUNDUPWD(width);
-  sizes[1] = ROUNDUPHT(height);
+  sizes[0] = ROUNDUPDWD(width, devid);
+  sizes[1] = ROUNDUPDHT(height, devid);
   sizes[2] = 1;
   dt_opencl_set_kernel_arg(devid, gd->kernel_sharpen_mix, 0, sizeof(cl_mem), (void *)&dev_in);
   dt_opencl_set_kernel_arg(devid, gd->kernel_sharpen_mix, 1, sizeof(cl_mem), (void *)&dev_tmp);
@@ -250,27 +282,27 @@ int process_cl(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_m
 
   dt_opencl_release_mem_object(dev_m);
   dt_opencl_release_mem_object(dev_tmp);
-  free(mat);
+  dt_pixelpipe_cache_free_align(mat);
   return TRUE;
 
 error:
   dt_opencl_release_mem_object(dev_m);
   dt_opencl_release_mem_object(dev_tmp);
-  free(mat);
+  dt_pixelpipe_cache_free_align(mat);
   dt_print(DT_DEBUG_OPENCL, "[opencl_sharpen] couldn't enqueue kernel! %d\n", err);
   return FALSE;
 }
 #endif
 
 
-void tiling_callback(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece,
-                     const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out,
-                     struct dt_develop_tiling_t *tiling)
+void tiling_callback(struct dt_iop_module_t *self, const struct dt_dev_pixelpipe_t *pipe, const struct dt_dev_pixelpipe_iop_t *piece, struct dt_develop_tiling_t *tiling)
 {
+  const dt_iop_roi_t *const roi_in = &piece->roi_in;
   dt_iop_sharpen_data_t *d = (dt_iop_sharpen_data_t *)piece->data;
-  const int rad = MIN(MAXR, ceilf(d->radius * roi_in->scale / piece->iscale));
+  const int rad = MIN(MAXR, ceilf(d->radius * roi_in->scale));
 
-  tiling->factor = 3.0f; // in + out + tmp
+  tiling->factor = 2.1f; // in + out + tmprow
+  tiling->factor_cl = 3.0f; // in + out + tmp
   tiling->maxbuf = 1.0f;
   tiling->overhead = 0;
   tiling->overlap = rad;
@@ -279,424 +311,127 @@ void tiling_callback(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t
   return;
 }
 
-void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
-             void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+__DT_CLONE_TARGETS__
+int process(struct dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
+             void *const ovoid)
 {
+  const dt_iop_roi_t *const roi_in = &piece->roi_in;
+  const dt_iop_roi_t *const roi_out = &piece->roi_out;
   const dt_iop_sharpen_data_t *const data = (dt_iop_sharpen_data_t *)piece->data;
-  const int ch = piece->colors;
-  const int rad = MIN(MAXR, ceilf(data->radius * roi_in->scale / piece->iscale));
-  if(rad == 0)
+  const int rad = MIN(MAXR, ceilf(data->radius * roi_in->scale));
+  // Special case handling: very small image with one or two dimensions below 2*rad+1 treat as no sharpening and just
+  // pass through.  This avoids handling of all kinds of border cases below.
+  if(rad == 0 ||
+     (roi_out->width < 2 * rad + 1 || roi_out->height < 2 * rad + 1))
   {
-    memcpy(ovoid, ivoid, (size_t)sizeof(float) * ch * roi_out->width * roi_out->height);
-    return;
+    dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, 4);
+    return 0;
   }
 
-  // special case handling: very small image with one or two dimensions below 2*rad+1 => no sharpening
-  // avoids handling of all kinds of border cases below
-  if(roi_out->width < 2 * rad + 1 || roi_out->height < 2 * rad + 1)
+  float *restrict tmp;	// one row per thread
+  size_t padded_size;
+  if (dt_iop_alloc_image_buffers(self, roi_in, roi_out,
+                                  1 | DT_IMGSZ_WIDTH | DT_IMGSZ_PERTHREAD, &tmp, &padded_size,
+                                  0))
   {
-    memcpy(ovoid, ivoid, (size_t)sizeof(float) * ch * roi_out->width * roi_out->height);
-    return;
-  }
-
-  float *const tmp = dt_alloc_align(64, (size_t)sizeof(float) * roi_out->width * roi_out->height);
-  if(tmp == NULL)
-  {
-    fprintf(stderr, "[sharpen] failed to allocate temporary buffer\n");
-    return;
+    dt_iop_copy_image_roi(ovoid, ivoid, 4, roi_in, roi_out, TRUE);
+    return 1;
   }
 
   const int wd = 2 * rad + 1;
   const int wd4 = (wd & 3) ? (wd >> 2) + 1 : wd >> 2;
 
-  const size_t mat_size = wd4 * 4 * sizeof(float);
-  float *const mat = dt_alloc_align(64, mat_size);
-  memset(mat, 0, mat_size);
+  const size_t mat_size = (size_t)4 * wd4;
+  const float sigma2 = (1.0f / (2.5 * 2.5)) * (data->radius * roi_in->scale)
+                       * (data->radius * roi_in->scale);
+  float *const mat = init_gaussian_kernel(rad, mat_size, sigma2);
+  if(IS_NULL_PTR(mat))
+  {
+    dt_pixelpipe_cache_free_align(tmp);
+    dt_iop_copy_image_roi(ovoid, ivoid, 4, roi_in, roi_out, TRUE);
+    return 1;
+  }
 
-  const float sigma2 = (1.0f / (2.5 * 2.5)) * (data->radius * roi_in->scale / piece->iscale)
-                       * (data->radius * roi_in->scale / piece->iscale);
-  float weight = 0.0f;
-
-  // init gaussian kernel
-  for(int l = -rad; l <= rad; l++) weight += mat[l + rad] = expf(-l * l / (2.f * sigma2));
-  for(int l = -rad; l <= rad; l++) mat[l + rad] /= weight;
-
-// gauss blur the image horizontally
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(ch, ivoid, mat, rad, roi_in, roi_out, tmp, wd4) \
-  schedule(static)
-#endif
+  const float *const restrict in = (float*)ivoid;
+  const size_t width = roi_out->width;
+  __OMP_PARALLEL_FOR__()
   for(int j = 0; j < roi_out->height; j++)
   {
-    const float *in = ((float *)ivoid) + (size_t)ch * (j * roi_in->width + rad);
-    float *out = tmp + (size_t)j * roi_out->width + rad;
-    int i;
-    for(i = rad; i < roi_out->width - wd4 * 4 + rad; i++)
+    // We skip the top and bottom 'rad' rows because the kernel would extend beyond the edge of the image, resulting
+    // in an incomplete summation.
+    if (j < rad || j >= roi_out->height - rad)
     {
-      const float *inp = in - ch * rad;
-      __attribute__((aligned(64))) float sum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-
-      for(int k = 0; k < wd4 * 4; k += 4, inp += 4 * ch)
-      {
-        for(int c = 0; c < 4; c++)
-        {
-          sum[c] += ((mat[k + c]) * (inp[ch * c]));
-        }
-      }
-      *out = sum[0] + sum[1] + sum[2] + sum[3];
-      out++;
-      in += ch;
+      // fill in the top/bottom border with unchanged luma values from the input image.
+      const float *const restrict row_in = in + (size_t)4 * j * width;
+      float *const restrict row_out = ((float*)ovoid) + (size_t)4 * j * width;
+      memcpy(row_out, row_in, 4 * sizeof(float) * width);
+      continue;
     }
-    for(; i < roi_out->width - rad; i++)
+    // Get a thread-local temporary buffer for processing the current row of the image.
+    float *const restrict temp_buf = dt_get_perthread(tmp, padded_size);
+    // vertically blur the pixels of the current row into the temp buffer
+    const size_t start_row = j-rad;
+    const size_t end_row = j+rad;
+    // do the bulk of the row four at a time
+    for(int i = 0; i < width; i += 4)
     {
-      const float *inp = in - ch * rad;
-      const float *m = mat;
+      dt_aligned_pixel_t sum = { 0.0f };
+      for(int k = start_row; k <= end_row; k++)
+      {
+        const int k_adj = k - (j-rad);
+        for_four_channels(c,aligned(in))
+          sum[c] += mat[k_adj] * in[4*(k*width+i+c)];
+      }
+      float *const vblurred = temp_buf + i;
+      for_four_channels(c,aligned(vblurred))
+        vblurred[c] = sum[c];
+    }
+    // do the leftover 0-3 pixels of the row
+    for(int i = width & ~3; i < width; i++)
+    {
       float sum = 0.0f;
-      for(int k = -rad; k <= rad; k++, m++, inp += ch)
+      for(int k = start_row; k <= end_row; k++)
       {
-        sum += *m * *inp;
+        const int k_adj = k - (j-rad);
+        sum += mat[k_adj] * in[4*(k*width+i)];
       }
-      *out = sum;
-      out++;
-      in += ch;
+      temp_buf[i] = sum;
     }
-  }
 
-// gauss blur the image vertically
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(ch, mat, ovoid, rad, roi_in, roi_out, tmp, wd4) \
-  schedule(static)
-#endif
-  for(int j = rad; j < roi_out->height - wd4 * 4 + rad; j++)
-  {
-    const float *in = tmp + (size_t)j * roi_in->width;
-    float *out = ((float *)ovoid) + (size_t)ch * j * roi_out->width;
-
-    const int step = roi_in->width;
-
-    for(int i = 0; i < roi_out->width; i++)
+    // now horizontally blur the already vertically-blurred pixels from the temp buffer to the final output buffer
+    // we can skip the left-most and right-most pixels for the same reason as we skipped the top and bottom borders.
+    float *const restrict row_out = ((float*)ovoid) + (size_t)4 * j * width;
+    for(int i = 0; i < rad; i++)
+      copy_pixel(row_out + 4*i, in + 4*(j*width+i));  //copy unsharpened border pixel
+    const float threshold = data->threshold;
+    const float amount = data->amount;
+    for(int i = rad; i < roi_out->width - rad; i++)
     {
-      const float *inp = in - step * rad;
-      __attribute__((aligned(64))) float sum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-
-      for(int k = 0; k < wd4 * 4; k += 4, inp += step * 4)
-      {
-        for(int c = 0; c < 4; c++)
-        {
-          sum[c] += ((mat[k + c]) * (inp[step * c]));
-        }
-      }
-      *out = sum[0] + sum[1] + sum[2] + sum[3];
-      out += ch;
-      in++;
-    }
-  }
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(ch, mat, ovoid, rad, roi_in, roi_out, tmp, wd4) \
-  schedule(static)
-#endif
-  for(int j = roi_out->height - wd4 * 4 + rad; j < roi_out->height - rad; j++)
-  {
-    const float *in = tmp + (size_t)j * roi_in->width;
-    float *out = ((float *)ovoid) + (size_t)ch * j * roi_out->width;
-    const int step = roi_in->width;
-
-    for(int i = 0; i < roi_out->width; i++)
-    {
-      const float *inp = in - step * rad;
-      const float *m = mat;
       float sum = 0.0f;
-      for(int k = -rad; k <= rad; k++, m++, inp += step) sum += *m * *inp;
-      *out = sum;
-      out += ch;
-      in++;
-    }
-  }
-
-  dt_free_align(mat);
-
-  // fill unsharpened border
-  for(int j = 0; j < rad; j++)
-    memcpy(((float *)ovoid) + (size_t)ch * j * roi_out->width,
-           ((float *)ivoid) + (size_t)ch * j * roi_in->width, (size_t)ch * sizeof(float) * roi_out->width);
-  for(int j = roi_out->height - rad; j < roi_out->height; j++)
-    memcpy(((float *)ovoid) + (size_t)ch * j * roi_out->width,
-           ((float *)ivoid) + (size_t)ch * j * roi_in->width, (size_t)ch * sizeof(float) * roi_out->width);
-
-  dt_free_align(tmp);
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(ch, ivoid, ovoid, rad, roi_out) \
-  schedule(static)
-#endif
-  for(int j = rad; j < roi_out->height - rad; j++)
-  {
-    float *in = ((float *)ivoid) + (size_t)ch * roi_out->width * j;
-    float *out = ((float *)ovoid) + (size_t)ch * roi_out->width * j;
-    for(int i = 0; i < rad; i++) out[ch * i] = in[ch * i];
-    for(int i = roi_out->width - rad; i < roi_out->width; i++) out[ch * i] = in[ch * i];
-  }
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(ch, data, ivoid, ovoid, roi_out) \
-  schedule(static)
-#endif
-  // subtract blurred image, if diff > thrs, add *amount to original image
-  for(int j = 0; j < roi_out->height; j++)
-  {
-    float *in = (float *)ivoid + (size_t)j * ch * roi_out->width;
-    float *out = (float *)ovoid + (size_t)j * ch * roi_out->width;
-
-    for(int i = 0; i < roi_out->width; i++)
-    {
-      out[1] = in[1];
-      out[2] = in[2];
-      const float diff = in[0] - out[0];
-      if(fabsf(diff) > data->threshold)
+      for(int k = i-rad; k <= i+rad; k++)
       {
-        const float detail = copysignf(fmaxf(fabsf(diff) - data->threshold, 0.0), diff);
-        out[0] = in[0] + detail * data->amount;
+        const int k_adj = k - (i-rad);
+        sum += mat[k_adj] * temp_buf[k];
       }
-      else
-        out[0] = in[0];
-      out += ch;
-      in += ch;
+      // subtract the blurred pixel's luma from the original input pixel's luma
+      const size_t index = 4 * (j * width + i);
+      const float diff = in[index] - sum;
+      const float absdiff = fabs(diff);
+      const float detail = (absdiff > threshold) ? copysignf(MAX(absdiff - threshold, 0.0f), diff) : 0.0f;
+      row_out[4*i] = in[index] + detail * amount;
+      row_out[4*i + 1] = in[index + 1];
+      row_out[4*i + 2] = in[index + 2];
     }
+    for(int i = roi_out->width - rad; i < roi_out->width; i++)
+      copy_pixel(row_out + 4*i, in + 4*(j*width+i));  //copy unsharpened border pixel
   }
 
-  if(piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK) dt_iop_alpha_copy(ivoid, ovoid, roi_out->width, roi_out->height);
-}
+  dt_pixelpipe_cache_free_align(mat);
+  dt_pixelpipe_cache_free_align(tmp);
 
-#if defined(__SSE__)
-void process_sse2(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
-                  void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_sharpen_data_t *data = (dt_iop_sharpen_data_t *)piece->data;
-  const int ch = piece->colors;
-  const int rad = MIN(MAXR, ceilf(data->radius * roi_in->scale / piece->iscale));
-  if(rad == 0)
-  {
-    memcpy(ovoid, ivoid, (size_t)sizeof(float) * ch * roi_out->width * roi_out->height);
-    return;
-  }
-
-  // special case handling: very small image with one or two dimensions below 2*rad+1 => no sharpening
-  // avoids handling of all kinds of border cases below
-  if(roi_out->width < 2 * rad + 1 || roi_out->height < 2 * rad + 1)
-  {
-    memcpy(ovoid, ivoid, (size_t)sizeof(float) * ch * roi_out->width * roi_out->height);
-    return;
-  }
-
-  float *const tmp = dt_alloc_align(64, (size_t)sizeof(float) * roi_out->width * roi_out->height);
-  if(tmp == NULL)
-  {
-    fprintf(stderr, "[sharpen] failed to allocate temporary buffer\n");
-    return;
-  }
-
-  const int wd = 2 * rad + 1;
-  const int wd4 = (wd & 3) ? (wd >> 2) + 1 : wd >> 2;
-
-  const size_t mat_size = wd4 * 4 * sizeof(float);
-  float *const mat = dt_alloc_align(64, mat_size);
-  memset(mat, 0, mat_size);
-
-  const float sigma2 = (1.0f / (2.5 * 2.5)) * (data->radius * roi_in->scale / piece->iscale)
-                       * (data->radius * roi_in->scale / piece->iscale);
-  float weight = 0.0f;
-
-  // init gaussian kernel
-  for(int l = -rad; l <= rad; l++) weight += mat[l + rad] = expf(-l * l / (2.f * sigma2));
-  for(int l = -rad; l <= rad; l++) mat[l + rad] /= weight;
-
-// gauss blur the image horizontally
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(ch, ivoid, mat, rad, roi_in, roi_out, tmp, wd4) \
-  schedule(static)
-#endif
-  for(int j = 0; j < roi_out->height; j++)
-  {
-    const float *in = ((float *)ivoid) + (size_t)ch * (j * roi_in->width + rad);
-    float *out = tmp + (size_t)j * roi_out->width + rad;
-    int i;
-    for(i = rad; i < roi_out->width - wd4 * 4 + rad; i++)
-    {
-      const float *inp = in - ch * rad;
-      __attribute__((aligned(64))) float sum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-      __m128 msum = _mm_setzero_ps();
-
-      for(int k = 0; k < wd4 * 4; k += 4, inp += 4 * ch)
-      {
-        msum = _mm_add_ps(
-            msum, _mm_mul_ps(_mm_load_ps(mat + k), _mm_set_ps(inp[3 * ch], inp[2 * ch], inp[ch], inp[0])));
-      }
-      _mm_store_ps(sum, msum);
-      *out = sum[0] + sum[1] + sum[2] + sum[3];
-      out++;
-      in += ch;
-    }
-    for(; i < roi_out->width - rad; i++)
-    {
-      const float *inp = in - ch * rad;
-      const float *m = mat;
-      float sum = 0.0f;
-      for(int k = -rad; k <= rad; k++, m++, inp += ch)
-      {
-        sum += *m * *inp;
-      }
-      *out = sum;
-      out++;
-      in += ch;
-    }
-  }
-  _mm_sfence();
-
-// gauss blur the image vertically
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(ch, mat, ovoid, rad, roi_in, roi_out, tmp, wd4) \
-  schedule(static)
-#endif
-  for(int j = rad; j < roi_out->height - wd4 * 4 + rad; j++)
-  {
-    const float *in = tmp + (size_t)j * roi_in->width;
-    float *out = ((float *)ovoid) + (size_t)ch * j * roi_out->width;
-
-    const int step = roi_in->width;
-
-    __attribute__((aligned(64))) float sum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-
-    for(int i = 0; i < roi_out->width; i++)
-    {
-      const float *inp = in - step * rad;
-      __m128 msum = _mm_setzero_ps();
-
-      for(int k = 0; k < wd4 * 4; k += 4, inp += step * 4)
-      {
-        msum = _mm_add_ps(msum, _mm_mul_ps(_mm_load_ps(mat + k),
-                                           _mm_set_ps(inp[3 * step], inp[2 * step], inp[step], inp[0])));
-      }
-      _mm_store_ps(sum, msum);
-      *out = sum[0] + sum[1] + sum[2] + sum[3];
-      out += ch;
-      in++;
-    }
-  }
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(ch, ivoid, mat, ovoid, rad, roi_in, roi_out, tmp, wd4) \
-  schedule(static)
-#endif
-  for(int j = roi_out->height - wd4 * 4 + rad; j < roi_out->height - rad; j++)
-  {
-    const float *in = tmp + (size_t)j * roi_in->width;
-    float *out = ((float *)ovoid) + (size_t)ch * j * roi_out->width;
-    const int step = roi_in->width;
-
-    for(int i = 0; i < roi_out->width; i++)
-    {
-      const float *inp = in - step * rad;
-      const float *m = mat;
-      float sum = 0.0f;
-      for(int k = -rad; k <= rad; k++, m++, inp += step) sum += *m * *inp;
-      *out = sum;
-      out += ch;
-      in++;
-    }
-  }
-
-  dt_free_align(mat);
-
-  _mm_sfence();
-
-  // fill unsharpened border
-  for(int j = 0; j < rad; j++)
-    memcpy(((float *)ovoid) + (size_t)ch * j * roi_out->width,
-           ((float *)ivoid) + (size_t)ch * j * roi_in->width, (size_t)ch * sizeof(float) * roi_out->width);
-  for(int j = roi_out->height - rad; j < roi_out->height; j++)
-    memcpy(((float *)ovoid) + (size_t)ch * j * roi_out->width,
-           ((float *)ivoid) + (size_t)ch * j * roi_in->width, (size_t)ch * sizeof(float) * roi_out->width);
-
-  dt_free_align(tmp);
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(ch, ivoid, ovoid, rad, roi_out) \
-  schedule(static)
-#endif
-  for(int j = rad; j < roi_out->height - rad; j++)
-  {
-    float *in = ((float *)ivoid) + (size_t)ch * roi_out->width * j;
-    float *out = ((float *)ovoid) + (size_t)ch * roi_out->width * j;
-    for(int i = 0; i < rad; i++) out[ch * i] = in[ch * i];
-    for(int i = roi_out->width - rad; i < roi_out->width; i++) out[ch * i] = in[ch * i];
-  }
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(ch, ivoid, ovoid, roi_out) \
-  shared(data) \
-  schedule(static)
-#endif
-  // subtract blurred image, if diff > thrs, add *amount to original image
-  for(int j = 0; j < roi_out->height; j++)
-  {
-    float *in = (float *)ivoid + (size_t)j * ch * roi_out->width;
-    float *out = (float *)ovoid + (size_t)j * ch * roi_out->width;
-
-    for(int i = 0; i < roi_out->width; i++)
-    {
-      out[1] = in[1];
-      out[2] = in[2];
-      const float diff = in[0] - out[0];
-      if(fabsf(diff) > data->threshold)
-      {
-        const float detail = copysignf(fmaxf(fabsf(diff) - data->threshold, 0.0), diff);
-        out[0] = in[0] + detail * data->amount;
-      }
-      else
-        out[0] = in[0];
-      out += ch;
-      in += ch;
-    }
-  }
-
-  if(piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK) dt_iop_alpha_copy(ivoid, ovoid, roi_out->width, roi_out->height);
-}
-#endif
-
-static void radius_callback(GtkWidget *slider, gpointer user_data)
-{
-  dt_iop_module_t *self = (dt_iop_module_t *)user_data;
-  if(self->dt->gui->reset) return;
-  dt_iop_sharpen_params_t *p = (dt_iop_sharpen_params_t *)self->params;
-  p->radius = dt_bauhaus_slider_get(slider);
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-static void amount_callback(GtkWidget *slider, gpointer user_data)
-{
-  dt_iop_module_t *self = (dt_iop_module_t *)user_data;
-  if(self->dt->gui->reset) return;
-  dt_iop_sharpen_params_t *p = (dt_iop_sharpen_params_t *)self->params;
-  p->amount = dt_bauhaus_slider_get(slider);
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-static void threshold_callback(GtkWidget *slider, gpointer user_data)
-{
-  dt_iop_module_t *self = (dt_iop_module_t *)user_data;
-  if(self->dt->gui->reset) return;
-  dt_iop_sharpen_params_t *p = (dt_iop_sharpen_params_t *)self->params;
-  p->threshold = dt_bauhaus_slider_get(slider);
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  if(pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK)
+    dt_iop_alpha_copy(ivoid, ovoid, roi_out->width, roi_out->height);
+  return 0;
 }
 
 void commit_params(struct dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
@@ -713,54 +448,26 @@ void commit_params(struct dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pix
 
 void init_pipe(struct dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = malloc(sizeof(dt_iop_sharpen_data_t));
-  self->commit_params(self, self->default_params, pipe, piece);
+  piece->data = dt_calloc_align(sizeof(dt_iop_sharpen_data_t));
+  piece->data_size = sizeof(dt_iop_sharpen_data_t);
 }
 
 void cleanup_pipe(struct dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  free(piece->data);
+  dt_free_align(piece->data);
   piece->data = NULL;
-}
-
-void gui_update(struct dt_iop_module_t *self)
-{
-  dt_iop_module_t *module = (dt_iop_module_t *)self;
-  dt_iop_sharpen_gui_data_t *g = (dt_iop_sharpen_gui_data_t *)self->gui_data;
-  dt_iop_sharpen_params_t *p = (dt_iop_sharpen_params_t *)module->params;
-  dt_bauhaus_slider_set_soft(g->scale1, p->radius);
-  dt_bauhaus_slider_set(g->scale2, p->amount);
-  dt_bauhaus_slider_set(g->scale3, p->threshold);
-}
-
-void init(dt_iop_module_t *module)
-{
-  // module->data = malloc(sizeof(dt_iop_sharpen_data_t));
-  module->params = calloc(1, sizeof(dt_iop_sharpen_params_t));
-  module->default_params = calloc(1, sizeof(dt_iop_sharpen_params_t));
-  module->default_enabled = 0;
-  module->params_size = sizeof(dt_iop_sharpen_params_t);
-  module->gui_data = NULL;
-  dt_iop_sharpen_params_t tmp = (dt_iop_sharpen_params_t){ 2.0, 0.5, 0.5 };
-  memcpy(module->params, &tmp, sizeof(dt_iop_sharpen_params_t));
-  memcpy(module->default_params, &tmp, sizeof(dt_iop_sharpen_params_t));
 }
 
 void init_global(dt_iop_module_so_t *module)
 {
   const int program = 7; // sharpen.cl, from programs.conf
   dt_iop_sharpen_global_data_t *gd
-      = (dt_iop_sharpen_global_data_t *)malloc(sizeof(dt_iop_sharpen_global_data_t));
+      = (dt_iop_sharpen_global_data_t *)calloc(1, sizeof(dt_iop_sharpen_global_data_t));
+  if(IS_NULL_PTR(gd)) return;
   module->data = gd;
   gd->kernel_sharpen_hblur = dt_opencl_create_kernel(program, "sharpen_hblur");
   gd->kernel_sharpen_vblur = dt_opencl_create_kernel(program, "sharpen_vblur");
   gd->kernel_sharpen_mix = dt_opencl_create_kernel(program, "sharpen_mix");
-}
-
-void cleanup(dt_iop_module_t *module)
-{
-  free(module->params);
-  module->params = NULL;
 }
 
 void cleanup_global(dt_iop_module_so_t *module)
@@ -769,46 +476,31 @@ void cleanup_global(dt_iop_module_so_t *module)
   dt_opencl_free_kernel(gd->kernel_sharpen_hblur);
   dt_opencl_free_kernel(gd->kernel_sharpen_vblur);
   dt_opencl_free_kernel(gd->kernel_sharpen_mix);
-  free(module->data);
-  module->data = NULL;
+  dt_free(module->data);
 }
 
 void gui_init(struct dt_iop_module_t *self)
 {
-  self->gui_data = malloc(sizeof(dt_iop_sharpen_gui_data_t));
-  dt_iop_sharpen_gui_data_t *g = (dt_iop_sharpen_gui_data_t *)self->gui_data;
-  dt_iop_sharpen_params_t *p = (dt_iop_sharpen_params_t *)self->params;
+  dt_iop_sharpen_gui_data_t *g = IOP_GUI_ALLOC(sharpen);
 
-  self->widget = gtk_box_new(GTK_ORIENTATION_VERTICAL, DT_BAUHAUS_SPACE);
-  dt_gui_add_help_link(self->widget, dt_get_help_url(self->op));
+  g->radius = dt_bauhaus_slider_from_params(self, N_("radius"));
+  dt_bauhaus_slider_set_soft_max(g->radius, 8.0);
+  dt_bauhaus_slider_set_digits(g->radius, 3);
+  gtk_widget_set_tooltip_text(g->radius, _("spatial extent of the unblurring"));
 
-  g->scale1 = dt_bauhaus_slider_new_with_range(self, 0.0, 8.0000, 0.100, p->radius, 3);
-  gtk_widget_set_tooltip_text(g->scale1, _("spatial extent of the unblurring"));
-  dt_bauhaus_widget_set_label(g->scale1, NULL, _("radius"));
-  dt_bauhaus_slider_enable_soft_boundaries(g->scale1, 0.0, 99.0);
-  g->scale2 = dt_bauhaus_slider_new_with_range(self, 0.0, 2.0000, 0.010, p->amount, 3);
-  gtk_widget_set_tooltip_text(g->scale2, _("strength of the sharpen"));
-  dt_bauhaus_widget_set_label(g->scale2, NULL, _("amount"));
-  g->scale3 = dt_bauhaus_slider_new_with_range(self, 0.0, 100.00, 0.100, p->threshold, 3);
-  gtk_widget_set_tooltip_text(g->scale3, _("threshold to activate sharpen"));
-  dt_bauhaus_widget_set_label(g->scale3, NULL, _("threshold"));
-  gtk_box_pack_start(GTK_BOX(self->widget), g->scale1, TRUE, TRUE, 0);
-  gtk_box_pack_start(GTK_BOX(self->widget), g->scale2, TRUE, TRUE, 0);
-  gtk_box_pack_start(GTK_BOX(self->widget), g->scale3, TRUE, TRUE, 0);
+  g->amount = dt_bauhaus_slider_from_params(self, N_("amount"));
+  dt_bauhaus_slider_set_digits(g->amount, 3);
+  gtk_widget_set_tooltip_text(g->amount, _("strength of the sharpen"));
 
-  g_signal_connect(G_OBJECT(g->scale1), "value-changed", G_CALLBACK(radius_callback), self);
-  g_signal_connect(G_OBJECT(g->scale2), "value-changed", G_CALLBACK(amount_callback), self);
-  g_signal_connect(G_OBJECT(g->scale3), "value-changed", G_CALLBACK(threshold_callback), self);
-}
-
-void gui_cleanup(struct dt_iop_module_t *self)
-{
-  free(self->gui_data);
-  self->gui_data = NULL;
+  g->threshold = dt_bauhaus_slider_from_params(self, N_("threshold"));
+  dt_bauhaus_slider_set_digits(g->threshold, 3);
+  gtk_widget_set_tooltip_text(g->threshold, _("threshold to activate sharpen"));
 }
 
 #undef MAXR
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

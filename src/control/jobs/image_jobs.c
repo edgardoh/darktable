@@ -1,17 +1,27 @@
 /*
     This file is part of darktable,
-    copyright (c) 2010 -- 2014 Henrik Andersson.
-
+    Copyright (C) 2010, 2014 Henrik Andersson.
+    Copyright (C) 2010-2011, 2014 johannes hanika.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2012, 2014, 2016 Tobias Ellinghaus.
+    Copyright (C) 2014-2016 Roman Lebedev.
+    Copyright (C) 2018-2021 Pascal Obry.
+    Copyright (C) 2019 Bill Ferguson.
+    Copyright (C) 2020-2021 Aldric Renaudin.
+    Copyright (C) 2020 Hubert Kowalski.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2023, 2025 Aurélien PIERRE.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -26,40 +36,6 @@ typedef struct dt_image_load_t
   dt_mipmap_size_t mip;
 } dt_image_load_t;
 
-static int32_t dt_image_load_job_run(dt_job_t *job)
-{
-  dt_image_load_t *params = dt_control_job_get_params(job);
-
-  // hook back into mipmap_cache:
-  dt_mipmap_buffer_t buf;
-  dt_mipmap_cache_get(darktable.mipmap_cache, &buf, params->imgid, params->mip, DT_MIPMAP_BLOCKING, 'r');
-
-  // drop read lock, as this is only speculative async loading.
-  dt_mipmap_cache_release(darktable.mipmap_cache, &buf);
-
-  if (buf.buf && buf.height && buf.width)
-  {
-    const double aspect_ratio = (double)buf.width / (double)buf.height;
-    dt_image_set_aspect_ratio_to(params->imgid, aspect_ratio);
-  }
-  return 0;
-}
-
-dt_job_t *dt_image_load_job_create(int32_t id, dt_mipmap_size_t mip)
-{
-  dt_job_t *job = dt_control_job_create(&dt_image_load_job_run, "load image %d mip %d", id, mip);
-  if(!job) return NULL;
-  dt_image_load_t *params = (dt_image_load_t *)calloc(1, sizeof(dt_image_load_t));
-  if(!params)
-  {
-    dt_control_job_dispose(job);
-    return NULL;
-  }
-  dt_control_job_set_params_with_size(job, params, sizeof(dt_image_load_t), free);
-  params->imgid = id;
-  params->mip = mip;
-  return job;
-}
 
 typedef struct dt_image_import_t
 {
@@ -77,11 +53,7 @@ static int32_t dt_image_import_job_run(dt_job_t *job)
 
   const int id = dt_image_import(params->film_id, params->filename, TRUE);
   if(id)
-  {
-    dt_view_filmstrip_set_active_image(darktable.view_manager, id);
     dt_control_queue_redraw();
-  }
-
   dt_control_job_set_progress(job, 1.0);
   return 0;
 }
@@ -90,18 +62,18 @@ static void dt_image_import_job_cleanup(void *p)
 {
   dt_image_import_t *params = p;
 
-  g_free(params->filename);
+  dt_free(params->filename);
 
-  free(params);
+  dt_free(params);
 }
 
 dt_job_t *dt_image_import_job_create(uint32_t filmid, const char *filename)
 {
   dt_image_import_t *params;
   dt_job_t *job = dt_control_job_create(&dt_image_import_job_run, "import image");
-  if(!job) return NULL;
+  if(IS_NULL_PTR(job)) return NULL;
   params = (dt_image_import_t *)calloc(1, sizeof(dt_image_import_t));
-  if(!params)
+  if(IS_NULL_PTR(params))
   {
     dt_control_job_dispose(job);
     return NULL;
@@ -113,6 +85,8 @@ dt_job_t *dt_image_import_job_create(uint32_t filmid, const char *filename)
   return job;
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

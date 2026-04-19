@@ -1,7 +1,32 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2017 Tobias Ellinghaus.
+    Copyright (C) 2021 Hanno Schwalm.
+    Copyright (C) 2021 Profoktor.
+    Copyright (C) 2022, 2025 Aurélien PIERRE.
+    Copyright (C) 2022 Martin Bařinka.
+    
+    darktable is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+    
+    darktable is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+    
+    You should have received a copy of the GNU General Public License
+    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
+*/
 #include "common/darktable.h"
 #include "common/variables.h"
 
 #include <stdio.h>
+
+#ifdef _WIN32
+#include "win/main_wrapper.h"
+#endif
 
 typedef struct test_case_t
 {
@@ -149,8 +174,8 @@ static const test_t test_escapes = {
     {"foo\\$\\(bar", "foo$(bar"},
     {"foo\\$(bar$(SEQUENCE)baz", "foo$(bar0023baz"},
     {"foo$(bar$(SEQUENCE)baz", "foo$(bar0023baz"},
-    {"$(FILE_FOLDER)/darktable_exported/img_$(SEQUENCE)", "/home/test/Images/darktable_exported/img_0023"},
-    {"$(FILE_FOLDER)/darktable_exported/$(FILE_NAME)", "/home/test/Images/darktable_exported/IMG_0123"},
+    {"$(FILE_FOLDER)/ansel_exported/img_$(SEQUENCE)", "/home/test/Images/ansel_exported/img_0023"},
+    {"$(FILE_FOLDER)/ansel_exported/$(FILE_NAME)", "/home/test/Images/ansel_exported/IMG_0123"},
 
     {NULL, NULL}
   }
@@ -170,7 +195,7 @@ static const test_t test_real_paths = {
     {"$(FILE_FOLDER/test/$(SEQUENCE//0/o))", "/home/oo23/Images/0023"},
     {"$(FILE_FOLDER/$(SEQUENCE)/XXX)", "/home/test/Images/XXX"},
     {"$(FILE_FOLDER/$(JOBCODE)\\///media/)", "/media/Images/0023"},
-    {"$(FILE_FOLDER/\\/home\\/test\\///media/exports/)/darktable_exported/img_$(SEQUENCE)", "/media/exports/Images/0023/darktable_exported/img_0023"},
+    {"$(FILE_FOLDER/\\/home\\/test\\///media/exports/)/ansel_exported/img_$(SEQUENCE)", "/media/exports/Images/0023/ansel_exported/img_0023"},
 
     {"$(FILE_FOLDER/", "$(FILE_FOLDER/"},
     {"$(FILE_FOLDER/home", "$(FILE_FOLDER/home"},
@@ -193,13 +218,13 @@ static const test_t test_real_paths = {
     printf("%d / %d tests failed\n\n", n_failed, n_tests);\
 }
 
-int main()
+int main(int argc, char* argv[])
 {
-  char *argv[] = {"darktable-test-variables", "--library", ":memory:", "--conf", "write_sidecar_files=FALSE", NULL};
-  int argc = sizeof(argv) / sizeof(*argv) - 1;
+  char *argv_override[] = {"ansel-test-variables", "--library", ":memory:", "--conf", "write_sidecar_files=FALSE", NULL};
+  int argc_override = sizeof(argv_override) / sizeof(*argv_override) - 1;
 
   // init dt without gui and without data.db:
-  if(dt_init(argc, argv, FALSE, FALSE, NULL)) exit(1);
+  if(dt_init(argc_override, argv_override, FALSE, FALSE, NULL)) exit(1);
 
   int n_tests_overall = 0, n_failed_overall = 0, n_test_functions = 0, n_test_functions_failed = 0;
 
@@ -225,3 +250,8 @@ int main()
 
   return 0;
 }
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
+// vim: shiftwidth=2 expandtab tabstop=2 cindent
+// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

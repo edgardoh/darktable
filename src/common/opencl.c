@@ -1,18 +1,49 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2012 johannes hanika.
-    copyright (c) 2011--2017 Ulrich Pegelow.
-
+    Copyright (C) 2010-2012, 2016 johannes hanika.
+    Copyright (C) 2011 Bruce Guenter.
+    Copyright (C) 2011 Henrik Andersson.
+    Copyright (C) 2011 Moritz Lipp.
+    Copyright (C) 2011-2019 Ulrich Pegelow.
+    Copyright (C) 2012 Christian Tellefsen.
+    Copyright (C) 2012 Jérémy Rosen.
+    Copyright (C) 2012 Michal Babej.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2012-2014, 2016-2018 Tobias Ellinghaus.
+    Copyright (C) 2013-2019 Roman Lebedev.
+    Copyright (C) 2013 Simon Spannagel.
+    Copyright (C) 2015, 2019 Dan Torop.
+    Copyright (C) 2015, 2017 parafin.
+    Copyright (C) 2015 Pascal de Bruijn.
+    Copyright (C) 2016-2017, 2019 Peter Budai.
+    Copyright (C) 2017-2019 Edgardo Hoszowski.
+    Copyright (C) 2017, 2019 luzpaz.
+    Copyright (C) 2019 Andreas Schneider.
+    Copyright (C) 2019, 2021-2022, 2025-2026 Aurélien PIERRE.
+    Copyright (C) 2019 Damian D. Martinez Dreyer.
+    Copyright (C) 2019-2020 Heiko Bauke.
+    Copyright (C) 2019 jakubfi.
+    Copyright (C) 2019-2021 Pascal Obry.
+    Copyright (C) 2020 David-Tillmann Schaefer.
+    Copyright (C) 2020-2022 Hubert Kowalski.
+    Copyright (C) 2020-2021 Ralf Brown.
+    Copyright (C) 2021 Chris Elston.
+    Copyright (C) 2022 Hanno Schwalm.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 Victor Forsiuk.
+    Copyright (C) 2024 Alynx Zhou.
+    Copyright (C) 2025 Guillaume Stutin.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -32,10 +63,13 @@
 #include "common/locallaplaciancl.h"
 #include "common/nvidia_gpus.h"
 #include "common/opencl_drivers_blacklist.h"
+#include "common/tea.h"
 #include "control/conf.h"
 #include "control/control.h"
+#include "gui/splash.h"
 #include "develop/blend.h"
 #include "develop/pixelpipe.h"
+#include "develop/pixelpipe_cache.h"
 
 #include <assert.h>
 #include <locale.h>
@@ -49,22 +83,30 @@
 #include <sys/stat.h>
 #include <zlib.h>
 
+static gboolean _opencl_splash_active = FALSE;
+
+static inline void _opencl_splash_update_compile(const char *programname)
+{
+  if(IS_NULL_PTR(programname)) return;
+  if(IS_NULL_PTR(darktable.gui)) return;
+
+  if(!_opencl_splash_active)
+  {
+    dt_gui_splash_init();
+    _opencl_splash_active = TRUE;
+  }
+
+  dt_gui_splash_updatef(_("Building OpenCL kernels: %s"), programname);
+}
+
 static const char *dt_opencl_get_vendor_by_id(unsigned int id);
-static float dt_opencl_benchmark_gpu(const int devid, const size_t width, const size_t height, const int count, const float sigma);
-static float dt_opencl_benchmark_cpu(const size_t width, const size_t height, const int count, const float sigma);
 static char *_ascii_str_canonical(const char *in, char *out, int maxlen);
 /** parse a single token of priority string and store priorities in priority_list */
 static void dt_opencl_priority_parse(dt_opencl_t *cl, char *configstr, int *priority_list, int *mandatory);
-/** parse a complete priority string */
-static void dt_opencl_priorities_parse(dt_opencl_t *cl, const char *configstr);
 /** set device priorities according to config string */
-static void dt_opencl_update_priorities(const char *configstr);
-/** read scheduling profile for config variables */
-static dt_opencl_scheduling_profile_t dt_opencl_get_scheduling_profile(void);
-/** read config of when/if to sync to cache */
-static dt_opencl_sync_cache_t dt_opencl_get_sync_cache(void);
+static void dt_opencl_update_priorities();
 /** adjust opencl subsystem according to scheduling profile */
-static void dt_opencl_apply_scheduling_profile(dt_opencl_scheduling_profile_t profile);
+static void dt_opencl_apply_scheduling_profile();
 /** set opencl specific synchronization timeout */
 static void dt_opencl_set_synchronization_timeout(int value);
 
@@ -72,17 +114,14 @@ static void dt_opencl_set_synchronization_timeout(int value);
 int dt_opencl_get_device_info(dt_opencl_t *cl, cl_device_id device, cl_device_info param_name, void **param_value,
                               size_t *param_value_size)
 {
-  cl_int err;
-
   *param_value_size = SIZE_MAX;
 
   // 1. figure out how much memory is needed
-  err = (cl->dlocl->symbols->dt_clGetDeviceInfo)(device, param_name, 0, NULL, param_value_size);
+  cl_int err = (cl->dlocl->symbols->dt_clGetDeviceInfo)(device, param_name, 0, NULL, param_value_size);
   if(err != CL_SUCCESS)
   {
     dt_print(DT_DEBUG_OPENCL,
-             "[dt_opencl_get_device_info] could not query the actual size in bytes of info %d: %d\n", param_name,
-             err);
+             "[dt_opencl_get_device_info] could not query the actual size in bytes of info %d: %i\n", param_name, err);
     goto error;
   }
 
@@ -100,10 +139,10 @@ int dt_opencl_get_device_info(dt_opencl_t *cl, cl_device_id device, cl_device_in
   // 3. make sure that *param_value points to big-enough memory block
   {
     void *ptr = realloc(*param_value, *param_value_size);
-    if(!ptr)
+    if(IS_NULL_PTR(ptr))
     {
       dt_print(DT_DEBUG_OPENCL,
-               "[dt_opencl_get_device_info] memory allocation failed! tried to allocate %zu bytes for data %d: %d",
+               "[dt_opencl_get_device_info] memory allocation failed! tried to allocate %zu bytes for data %d: %i",
                *param_value_size, param_name, err);
       err = CL_OUT_OF_HOST_MEMORY;
       goto error;
@@ -117,24 +156,151 @@ int dt_opencl_get_device_info(dt_opencl_t *cl, cl_device_id device, cl_device_in
   err = (cl->dlocl->symbols->dt_clGetDeviceInfo)(device, param_name, *param_value_size, *param_value, NULL);
   if(err != CL_SUCCESS)
   {
-    dt_print(DT_DEBUG_OPENCL, "[dt_opencl_get_device_info] could not query info %d: %d\n", param_name, err);
+    dt_print(DT_DEBUG_OPENCL, "[dt_opencl_get_device_info] could not query info %d: %i\n", param_name, err);
     goto error;
   }
 
   return CL_SUCCESS;
 
 error:
-  free(*param_value);
-  *param_value = NULL;
-  param_value_size = 0;
+  dt_free(*param_value);
+  *param_value_size = 0;
   return err;
 }
 
-// returns 0 if all ok
-// returns 1 if we failed hard, and need to skip opencl initialization
-// returns -1 if we failed to init this device
-static int dt_opencl_device_init(dt_opencl_t *cl, const int dev, cl_device_id *devices, const int k,
-                                 const int opencl_memory_requirement)
+int dt_opencl_avoid_atomics(const int devid)
+{
+  dt_opencl_t *cl = darktable.opencl;
+  return (!cl->inited || devid < 0) ? 0 : cl->dev[devid].avoid_atomics;
+}
+
+int dt_opencl_micro_nap(const int devid)
+{
+  dt_opencl_t *cl = darktable.opencl;
+  return (!cl->inited || devid < 0) ? 0 : cl->dev[devid].micro_nap;
+}
+
+gboolean dt_opencl_use_pinned_memory(const int devid)
+{
+  dt_opencl_t *cl = darktable.opencl;
+  if(!cl->inited || devid < 0) return FALSE;
+  return cl->dev[devid].pinned_memory;
+}
+
+void dt_opencl_write_device_config(const int devid)
+{
+  if(devid < 0) return;
+  dt_opencl_t *cl = darktable.opencl;
+  gchar buf[256] = { 0 };
+  gchar key_device[256] = { 0 };
+  g_snprintf(key_device, 254, "%s/%i/%s", DT_CLDEVICE_HEAD, devid, cl->dev[devid].cname);
+
+  g_snprintf(buf, sizeof(buf), "%s/avoid_atomics", key_device);
+  dt_conf_set_int(buf, cl->dev[devid].avoid_atomics);
+
+  g_snprintf(buf, sizeof(buf), "%s/micro_nap", key_device);
+  dt_conf_set_int(buf, cl->dev[devid].micro_nap);
+
+  g_snprintf(buf, sizeof(buf), "%s/pinned_memory", key_device);
+  dt_conf_set_int(buf, cl->dev[devid].pinned_memory & (DT_OPENCL_PINNING_ON | DT_OPENCL_PINNING_DISABLED));
+
+  g_snprintf(buf, sizeof(buf), "%s/wd", key_device);
+  dt_conf_set_int(buf, cl->dev[devid].clroundup_wd);
+
+  g_snprintf(buf, sizeof(buf), "%s/ht", key_device);
+  dt_conf_set_int(buf, cl->dev[devid].clroundup_ht);
+
+  g_snprintf(buf, sizeof(buf), "%s/event_handles", key_device);
+  dt_conf_set_int(buf, cl->dev[devid].event_handles);
+
+  g_snprintf(buf, sizeof(buf), "%s/disabled", key_device);
+  dt_conf_set_int(buf, cl->dev[devid].disabled & 1);
+
+  g_snprintf(buf, sizeof(buf), "%s/id%i/forced_headroom", key_device, devid);
+  dt_conf_set_int(buf, cl->dev[devid].forced_headroom);
+}
+
+static int _dt_opencl_get_conf_int(const gchar *key_device, const gchar *conf_name, gboolean *safety_ok)
+{
+  int res = 0;
+  gchar *key = g_strconcat(key_device, "/", conf_name, NULL);
+  const gboolean existing_device = dt_conf_key_not_empty(key);
+  if(existing_device)
+    res = dt_conf_get_int(key);
+  else
+  {
+    dt_print(DT_DEBUG_OPENCL, "Warning: conf '%s' not found in anselrc.\n", key);
+    *safety_ok = FALSE;
+  }
+
+  dt_free(key);
+  return res;
+}
+
+gboolean dt_opencl_read_device_config(const int devid)
+{
+  if(devid < 0) return FALSE;
+  dt_opencl_t *cl = darktable.opencl;
+  gchar key_device[256] = { 0 };
+  g_snprintf(key_device, 254, "%s/%i/%s", DT_CLDEVICE_HEAD, devid, cl->dev[devid].cname);
+  gboolean safety_ok = TRUE;
+
+  int avoid_atomics = _dt_opencl_get_conf_int(key_device, "avoid_atomics", &safety_ok);
+  int micro_nap = _dt_opencl_get_conf_int(key_device, "micro_nap", &safety_ok);
+  int pinned_memory = _dt_opencl_get_conf_int(key_device, "pinned_memory", &safety_ok);
+  int wd = _dt_opencl_get_conf_int(key_device, "wd", &safety_ok);
+  int ht = _dt_opencl_get_conf_int(key_device, "ht", &safety_ok);
+  int event_handles = _dt_opencl_get_conf_int(key_device, "event_handles", &safety_ok);
+  int disabled = _dt_opencl_get_conf_int(key_device, "disabled", &safety_ok);
+
+  // some rudimentary safety checking if string seems to be ok
+  safety_ok |= (wd > 1) && (wd < 513) && (ht > 1) && (ht < 513);
+
+  if(safety_ok)
+  {
+    cl->dev[devid].avoid_atomics = avoid_atomics;
+    cl->dev[devid].micro_nap = micro_nap;
+    cl->dev[devid].pinned_memory = pinned_memory;
+    cl->dev[devid].clroundup_wd = wd;
+    cl->dev[devid].clroundup_ht = ht;
+    cl->dev[devid].event_handles = event_handles;
+    cl->dev[devid].disabled = disabled;
+  }
+  else // if there is something wrong with the found conf key reset to defaults
+  {
+    dt_print(DT_DEBUG_OPENCL, "[dt_opencl_read_device_config] malformed data '%s'\n", key_device);
+  }
+
+  // do some safety housekeeping
+  cl->dev[devid].avoid_atomics &= 1;
+  cl->dev[devid].pinned_memory &= (DT_OPENCL_PINNING_ON | DT_OPENCL_PINNING_DISABLED);
+  cl->dev[devid].micro_nap = CLAMP(cl->dev[devid].micro_nap, 250, 1000000);
+  if((cl->dev[devid].clroundup_wd < 2) || (cl->dev[devid].clroundup_wd > 512))
+    cl->dev[devid].clroundup_wd = 16;
+  if((cl->dev[devid].clroundup_ht < 2) || (cl->dev[devid].clroundup_ht > 512))
+    cl->dev[devid].clroundup_ht = 16;
+  if(cl->dev[devid].event_handles < 0)
+    cl->dev[devid].event_handles = 0x40961440;
+
+  cl->dev[devid].use_events = (cl->dev[devid].event_handles != 0) ? 1 : 0;
+  cl->dev[devid].disabled &= 1;
+
+  // Also take care of extended device data, these are not only device specific but also depend on the devid
+  g_snprintf(key_device, 254, "%s/%i/%s/id%i/forced_headroom", DT_CLDEVICE_HEAD, devid, cl->dev[devid].cname, devid);
+  if(dt_conf_key_not_empty(key_device))
+  {
+    int forced_headroom = dt_conf_get_int(key_device);
+    if(forced_headroom > 0) cl->dev[devid].forced_headroom = forced_headroom;
+  }
+  else // this is used if updating to 4.0 or fresh installs; see commenting _opencl_get_unused_device_mem()
+    cl->dev[devid].forced_headroom = dt_conf_get_int64("memory_opencl_headroom");
+
+  dt_opencl_write_device_config(devid);
+  return !safety_ok;
+}
+
+// returns 0 if all ok or an error if we failed to init this device
+static int dt_opencl_device_init(dt_opencl_t *cl, const int dev, cl_device_id *devices, const int k)
 {
   int res;
   cl_int err;
@@ -148,6 +314,7 @@ static int dt_opencl_device_init(dt_opencl_t *cl, const int dev, cl_device_id *d
   cl->dev[dev].numevents = 0;
   cl->dev[dev].eventsconsolidated = 0;
   cl->dev[dev].maxevents = 0;
+  cl->dev[dev].maxeventslot = 0;
   cl->dev[dev].lostevents = 0;
   cl->dev[dev].totalevents = 0;
   cl->dev[dev].totalsuccess = 0;
@@ -159,8 +326,21 @@ static int dt_opencl_device_init(dt_opencl_t *cl, const int dev, cl_device_id *d
   cl->dev[dev].name = NULL;
   cl->dev[dev].cname = NULL;
   cl->dev[dev].options = NULL;
+  cl->dev[dev].options_md5 = NULL;
   cl->dev[dev].memory_in_use = 0;
   cl->dev[dev].peak_memory = 0;
+  cl->dev[dev].used_available = 0;
+  // setting sane/conservative defaults at first
+  cl->dev[dev].avoid_atomics = 0;
+  cl->dev[dev].micro_nap = 250;
+  cl->dev[dev].pinned_memory = DT_OPENCL_PINNING_OFF;
+  cl->dev[dev].clroundup_wd = 16;
+  cl->dev[dev].clroundup_ht = 16;
+  cl->dev[dev].use_events = 1;
+  cl->dev[dev].event_handles = 128;
+  cl->dev[dev].disabled = 0;
+  cl->dev[dev].forced_headroom = 0;
+  cl->dev[dev].runtime_error = 0;
   cl_device_id devid = cl->dev[dev].devid = devices[k];
 
   char *infostr = NULL;
@@ -168,8 +348,6 @@ static int dt_opencl_device_init(dt_opencl_t *cl, const int dev, cl_device_id *d
 
   char *cname = NULL;
   size_t cname_size;
-
-  char *options = NULL;
 
   char *vendor = NULL;
   size_t vendor_size;
@@ -187,16 +365,20 @@ static int dt_opencl_device_init(dt_opencl_t *cl, const int dev, cl_device_id *d
   cl_bool device_available = 0;
   cl_uint vendor_id = 0;
   cl_bool little_endian = 0;
+  cl_platform_id platform_id = 0;
 
   char *dtcache = calloc(PATH_MAX, sizeof(char));
   char *cachedir = calloc(PATH_MAX, sizeof(char));
-  char *devname = calloc(1024, sizeof(char));
-  char *drvversion = calloc(1024, sizeof(char));
+  char *devname = calloc(DT_OPENCL_CBUFFSIZE, sizeof(char));
+  char *drvversion = calloc(DT_OPENCL_CBUFFSIZE, sizeof(char));
+  char *platform_name = calloc(DT_OPENCL_CBUFFSIZE, sizeof(char));
+  char *platform_vendor = calloc(DT_OPENCL_CBUFFSIZE, sizeof(char));
 
-  char *dtpath = calloc(PATH_MAX, sizeof(char));
+  char kerneldir[PATH_MAX] = { 0 };
   char *filename = calloc(PATH_MAX, sizeof(char));
   char *confentry = calloc(PATH_MAX, sizeof(char));
   char *binname = calloc(PATH_MAX, sizeof(char));
+  dt_print_nts(DT_DEBUG_OPENCL, "\n[dt_opencl_device_init]\n");
 
   // test GPU availability, vendor, memory, image support etc:
   (cl->dlocl->symbols->dt_clGetDeviceInfo)(devid, CL_DEVICE_AVAILABLE, sizeof(cl_bool), &device_available, NULL);
@@ -204,7 +386,8 @@ static int dt_opencl_device_init(dt_opencl_t *cl, const int dev, cl_device_id *d
   err = dt_opencl_get_device_info(cl, devid, CL_DEVICE_VENDOR, (void **)&vendor, &vendor_size);
   if(err != CL_SUCCESS)
   {
-    res = 1;
+    dt_print_nts(DT_DEBUG_OPENCL, "  *** could not get vendor name of device %d: %i\n", k, err);
+    res = -1;
     goto end;
   }
 
@@ -213,23 +396,70 @@ static int dt_opencl_device_init(dt_opencl_t *cl, const int dev, cl_device_id *d
   err = dt_opencl_get_device_info(cl, devid, CL_DEVICE_NAME, (void **)&infostr, &infostr_size);
   if(err != CL_SUCCESS)
   {
-    res = 1;
+    dt_print_nts(DT_DEBUG_OPENCL, "  *** could not get device name of device %d: %i\n", k, err);
+    res = -1;
     goto end;
   }
+
+  // get the canonical device name
+  cname_size = infostr_size;
+  cname = malloc(cname_size);
+  _ascii_str_canonical(infostr, cname, cname_size);
+  cl->dev[dev].name = strdup(infostr);
+  cl->dev[dev].cname = strdup(cname);
+
+  // take every detected device into account of checksum
+  cl->crc = crc32(cl->crc, (const unsigned char *)infostr, strlen(infostr));
+
+  err = (cl->dlocl->symbols->dt_clGetDeviceInfo)(devid, CL_DEVICE_PLATFORM, sizeof(cl_platform_id), &platform_id, NULL);
+  if(err != CL_SUCCESS)
+  {
+    g_strlcpy(platform_vendor, "no platform id", DT_OPENCL_CBUFFSIZE);
+    g_strlcpy(platform_name, "no platform id", DT_OPENCL_CBUFFSIZE);
+    dt_print_nts(DT_DEBUG_OPENCL, "  *** could not get platform id for device `%s' : %i\n", cl->dev[dev].name, err);
+  }
+  else
+  {
+    err = (cl->dlocl->symbols->dt_clGetPlatformInfo)(platform_id, CL_PLATFORM_NAME, DT_OPENCL_CBUFFSIZE, platform_name, NULL);
+    if(err != CL_SUCCESS)
+    {
+      dt_print_nts(DT_DEBUG_OPENCL, "  *** could not get platform name for device `%s' : %i\n", cl->dev[dev].name, err);
+      g_strlcpy(platform_name, "???", DT_OPENCL_CBUFFSIZE);
+    }
+
+    err = (cl->dlocl->symbols->dt_clGetPlatformInfo)(platform_id, CL_PLATFORM_VENDOR, DT_OPENCL_CBUFFSIZE, platform_vendor, NULL);
+    if(err != CL_SUCCESS)
+    {
+      dt_print_nts(DT_DEBUG_OPENCL, "  *** could not get platform vendor for device `%s' : %i\n", cl->dev[dev].name, err);
+      g_strlcpy(platform_vendor, "???", DT_OPENCL_CBUFFSIZE);
+    }
+  }
+
+  const gboolean newdevice = dt_opencl_read_device_config(dev);
+  dt_print_nts(DT_DEBUG_OPENCL, "   DEVICE:                   %d: '%s'%s\n", k, infostr, (newdevice) ? ", NEW" : "" );
+  dt_print_nts(DT_DEBUG_OPENCL, "   CANONICAL NAME:           %s\n", cname);
+  dt_print_nts(DT_DEBUG_OPENCL, "   PLATFORM NAME & VENDOR:   %s, %s\n", platform_name, platform_vendor);
 
   err = dt_opencl_get_device_info(cl, devid, CL_DRIVER_VERSION, (void **)&driverversion, &driverversion_size);
   if(err != CL_SUCCESS)
   {
-    res = 1;
+    dt_print_nts(DT_DEBUG_OPENCL, "   *** driver version not available *** %i\n", err);
+    res = -1;
+    cl->dev[dev].disabled |= 1;
     goto end;
   }
 
   err = dt_opencl_get_device_info(cl, devid, CL_DEVICE_VERSION, (void **)&deviceversion, &deviceversion_size);
   if(err != CL_SUCCESS)
   {
-    res = 1;
+    dt_print_nts(DT_DEBUG_OPENCL, "   *** device version not available *** %i\n", err);
+    res = -1;
+    cl->dev[dev].disabled |= 1;
     goto end;
   }
+
+  // take every detected device driver into account of checksum
+  cl->crc = crc32(cl->crc, (const unsigned char *)deviceversion, deviceversion_size);
 
   (cl->dlocl->symbols->dt_clGetDeviceInfo)(devid, CL_DEVICE_TYPE, sizeof(cl_device_type), &type, NULL);
   (cl->dlocl->symbols->dt_clGetDeviceInfo)(devid, CL_DEVICE_IMAGE_SUPPORT, sizeof(cl_bool), &image_support, NULL);
@@ -241,117 +471,138 @@ static int dt_opencl_device_init(dt_opencl_t *cl, const int dev, cl_device_id *d
                                            &(cl->dev[dev].max_mem_alloc), NULL);
   (cl->dlocl->symbols->dt_clGetDeviceInfo)(devid, CL_DEVICE_ENDIAN_LITTLE, sizeof(cl_bool), &little_endian, NULL);
 
+  cl->dev[dev].cltype = (unsigned int)type;
 
-  cname_size = infostr_size;
-  cname = malloc(cname_size);
-  _ascii_str_canonical(infostr, cname, sizeof(cname_size));
 
   if(!strncasecmp(vendor, "NVIDIA", 6))
   {
     // very lame attempt to detect support for atomic float add in global memory.
     // we need compute model sm_20, but let's try for all nvidia devices :(
     cl->dev[dev].nvidia_sm_20 = dt_nvidia_gpu_supports_sm_20(infostr);
-    dt_print(DT_DEBUG_OPENCL, "[opencl_init] device %d `%s' %s sm_20 support.\n", k, infostr,
-             cl->dev[dev].nvidia_sm_20 ? "has" : "doesn't have");
   }
 
-  if(((type & CL_DEVICE_TYPE_CPU) == CL_DEVICE_TYPE_CPU) && !dt_conf_get_bool("opencl_use_cpu_devices"))
-  {
-    dt_print(DT_DEBUG_OPENCL, "[opencl_init] discarding CPU device %d `%s'.\n", k, infostr);
-    res = -1;
-    goto end;
-  }
+  const gboolean is_cpu_device = (type & CL_DEVICE_TYPE_CPU) == CL_DEVICE_TYPE_CPU;
 
-  if(dt_opencl_check_driver_blacklist(deviceversion) && !dt_conf_get_bool("opencl_disable_drivers_blacklist"))
+  // micro_nap can be made less conservative on current systems at least if not on-CPU
+  if(newdevice)
+    cl->dev[dev].micro_nap = (is_cpu_device) ? 1000 : 250;
+
+  dt_print_nts(DT_DEBUG_OPENCL, "   DRIVER VERSION:           %s\n", driverversion);
+  dt_print_nts(DT_DEBUG_OPENCL, "   DEVICE VERSION:           %s%s\n", deviceversion,
+     cl->dev[dev].nvidia_sm_20 ? ", SM_20 SUPPORT" : "");
+  dt_print_nts(DT_DEBUG_OPENCL, "   DEVICE_TYPE:              %s%s%s\n",
+      ((type & CL_DEVICE_TYPE_CPU) == CL_DEVICE_TYPE_CPU) ? "CPU" : "",
+      ((type & CL_DEVICE_TYPE_GPU) == CL_DEVICE_TYPE_GPU) ? "GPU" : "",
+      (type & CL_DEVICE_TYPE_ACCELERATOR)                 ? ", Accelerator" : "" );
+
+  if(is_cpu_device && newdevice)
   {
-    dt_print(DT_DEBUG_OPENCL, "[opencl_init] discarding device %d `%s' because the driver `%s' is blacklisted.\n",
-             k, infostr, deviceversion);
+    dt_print_nts(DT_DEBUG_OPENCL, "   *** discarding new device as emulated by CPU ***\n");
+    cl->dev[dev].disabled |= 1;
     res = -1;
     goto end;
   }
 
   if(!device_available)
   {
-    dt_print(DT_DEBUG_OPENCL, "[opencl_init] discarding device %d `%s' as it is not available.\n", k, infostr);
+    dt_print_nts(DT_DEBUG_OPENCL, "   *** device is not available ***\n");
     res = -1;
     goto end;
   }
 
   if(!image_support)
   {
-    dt_print(DT_DEBUG_OPENCL, "[opencl_init] discarding device %d `%s' due to missing image support.\n", k,
-             infostr);
+    dt_print_nts(DT_DEBUG_OPENCL, "   *** The OpenCL driver doesn't provide image support. See also 'clinfo' output ***\n");
     res = -1;
+    cl->dev[dev].disabled |= 1;
     goto end;
   }
 
   if(!little_endian)
   {
-    dt_print(DT_DEBUG_OPENCL, "[opencl_init] discarding device %d `%s' as it is not little endian.\n", k, infostr);
+    dt_print_nts(DT_DEBUG_OPENCL, "   *** device is not little endian ***\n");
     res = -1;
+    cl->dev[dev].disabled |= 1;
     goto end;
   }
 
   (cl->dlocl->symbols->dt_clGetDeviceInfo)(devid, CL_DEVICE_GLOBAL_MEM_SIZE, sizeof(cl_ulong),
                                            &(cl->dev[dev].max_global_mem), NULL);
-  if(cl->dev[dev].max_global_mem < opencl_memory_requirement * 1024 * 1024)
+  if(cl->dev[dev].max_global_mem < (uint64_t)512ul * 1024ul * 1024ul)
   {
-    dt_print(DT_DEBUG_OPENCL,
-             "[opencl_init] discarding device %d `%s' due to insufficient global memory (%" PRIu64 "MB).\n", k,
-             infostr, cl->dev[dev].max_global_mem / 1024 / 1024);
+    dt_print_nts(DT_DEBUG_OPENCL, "   *** insufficient global memory (%" PRIu64 "MB) ***\n",
+                                   cl->dev[dev].max_global_mem / 1024 / 1024);
     res = -1;
+    cl->dev[dev].disabled |= 1;
     goto end;
   }
 
   cl->dev[dev].vendor = strdup(dt_opencl_get_vendor_by_id(vendor_id));
-  cl->dev[dev].name = strdup(infostr);
-  cl->dev[dev].cname = strdup(cname);
 
-  cl->crc = crc32(cl->crc, (const unsigned char *)infostr, strlen(infostr));
+  const gboolean is_blacklisted = dt_opencl_check_driver_blacklist(deviceversion);
 
-  dt_print(DT_DEBUG_OPENCL, "[opencl_init] device %d `%s' supports image sizes of %zd x %zd\n", k, infostr,
-           cl->dev[dev].max_image_width, cl->dev[dev].max_image_height);
-  dt_print(DT_DEBUG_OPENCL, "[opencl_init] device %d `%s' allows GPU memory allocations of up to %" PRIu64 "MB\n",
-           k, infostr, cl->dev[dev].max_mem_alloc / 1024 / 1024);
-
-  if(darktable.unmuted & DT_DEBUG_OPENCL)
+  // disable device for now if this is the first time detected and blacklisted too.
+  if(newdevice && is_blacklisted)
   {
-    printf("[opencl_init] device %d: %s \n", k, infostr);
-    printf("     GLOBAL_MEM_SIZE:          %.0fMB\n", (double)cl->dev[dev].max_global_mem / 1024.0 / 1024.0);
-    (cl->dlocl->symbols->dt_clGetDeviceInfo)(devid, CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(infoint), &infoint, NULL);
-    printf("     MAX_WORK_GROUP_SIZE:      %zd\n", infoint);
-    (cl->dlocl->symbols->dt_clGetDeviceInfo)(devid, CL_DEVICE_MAX_WORK_ITEM_DIMENSIONS, sizeof(infoint), &infoint,
-                                             NULL);
-    printf("     MAX_WORK_ITEM_DIMENSIONS: %zd\n", infoint);
-    printf("     MAX_WORK_ITEM_SIZES:      [ ");
-
-    size_t infointtab_size;
-    err = dt_opencl_get_device_info(cl, devid, CL_DEVICE_MAX_WORK_ITEM_SIZES, (void **)&infointtab,
-                                    &infointtab_size);
-    if(err == CL_SUCCESS)
-    {
-      for(size_t i = 0; i < infoint; i++) printf("%zd ", infointtab[i]);
-      free(infointtab);
-      infointtab = NULL;
-    }
-    else
-    {
-      res = 1;
-      goto end;
-    }
-
-    printf("]\n");
-    printf("     DRIVER_VERSION:           %s\n", driverversion);
-    printf("     DEVICE_VERSION:           %s\n", deviceversion);
+    // To keep installations we look for the old blacklist conf key
+    const gboolean old_blacklist = dt_conf_get_bool("opencl_disable_drivers_blacklist");
+    cl->dev[dev].disabled |= (old_blacklist) ? 0 : 1;
+    if(cl->dev[dev].disabled)
+      dt_print_nts(DT_DEBUG_OPENCL, "   *** new device is blacklisted ***\n");
+    res = -1;
+    goto end;
   }
+
+  dt_print_nts(DT_DEBUG_OPENCL, "   GLOBAL MEM SIZE:          %.0f MB\n", (double)cl->dev[dev].max_global_mem / 1024.0 / 1024.0);
+  dt_print_nts(DT_DEBUG_OPENCL, "   MAX MEM ALLOC:            %.0f MB\n", (double)cl->dev[dev].max_mem_alloc / 1024.0 / 1024.0);
+  dt_print_nts(DT_DEBUG_OPENCL, "   MAX IMAGE SIZE:           %zd x %zd\n", cl->dev[dev].max_image_width, cl->dev[dev].max_image_height);
+  (cl->dlocl->symbols->dt_clGetDeviceInfo)(devid, CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(infoint), &infoint, NULL);
+  dt_print_nts(DT_DEBUG_OPENCL, "   MAX WORK GROUP SIZE:      %zu\n", infoint);
+  (cl->dlocl->symbols->dt_clGetDeviceInfo)(devid, CL_DEVICE_MAX_WORK_ITEM_DIMENSIONS, sizeof(infoint), &infoint, NULL);
+  dt_print_nts(DT_DEBUG_OPENCL, "   MAX WORK ITEM DIMENSIONS: %zu\n", infoint);
+
+  size_t infointtab_size;
+  err = dt_opencl_get_device_info(cl, devid, CL_DEVICE_MAX_WORK_ITEM_SIZES, (void **)&infointtab, &infointtab_size);
+  if(err == CL_SUCCESS)
+  {
+    dt_print_nts(DT_DEBUG_OPENCL, "   MAX WORK ITEM SIZES:      [ ");
+    for(size_t i = 0; i < infoint; i++) dt_print_nts(DT_DEBUG_OPENCL, "%zu ", infointtab[i]);
+    dt_free(infointtab);
+    dt_print_nts(DT_DEBUG_OPENCL, "]\n");
+  }
+  else
+  {
+    dt_print_nts(DT_DEBUG_OPENCL, "   *** could not get maximum work item sizes ***\n");
+    res = -1;
+    cl->dev[dev].disabled |= 1;
+    goto end;
+  }
+
+  const gboolean pinning = (cl->dev[dev].pinned_memory & DT_OPENCL_PINNING_ON);
+  dt_print_nts(DT_DEBUG_OPENCL, "   PINNED MEMORY TRANSFER:   %s\n", pinning ? "WANTED" : "NO");
+  dt_print_nts(DT_DEBUG_OPENCL, "   FORCED HEADROOM:          %lu\n", cl->dev[dev].forced_headroom);
+  dt_print_nts(DT_DEBUG_OPENCL, "   AVOID ATOMICS:            %s\n", (cl->dev[dev].avoid_atomics) ? "YES" : "NO");
+  dt_print_nts(DT_DEBUG_OPENCL, "   MICRO NAP:                %i\n", cl->dev[dev].micro_nap);
+  dt_print_nts(DT_DEBUG_OPENCL, "   ROUNDUP WIDTH:            %i\n", cl->dev[dev].clroundup_wd);
+  dt_print_nts(DT_DEBUG_OPENCL, "   ROUNDUP HEIGHT:           %i\n", cl->dev[dev].clroundup_ht);
+  dt_print_nts(DT_DEBUG_OPENCL, "   CHECK EVENT HANDLES:      %i\n", cl->dev[dev].event_handles);
+  dt_print_nts(DT_DEBUG_OPENCL, "   DEFAULT DEVICE:           %s\n", (type & CL_DEVICE_TYPE_DEFAULT) ? "YES" : "NO");
+
+  if(cl->dev[dev].disabled)
+  {
+    dt_print_nts(DT_DEBUG_OPENCL, "   *** marked as disabled ***\n");
+    res = -1;
+    goto end;
+  }
+  dt_print_nts(DT_DEBUG_OPENCL, "   *** Device enabled ***\n");
 
   dt_pthread_mutex_init(&cl->dev[dev].lock, NULL);
 
   cl->dev[dev].context = (cl->dlocl->symbols->dt_clCreateContext)(0, 1, &devid, NULL, NULL, &err);
   if(err != CL_SUCCESS)
   {
-    dt_print(DT_DEBUG_OPENCL, "[opencl_init] could not create context for device %d: %d\n", k, err);
-    res = 1;
+    dt_print_nts(DT_DEBUG_OPENCL, "   *** could not create context *** %i\n", err);
+    res = -1;
     goto end;
   }
   // create a command queue for first device the context reported
@@ -359,10 +610,13 @@ static int dt_opencl_device_init(dt_opencl_t *cl, const int dev, cl_device_id *d
       cl->dev[dev].context, devid, (darktable.unmuted & DT_DEBUG_PERF) ? CL_QUEUE_PROFILING_ENABLE : 0, &err);
   if(err != CL_SUCCESS)
   {
-    dt_print(DT_DEBUG_OPENCL, "[opencl_init] could not create command queue for device %d: %d\n", k, err);
-    res = 1;
+    dt_print_nts(DT_DEBUG_OPENCL, "   *** could not create command queue *** %i\n", err);
+    res = -1;
     goto end;
   }
+
+  dt_loc_get_kerneldir(kerneldir, sizeof(kerneldir));
+  dt_print_nts(DT_DEBUG_OPENCL, "   KERNEL SOURCE DIRECTORY:  %s\n", kerneldir);
 
   double tstart, tend, tdiff;
   dt_loc_get_user_cache_dir(dtcache, PATH_MAX * sizeof(char));
@@ -380,17 +634,18 @@ static int dt_opencl_device_init(dt_opencl_t *cl, const int dev, cl_device_id *d
     if(isalnum(driverversion[i])) drvversion[j++] = driverversion[i];
   drvversion[j] = 0;
   snprintf(cachedir, PATH_MAX * sizeof(char), "%s" G_DIR_SEPARATOR_S "cached_kernels_for_%s_%s", dtcache, devname, drvversion);
+
+  dt_print_nts(DT_DEBUG_OPENCL, "   KERNEL BUILD DIRECTORY:   %s\n", cachedir);
+
   if(g_mkdir_with_parents(cachedir, 0700) == -1)
   {
-    dt_print(DT_DEBUG_OPENCL, "[opencl_init] failed to create directory `%s'!\n", cachedir);
-    res = 1;
+    dt_print_nts(DT_DEBUG_OPENCL, "   *** failed to create kernel directory `%s' ***\n", cachedir);
+    res = -1;
     goto end;
   }
 
-  dt_loc_get_datadir(dtpath, PATH_MAX * sizeof(char));
-  snprintf(filename, PATH_MAX * sizeof(char), "%s" G_DIR_SEPARATOR_S "kernels" G_DIR_SEPARATOR_S "programs.conf", dtpath);
-  char kerneldir[PATH_MAX] = { 0 };
-  snprintf(kerneldir, sizeof(kerneldir), "%s" G_DIR_SEPARATOR_S "kernels", dtpath);
+  snprintf(filename, PATH_MAX * sizeof(char), "%s" G_DIR_SEPARATOR_S "programs.conf", kerneldir);
+
   char *escapedkerneldir = NULL;
 #ifndef __APPLE__
   escapedkerneldir = g_strdup_printf("\"%s\"", kerneldir);
@@ -398,21 +653,65 @@ static int dt_opencl_device_init(dt_opencl_t *cl, const int dev, cl_device_id *d
   escapedkerneldir = dt_util_str_replace(kerneldir, " ", "\\ ");
 #endif
 
-  options = g_strdup_printf("-cl-mad-enable %s -D%s=1 -I%s",
+  gchar* compile_option_name_cname = g_strdup_printf("%s/%i/%s/building", DT_CLDEVICE_HEAD, dev, cl->dev[dev].cname);
+  const char* compile_opt = NULL;
+
+  if(dt_conf_key_exists(compile_option_name_cname))
+    compile_opt = dt_conf_get_string_const(compile_option_name_cname);
+  else
+  {
+    switch(vendor_id)
+    {
+      case DT_OPENCL_VENDOR_AMD:
+        compile_opt = DT_OPENCL_DEFAULT_COMPILE_AMD;
+        break;
+      case DT_OPENCL_VENDOR_NVIDIA:
+        compile_opt = DT_OPENCL_DEFAULT_COMPILE_NVIDIA;
+        break;
+      case DT_OPENCL_VENDOR_INTEL:
+        compile_opt = DT_OPENCL_DEFAULT_COMPILE_INTEL;
+        break;
+      default:
+        compile_opt = DT_OPENCL_DEFAULT_COMPILE;
+    }
+  }
+  gchar *my_option = g_strdup(compile_opt);
+  dt_conf_set_string(compile_option_name_cname, my_option);
+
+  cl->dev[dev].options = g_strdup_printf("-w %s %s -D%s=1 -I%s",
+                            my_option,
                             (cl->dev[dev].nvidia_sm_20 ? " -DNVIDIA_SM_20=1" : ""),
                             dt_opencl_get_vendor_by_id(vendor_id), escapedkerneldir);
-  cl->dev[dev].options = strdup(options);
+  // Keep kernel checksum stable when the runtime kernel path changes (e.g. AppImage mount point).
+  const char *kerneldir_token = "<ansel-kernels>";
+  char *escapedkerneldir_md5 = NULL;
+#ifndef __APPLE__
+  escapedkerneldir_md5 = g_strdup_printf("\"%s\"", kerneldir_token);
+#else
+  escapedkerneldir_md5 = g_strdup(kerneldir_token);
+#endif
+  cl->dev[dev].options_md5 = g_strdup_printf("-w %s %s -D%s=1 -I%s",
+                               my_option,
+                               (cl->dev[dev].nvidia_sm_20 ? " -DNVIDIA_SM_20=1" : ""),
+                               dt_opencl_get_vendor_by_id(vendor_id), escapedkerneldir_md5);
 
-  dt_print(DT_DEBUG_OPENCL, "[opencl_init] options for OpenCL compiler: %s\n", options);
+  dt_print_nts(DT_DEBUG_OPENCL, "   CL COMPILER OPTION:       %s\n", my_option);
 
-  g_free(options);
-  options = NULL;
-  g_free(escapedkerneldir);
+  dt_free(compile_option_name_cname);
+  dt_free(my_option);
+  dt_free(escapedkerneldir);
+  dt_free(escapedkerneldir_md5);
   escapedkerneldir = NULL;
 
-  const char *clincludes[DT_OPENCL_MAX_INCLUDES] = { "colorspace.cl", "common.h", NULL };
+  const char *clincludes[DT_OPENCL_MAX_INCLUDES] = { "rgb_norms.h", "noise_generator.h", "color_conversion.h", "colorspaces.cl", "colorspace.h", "common.h", NULL };
   char *includemd5[DT_OPENCL_MAX_INCLUDES] = { NULL };
   dt_opencl_md5sum(clincludes, includemd5);
+
+  if(newdevice) // so far the device seems to be ok. Make sure to write&export the conf database to
+  {
+    dt_opencl_write_device_config(dev);
+    dt_conf_save(darktable.conf);
+  }
 
   // now load all darktable cl kernels.
   // TODO: compile as a job?
@@ -420,13 +719,12 @@ static int dt_opencl_device_init(dt_opencl_t *cl, const int dev, cl_device_id *d
   FILE *f = g_fopen(filename, "rb");
   if(f)
   {
-
     while(!feof(f))
     {
       int prog = -1;
       gchar *confline_pattern = g_strdup_printf("%%%zu[^\n]\n", PATH_MAX * sizeof(char) - 1);
       int rd = fscanf(f, confline_pattern, confentry);
-      g_free(confline_pattern);
+      dt_free(confline_pattern);
       if(rd != 1) continue;
       // remove comments:
       size_t end = strlen(confentry);
@@ -456,25 +754,30 @@ static int dt_opencl_device_init(dt_opencl_t *cl, const int dev, cl_device_id *d
 
       prog = programnumber ? strtol(programnumber, NULL, 10) : -1;
 
-      if(!programname || programname[0] == '\0' || prog < 0)
+      if(IS_NULL_PTR(programname) || programname[0] == '\0' || prog < 0)
       {
-        dt_print(DT_DEBUG_OPENCL, "[opencl_init] malformed entry in programs.conf `%s'; ignoring it!\n", confentry);
+        dt_print(DT_DEBUG_OPENCL, "[dt_opencl_device_init] malformed entry in programs.conf `%s'; ignoring it!\n", confentry);
         continue;
       }
 
-      snprintf(filename, PATH_MAX * sizeof(char), "%s" G_DIR_SEPARATOR_S "kernels" G_DIR_SEPARATOR_S "%s", dtpath, programname);
+      snprintf(filename, PATH_MAX * sizeof(char), "%s" G_DIR_SEPARATOR_S "%s", kerneldir, programname);
       snprintf(binname, PATH_MAX * sizeof(char), "%s" G_DIR_SEPARATOR_S "%s.bin", cachedir, programname);
-      dt_print(DT_DEBUG_OPENCL, "[opencl_init] compiling program `%s' ..\n", programname);
+      dt_vprint(DT_DEBUG_OPENCL, "[dt_opencl_device_init] testing program `%s' ..\n", programname);
       int loaded_cached;
       char md5sum[33];
-      if(dt_opencl_load_program(dev, prog, filename, binname, cachedir, md5sum, includemd5, &loaded_cached)
-         && dt_opencl_build_program(dev, prog, binname, cachedir, md5sum, loaded_cached) != CL_SUCCESS)
+      if(dt_opencl_load_program(dev, prog, filename, binname, cachedir, md5sum, includemd5, &loaded_cached))
       {
-        dt_print(DT_DEBUG_OPENCL, "[opencl_init] failed to compile program `%s'!\n", programname);
-        fclose(f);
-        g_strfreev(tokens);
-        res = 1;
-        goto end;
+        if(!loaded_cached)
+          _opencl_splash_update_compile(programname);
+
+        if(dt_opencl_build_program(dev, prog, binname, cachedir, md5sum, loaded_cached) != CL_SUCCESS)
+        {
+          dt_print(DT_DEBUG_OPENCL, "[dt_opencl_device_init] failed to compile program `%s'!\n", programname);
+          fclose(f);
+          g_strfreev(tokens);
+          res = -1;
+          goto end;
+        }
       }
 
       g_strfreev(tokens);
@@ -483,43 +786,45 @@ static int dt_opencl_device_init(dt_opencl_t *cl, const int dev, cl_device_id *d
     fclose(f);
     tend = dt_get_wtime();
     tdiff = tend - tstart;
-    dt_print(DT_DEBUG_OPENCL, "[opencl_init] kernel loading time: %2.4lf \n", tdiff);
+    dt_print_nts(DT_DEBUG_OPENCL, "   KERNEL LOADING TIME:       %2.4lf sec\n", tdiff);
   }
   else
   {
-    dt_print(DT_DEBUG_OPENCL, "[opencl_init] could not open `%s'!\n", filename);
-    res = 1;
+    dt_print_nts(DT_DEBUG_OPENCL, "[dt_opencl_device_init] could not open `%s'!\n", filename);
+    res = -1;
     goto end;
   }
-  for(int n = 0; n < DT_OPENCL_MAX_INCLUDES; n++) g_free(includemd5[n]);
-
+  for(int n = 0; n < DT_OPENCL_MAX_INCLUDES; n++) dt_free(includemd5[n]);
   res = 0;
 
 end:
+  // we always write the device config to keep track of disabled devices
+  dt_opencl_write_device_config(dev);
 
-  free(infostr);
-  free(cname);
-  free(options);
-  free(vendor);
-  free(driverversion);
-  free(deviceversion);
+  dt_free(infostr);
+  dt_free(cname);
+  dt_free(vendor);
+  dt_free(driverversion);
+  dt_free(deviceversion);
 
-  free(dtcache);
-  free(cachedir);
-  free(devname);
-  free(drvversion);
+  dt_free(dtcache);
+  dt_free(cachedir);
+  dt_free(devname);
+  dt_free(drvversion);
+  dt_free(platform_name);
+  dt_free(platform_vendor);
 
-  free(dtpath);
-  free(filename);
-  free(confentry);
-  free(binname);
+  dt_free(filename);
+  dt_free(confentry);
+  dt_free(binname);
 
   return res;
 }
 
 void dt_opencl_init(dt_opencl_t *cl, const gboolean exclude_opencl, const gboolean print_statistics)
 {
-  char *str;
+  _opencl_splash_active = FALSE;
+
   dt_pthread_mutex_init(&cl->lock, NULL);
   cl->inited = 0;
   cl->enabled = 0;
@@ -534,110 +839,59 @@ void dt_opencl_init(dt_opencl_t *cl, const gboolean exclude_opencl, const gboole
   char *locale = strdup(setlocale(LC_ALL, NULL));
   setlocale(LC_ALL, "C");
 
-  int handles = dt_conf_get_int("opencl_number_event_handles");
-  handles = (handles < 0 ? 0x7fffffff : handles);
-  cl->number_event_handles = handles;
-  cl->use_events = (handles != 0);
-
-  cl->avoid_atomics = dt_conf_get_bool("opencl_avoid_atomics");
-  cl->async_pixelpipe = dt_conf_get_bool("opencl_async_pixelpipe");
-  cl->sync_cache = dt_opencl_get_sync_cache();
-  cl->micro_nap = dt_conf_get_int("opencl_micro_nap");
   cl->crc = 5781;
   cl->dlocl = NULL;
-  cl->dev_priority_image = NULL;
-  cl->dev_priority_preview = NULL;
-  cl->dev_priority_preview2 = NULL;
-  cl->dev_priority_export = NULL;
-  cl->dev_priority_thumbnail = NULL;
+  cl->dev_priority_image = 0;
+  cl->dev_priority_preview = 0;
+  cl->dev_priority_export = 0;
+  cl->dev_priority_thumbnail = 0;
+
+  if(exclude_opencl) return;
 
   cl_platform_id *all_platforms = NULL;
   cl_uint *all_num_devices = NULL;
 
-  // user selectable parameter defines minimum requirement on GPU memory
-  // default is 768MB
-  // values below 200 will be (re)set to 200
-  const int opencl_memory_requirement = MAX(200, dt_conf_get_int("opencl_memory_requirement"));
-  dt_conf_set_int("opencl_memory_requirement", opencl_memory_requirement);
+  char *platform_name = calloc(DT_OPENCL_CBUFFSIZE, sizeof(char));
+  char *platform_vendor = calloc(DT_OPENCL_CBUFFSIZE, sizeof(char));
 
-  if(exclude_opencl)
-  {
-    dt_print(DT_DEBUG_OPENCL, "[opencl_init] do not try to find and use an opencl runtime library due to "
-                              "explicit user request\n");
-    goto finally;
-  }
-
-  dt_print(DT_DEBUG_OPENCL, "[opencl_init] opencl related configuration options:\n");
-  dt_print(DT_DEBUG_OPENCL, "[opencl_init] \n");
-  dt_print(DT_DEBUG_OPENCL, "[opencl_init] opencl: %d\n", dt_conf_get_bool("opencl"));
-  str = dt_conf_get_string("opencl_library");
-  dt_print(DT_DEBUG_OPENCL, "[opencl_init] opencl_library: '%s'\n", str);
-  g_free(str);
-  dt_print(DT_DEBUG_OPENCL, "[opencl_init] opencl_memory_requirement: %d\n",
-           dt_conf_get_int("opencl_memory_requirement"));
-  dt_print(DT_DEBUG_OPENCL, "[opencl_init] opencl_memory_headroom: %d\n",
-           dt_conf_get_int("opencl_memory_headroom"));
-  str = dt_conf_get_string("opencl_device_priority");
-  dt_print(DT_DEBUG_OPENCL, "[opencl_init] opencl_device_priority: '%s'\n", str);
-  g_free(str);
-  dt_print(DT_DEBUG_OPENCL, "[opencl_init] opencl_mandatory_timeout: %d\n",
-           dt_conf_get_int("opencl_mandatory_timeout"));
-  dt_print(DT_DEBUG_OPENCL, "[opencl_init] opencl_size_roundup: %d\n",
-           dt_conf_get_int("opencl_size_roundup"));
-  dt_print(DT_DEBUG_OPENCL, "[opencl_init] opencl_async_pixelpipe: %d\n",
-           dt_conf_get_bool("opencl_async_pixelpipe"));
-  str = dt_conf_get_string("opencl_synch_cache");
-  dt_print(DT_DEBUG_OPENCL, "[opencl_init] opencl_synch_cache: %s\n", str);
-  g_free(str);
-  dt_print(DT_DEBUG_OPENCL, "[opencl_init] opencl_number_event_handles: %d\n",
-           dt_conf_get_int("opencl_number_event_handles"));
-  dt_print(DT_DEBUG_OPENCL, "[opencl_init] opencl_micro_nap: %d\n", dt_conf_get_int("opencl_micro_nap"));
-  dt_print(DT_DEBUG_OPENCL, "[opencl_init] opencl_use_pinned_memory: %d\n",
-           dt_conf_get_bool("opencl_use_pinned_memory"));
-  dt_print(DT_DEBUG_OPENCL, "[opencl_init] opencl_use_cpu_devices: %d\n",
-           dt_conf_get_bool("opencl_use_cpu_devices"));
-
-  dt_print(DT_DEBUG_OPENCL, "[opencl_init] opencl_avoid_atomics: %d\n",
-           dt_conf_get_bool("opencl_avoid_atomics"));
-
-
-  dt_print(DT_DEBUG_OPENCL, "[opencl_init] \n");
-
+  dt_print_nts(DT_DEBUG_OPENCL, "[opencl_init] opencl related configuration options:\n");
+  dt_print_nts(DT_DEBUG_OPENCL, "[opencl_init] opencl: %s\n", dt_conf_get_bool("opencl") ? "ON" : "OFF" );
   // look for explicit definition of opencl_runtime library in preferences
-  char *library = dt_conf_get_string("opencl_library");
+  const char *library = dt_conf_get_string_const("opencl_library");
+  dt_print_nts(DT_DEBUG_OPENCL, "[opencl_init] opencl_library: '%s'\n", (strlen(library) == 0) ? "default path" : library);
+  dt_print_nts(DT_DEBUG_OPENCL, "[opencl_init] opencl_mandatory_timeout: %d\n",
+           dt_conf_get_int("opencl_mandatory_timeout"));
 
   // dynamically load opencl runtime
   if((cl->dlocl = dt_dlopencl_init(library)) == NULL)
   {
-    dt_print(DT_DEBUG_OPENCL,
+    dt_print_nts(DT_DEBUG_OPENCL,
              "[opencl_init] no working opencl library found. Continue with opencl disabled\n");
-    g_free(library);
     goto finally;
   }
   else
   {
-    dt_print(DT_DEBUG_OPENCL, "[opencl_init] opencl library '%s' found on your system and loaded\n",
+    dt_print_nts(DT_DEBUG_OPENCL, "[opencl_init] opencl library '%s' found on your system and loaded\n",
              cl->dlocl->library);
   }
-  g_free(library);
 
   cl_int err;
-  all_platforms = malloc(DT_OPENCL_MAX_PLATFORMS * sizeof(cl_platform_id));
-  all_num_devices = malloc(DT_OPENCL_MAX_PLATFORMS * sizeof(cl_uint));
+  all_platforms = malloc(sizeof(cl_platform_id) * DT_OPENCL_MAX_PLATFORMS);
+  all_num_devices = malloc(sizeof(cl_uint) * DT_OPENCL_MAX_PLATFORMS);
   cl_uint num_platforms = DT_OPENCL_MAX_PLATFORMS;
   err = (cl->dlocl->symbols->dt_clGetPlatformIDs)(DT_OPENCL_MAX_PLATFORMS, all_platforms, &num_platforms);
   if(err != CL_SUCCESS)
   {
-    dt_print(DT_DEBUG_OPENCL, "[opencl_init] could not get platforms: %d\n", err);
+    dt_print_nts(DT_DEBUG_OPENCL, "[opencl_init] could not get platforms: %i\n", err);
     goto finally;
   }
 
   if(num_platforms == 0)
   {
-    dt_print(DT_DEBUG_OPENCL, "[opencl_init] no opencl platform available\n");
+    dt_print_nts(DT_DEBUG_OPENCL, "[opencl_init] no opencl platform available\n");
     goto finally;
   }
-  dt_print(DT_DEBUG_OPENCL, "[opencl_init] found %d platform%s\n", num_platforms,
+  dt_print_nts(DT_DEBUG_OPENCL, "[opencl_init] found %d platform%s\n", num_platforms,
            num_platforms > 1 ? "s" : "");
 
   for(int n = 0; n < num_platforms; n++)
@@ -645,12 +899,37 @@ void dt_opencl_init(dt_opencl_t *cl, const gboolean exclude_opencl, const gboole
     cl_platform_id platform = all_platforms[n];
     // get the number of GPU devices available to the platforms
     // the other common option is CL_DEVICE_TYPE_GPU/CPU (but the latter doesn't work with the nvidia drivers)
-    err = (cl->dlocl->symbols->dt_clGetDeviceIDs)(platform, CL_DEVICE_TYPE_ALL, 0, NULL,
-                                                  &(all_num_devices[n]));
+    err = (cl->dlocl->symbols->dt_clGetDeviceIDs)(platform, CL_DEVICE_TYPE_ALL, 0, NULL, &(all_num_devices[n]));
     if(err != CL_SUCCESS)
     {
+      cl_int errv = (cl->dlocl->symbols->dt_clGetPlatformInfo)(platform, CL_PLATFORM_VENDOR, DT_OPENCL_CBUFFSIZE, platform_vendor, NULL);
+      cl_int errn = (cl->dlocl->symbols->dt_clGetPlatformInfo)(platform, CL_PLATFORM_NAME, DT_OPENCL_CBUFFSIZE, platform_name, NULL);
+      if((errn == CL_SUCCESS) && (errv == CL_SUCCESS))
+        dt_print_nts(DT_DEBUG_OPENCL, "[opencl_init] no devices found for %s (vendor) - %s (name)\n", platform_vendor, platform_name);
+      else
+        dt_print_nts(DT_DEBUG_OPENCL, "[opencl_init] no devices found for unknown platform\n");
+
       all_num_devices[n] = 0;
-      dt_print(DT_DEBUG_OPENCL, "[opencl_init] could not get device id size: %d\n", err);
+    }
+    else
+    {
+      char profile[64] = { 0 };
+      size_t profile_size;
+      err = (cl->dlocl->symbols->dt_clGetPlatformInfo)(platform, CL_PLATFORM_PROFILE, 64, profile, &profile_size);
+      if(err != CL_SUCCESS)
+      {
+        all_num_devices[n] = 0;
+        dt_print_nts(DT_DEBUG_OPENCL, "[opencl_init] could not get profile: %i\n", err);
+      }
+      else
+      {
+        // fprintf(stderr, "%s\n", profile);
+        if(strcmp("FULL_PROFILE", profile) != 0)
+        {
+          all_num_devices[n] = 0;
+          dt_print_nts(DT_DEBUG_OPENCL, "[opencl_init] platform %i is not FULL_PROFILE\n", n);
+        }
+      }
     }
   }
 
@@ -663,11 +942,11 @@ void dt_opencl_init(dt_opencl_t *cl, const gboolean exclude_opencl, const gboole
   {
     cl->dev = (dt_opencl_device_t *)malloc(sizeof(dt_opencl_device_t) * num_devices);
     devices = (cl_device_id *)malloc(sizeof(cl_device_id) * num_devices);
-    if(!cl->dev || !devices)
+    if(IS_NULL_PTR(cl->dev) || IS_NULL_PTR(devices))
     {
-      free(cl->dev);
-      free(devices);
-      dt_print(DT_DEBUG_OPENCL, "[opencl_init] could not allocate memory\n");
+      dt_free(cl->dev);
+      dt_free(devices);
+      dt_print_nts(DT_DEBUG_OPENCL, "[opencl_init] could not allocate memory\n");
       goto finally;
     }
   }
@@ -683,30 +962,34 @@ void dt_opencl_init(dt_opencl_t *cl, const gboolean exclude_opencl, const gboole
       if(err != CL_SUCCESS)
       {
         num_devices -= all_num_devices[n];
-        dt_print(DT_DEBUG_OPENCL, "[opencl_init] could not get devices list: %d\n", err);
+        dt_print_nts(DT_DEBUG_OPENCL, "[opencl_init] could not get devices list: %i\n", err);
       }
       devs += all_num_devices[n];
     }
   }
+  devs = NULL;
 
-  dt_print(DT_DEBUG_OPENCL, "[opencl_init] found %d device%s\n", num_devices, num_devices > 1 ? "s" : "");
-  if(num_devices == 0) goto finally;
+  dt_print_nts(DT_DEBUG_OPENCL, "[opencl_init] found %d device%s\n", num_devices, num_devices > 1 ? "s" : "");
+  if(num_devices == 0)
+  {
+    if(devices)
+    {
+      dt_free(devices);
+    }
+    goto finally;
+  }
 
   int dev = 0;
   for(int k = 0; k < num_devices; k++)
   {
-    const int res = dt_opencl_device_init(cl, dev, devices, k, opencl_memory_requirement);
-
-    if(res == 1)
-      goto finally;
-    else if(res == -1)
+    const int res = dt_opencl_device_init(cl, dev, devices, k);
+    if(res != 0)
       continue;
-
-    // that is, increase dev only if res == 0
-
+    // increase dev only if dt_opencl_device_init was successful (res == 0)
     ++dev;
   }
-  free(devices);
+  dt_free(devices);
+
   if(dev > 0)
   {
     cl->num_devs = dev;
@@ -715,31 +998,32 @@ void dt_opencl_init(dt_opencl_t *cl, const gboolean exclude_opencl, const gboole
     memset(cl->mandatory, 0, sizeof(cl->mandatory));
     cl->dev_priority_image = (int *)malloc(sizeof(int) * (dev + 1));
     cl->dev_priority_preview = (int *)malloc(sizeof(int) * (dev + 1));
-    cl->dev_priority_preview2 = (int *)malloc(sizeof(int) * (dev + 1));
     cl->dev_priority_export = (int *)malloc(sizeof(int) * (dev + 1));
     cl->dev_priority_thumbnail = (int *)malloc(sizeof(int) * (dev + 1));
 
     // only check successful malloc in debug mode; darktable will crash anyhow sooner or later if mallocs that
     // small would fail
-    assert(cl->dev_priority_image != NULL && cl->dev_priority_preview != NULL && cl->dev_priority_preview2 != NULL
-           && cl->dev_priority_export != NULL && cl->dev_priority_thumbnail != NULL);
+    assert(!IS_NULL_PTR(cl->dev_priority_image) && !IS_NULL_PTR(cl->dev_priority_preview)
+           && !IS_NULL_PTR(cl->dev_priority_export) && !IS_NULL_PTR(cl->dev_priority_thumbnail));
 
-    dt_print(DT_DEBUG_OPENCL, "[opencl_init] OpenCL successfully initialized.\n");
-    dt_print(
-        DT_DEBUG_OPENCL,
-        "[opencl_init] here are the internal numbers and names of OpenCL devices available to darktable:\n");
-    for(int i = 0; i < dev; i++) dt_print(DT_DEBUG_OPENCL, "[opencl_init]\t\t%d\t'%s'\n", i, cl->dev[i].name);
+    dt_print_nts(DT_DEBUG_OPENCL, "[opencl_init] OpenCL successfully initialized.\n");
+    dt_print_nts(DT_DEBUG_OPENCL, "[opencl_init] here are the internal numbers and names of OpenCL devices available to Ansel:\n");
+    for(int i = 0; i < dev; i++) dt_print_nts(DT_DEBUG_OPENCL, "[opencl_init]\t\t%d\t'%s'\n", i, cl->dev[i].name);
   }
   else
   {
-    dt_print(DT_DEBUG_OPENCL, "[opencl_init] no suitable devices found.\n");
+    dt_print_nts(DT_DEBUG_OPENCL, "[opencl_init] no suitable devices found.\n");
   }
 
 finally:
-  dt_print(DT_DEBUG_OPENCL, "[opencl_init] FINALLY: opencl is %sAVAILABLE on this system.\n",
+  dt_print_nts(DT_DEBUG_OPENCL, "[opencl_init] FINALLY: opencl is %sAVAILABLE on this system.\n",
            cl->inited ? "" : "NOT ");
-  dt_print(DT_DEBUG_OPENCL, "[opencl_init] initial status of opencl enabled flag is %s.\n",
+  dt_print_nts(DT_DEBUG_OPENCL, "[opencl_init] initial status of opencl enabled flag is %s.\n",
            cl->enabled ? "ON" : "OFF");
+
+  char checksum[64];
+  snprintf(checksum, sizeof(checksum), "%u", cl->crc);
+
   if(cl->inited)
   {
     dt_capabilities_add("opencl");
@@ -752,97 +1036,74 @@ finally:
     cl->heal = dt_heal_init_cl_global();
     cl->colorspaces = dt_colorspaces_init_cl_global();
     cl->guided_filter = dt_guided_filter_init_cl_global();
-
-    char checksum[64];
-    snprintf(checksum, sizeof(checksum), "%u", cl->crc);
-    char *oldchecksum = dt_conf_get_string("opencl_checksum");
-
-    // check if the configuration (OpenCL device setup) has changed, indicated by checksum != oldchecksum
-    if(strcmp(oldchecksum, checksum) != 0)
-    {
-      // store new checksum value in config
-      dt_conf_set_string("opencl_checksum", checksum);
-      // do CPU bencharking
-      float tcpu = dt_opencl_benchmark_cpu(1024, 1024, 5, 100.0f);
-      // get best benchmarking value of all detected OpenCL devices
-      float tgpumin = INFINITY;
-      for(int n = 0; n < cl->num_devs; n++)
-      {
-        float tgpu = cl->dev[n].benchmark = dt_opencl_benchmark_gpu(n, 1024, 1024, 5, 100.0f);
-        tgpumin = fmin(tgpu, tgpumin);
-      }
-      dt_print(DT_DEBUG_OPENCL, "[opencl_init] benchmarking results: %f seconds for fastest GPU versus %f seconds for CPU.\n",
-           tgpumin, tcpu);
-
-      if(tcpu <= 1.5f * tgpumin)
-      {
-        // de-activate opencl for darktable in case of too slow GPU(s). user can always manually overrule this later.
-        cl->enabled = FALSE;
-        dt_conf_set_bool("opencl", FALSE);
-        dt_print(DT_DEBUG_OPENCL, "[opencl_init] due to a slow GPU the opencl flag has been set to OFF.\n");
-        dt_control_log(_("due to a slow GPU hardware acceleration via opencl has been de-activated."));
-      }
-      else if(cl->num_devs >= 2)
-      {
-        // set scheduling profile to "multiple GPUs" if more than one device has been found
-        dt_conf_set_string("opencl_scheduling_profile", "multiple GPUs");
-        dt_print(DT_DEBUG_OPENCL, "[opencl_init] set scheduling profile for multiple GPUs.\n");
-        dt_control_log(_("multiple GPUs detected - opencl scheduling profile has been set accordingly."));
-      }
-      else if(tcpu >= 6.0f * tgpumin)
-      {
-        // set scheduling profile to "very fast GPU" if CPU is way too slow
-        dt_conf_set_string("opencl_scheduling_profile", "very fast GPU");
-        dt_print(DT_DEBUG_OPENCL, "[opencl_init] set scheduling profile for very fast GPU.\n");
-        dt_control_log(_("very fast GPU detected - opencl scheduling profile has been set accordingly."));
-      }
-      else
-      {
-        // set scheduling profile to "default"
-        dt_conf_set_string("opencl_scheduling_profile", "default");
-        dt_print(DT_DEBUG_OPENCL, "[opencl_init] set scheduling profile to default.\n");
-        dt_control_log(_("opencl scheduling profile set to default."));
-      }
-    }
-    g_free(oldchecksum);
-
-    // apply config settings for scheduling profile: sets device priorities and pixelpipe synchronization timeout
-    dt_opencl_scheduling_profile_t profile = dt_opencl_get_scheduling_profile();
-    dt_opencl_apply_scheduling_profile(profile);
   }
-  else // initialization failed
+
+  dt_opencl_apply_scheduling_profile();
+
+  if(!cl->inited)// initialization failed
   {
-    for(int i = 0; cl->dev && i < cl->num_devs; i++)
-    {
-      dt_pthread_mutex_destroy(&cl->dev[i].lock);
-      for(int k = 0; k < DT_OPENCL_MAX_KERNELS; k++)
-        if(cl->dev[i].kernel_used[k]) (cl->dlocl->symbols->dt_clReleaseKernel)(cl->dev[i].kernel[k]);
-      for(int k = 0; k < DT_OPENCL_MAX_PROGRAMS; k++)
-        if(cl->dev[i].program_used[k]) (cl->dlocl->symbols->dt_clReleaseProgram)(cl->dev[i].program[k]);
-      (cl->dlocl->symbols->dt_clReleaseCommandQueue)(cl->dev[i].cmd_queue);
-      (cl->dlocl->symbols->dt_clReleaseContext)(cl->dev[i].context);
-      if(cl->use_events)
-      {
-        dt_opencl_events_reset(i);
-        free(cl->dev[i].eventlist);
-        free(cl->dev[i].eventtags);
-      }
-      free((void *)(cl->dev[i].vendor));
-      free((void *)(cl->dev[i].name));
-      free((void *)(cl->dev[i].cname));
-      free((void *)(cl->dev[i].options));
-    }
+    for(int i = 0; cl->dev && i < cl->num_devs; i++) dt_opencl_cleanup_device(cl, i);
   }
 
-  free(all_num_devices);
-  free(all_platforms);
+  dt_free(all_num_devices);
+  dt_free(all_platforms);
+  dt_free(platform_name);
+  dt_free(platform_vendor);
 
   if(locale)
   {
     setlocale(LC_ALL, locale);
-    free(locale);
+    dt_free(locale);
   }
+
   return;
+}
+
+void dt_opencl_cleanup_device(dt_opencl_t *cl, int i)
+{
+  dt_pthread_mutex_destroy(&cl->dev[i].lock);
+  for(int k = 0; k < DT_OPENCL_MAX_KERNELS; k++)
+    if(cl->dev[i].kernel_used[k]) (cl->dlocl->symbols->dt_clReleaseKernel)(cl->dev[i].kernel[k]);
+  for(int k = 0; k < DT_OPENCL_MAX_PROGRAMS; k++)
+    if(cl->dev[i].program_used[k]) (cl->dlocl->symbols->dt_clReleaseProgram)(cl->dev[i].program[k]);
+  (cl->dlocl->symbols->dt_clReleaseCommandQueue)(cl->dev[i].cmd_queue);
+  (cl->dlocl->symbols->dt_clReleaseContext)(cl->dev[i].context);
+
+  if(cl->print_statistics && (darktable.unmuted & DT_DEBUG_MEMORY))
+  {
+    dt_print_nts(DT_DEBUG_OPENCL, " [opencl_summary_statistics] device '%s' (%d): peak memory usage %zu bytes (%.1f MB)\n",
+                cl->dev[i].name, i, cl->dev[i].peak_memory, (float)cl->dev[i].peak_memory/(1024*1024));
+  }
+
+  if(cl->print_statistics && cl->dev[i].use_events)
+  {
+    if(cl->dev[i].totalevents)
+    {
+      dt_print_nts(DT_DEBUG_OPENCL, " [opencl_summary_statistics] device '%s' (%d): %d out of %d events were "
+                                "successful and %d events lost. max event=%d%s\n",
+        cl->dev[i].name, i, cl->dev[i].totalsuccess, cl->dev[i].totalevents, cl->dev[i].totallost,
+        cl->dev[i].maxeventslot, (cl->dev[i].maxeventslot > 1024) ? "\n *** Warning, slots > 1024" : "");
+    }
+    else
+    {
+      dt_print_nts(DT_DEBUG_OPENCL, " [opencl_summary_statistics] device '%s' (%d): NOT utilized\n",
+                cl->dev[i].name, i);
+    }
+  }
+
+  if(cl->dev[i].use_events)
+  {
+    dt_opencl_events_reset(i);
+
+    dt_free(cl->dev[i].eventlist);
+    dt_free(cl->dev[i].eventtags);
+  }
+
+  dt_free(cl->dev[i].vendor);
+  dt_free(cl->dev[i].name);
+  dt_free(cl->dev[i].cname);
+  dt_free(cl->dev[i].options);
+  dt_free(cl->dev[i].options_md5);
 }
 
 void dt_opencl_cleanup(dt_opencl_t *cl)
@@ -859,64 +1120,22 @@ void dt_opencl_cleanup(dt_opencl_t *cl)
     dt_guided_filter_free_cl_global(cl->guided_filter);
 
     for(int i = 0; i < cl->num_devs; i++)
-    {
-      dt_pthread_mutex_destroy(&cl->dev[i].lock);
-      for(int k = 0; k < DT_OPENCL_MAX_KERNELS; k++)
-        if(cl->dev[i].kernel_used[k]) (cl->dlocl->symbols->dt_clReleaseKernel)(cl->dev[i].kernel[k]);
-      for(int k = 0; k < DT_OPENCL_MAX_PROGRAMS; k++)
-        if(cl->dev[i].program_used[k]) (cl->dlocl->symbols->dt_clReleaseProgram)(cl->dev[i].program[k]);
-      (cl->dlocl->symbols->dt_clReleaseCommandQueue)(cl->dev[i].cmd_queue);
-      (cl->dlocl->symbols->dt_clReleaseContext)(cl->dev[i].context);
+      dt_opencl_cleanup_device(cl, i);
 
-      if(cl->print_statistics && (darktable.unmuted & DT_DEBUG_MEMORY))
-      {
-        dt_print(DT_DEBUG_OPENCL, "[opencl_summary_statistics] device '%s' (%d): peak memory usage %zu bytes (%.1f MB)\n",
-                   cl->dev[i].name, i, cl->dev[i].peak_memory, (float)cl->dev[i].peak_memory/(1024*1024));
-      }
-
-      if(cl->print_statistics && cl->use_events)
-      {
-        if(cl->dev[i].totalevents)
-        {
-          dt_print(DT_DEBUG_OPENCL, "[opencl_summary_statistics] device '%s' (%d): %d out of %d events were "
-                                    "successful and %d events lost\n",
-                   cl->dev[i].name, i, cl->dev[i].totalsuccess, cl->dev[i].totalevents, cl->dev[i].totallost);
-        }
-        else
-        {
-          dt_print(DT_DEBUG_OPENCL, "[opencl_summary_statistics] device '%s' (%d): NOT utilized\n",
-                   cl->dev[i].name, i);
-        }
-      }
-
-      if(cl->use_events)
-      {
-        dt_opencl_events_reset(i);
-
-        free(cl->dev[i].eventlist);
-        free(cl->dev[i].eventtags);
-      }
-
-      free((void *)(cl->dev[i].vendor));
-      free((void *)(cl->dev[i].name));
-      free((void *)(cl->dev[i].cname));
-      free((void *)(cl->dev[i].options));
-    }
-    free(cl->dev_priority_image);
-    free(cl->dev_priority_preview);
-    free(cl->dev_priority_preview2);
-    free(cl->dev_priority_export);
-    free(cl->dev_priority_thumbnail);
+    dt_free(cl->dev_priority_image);
+    dt_free(cl->dev_priority_preview);
+    dt_free(cl->dev_priority_export);
+    dt_free(cl->dev_priority_thumbnail);
   }
 
   if(cl->dlocl)
   {
-    free(cl->dlocl->symbols);
-    g_free(cl->dlocl->library);
-    free(cl->dlocl);
+    dt_free(cl->dlocl->symbols);
+    dt_free(cl->dlocl->library);
+    dt_free(cl->dlocl);
   }
 
-  free(cl->dev);
+  dt_free(cl->dev);
   dt_pthread_mutex_destroy(&cl->lock);
 }
 
@@ -926,13 +1145,13 @@ static const char *dt_opencl_get_vendor_by_id(unsigned int id)
 
   switch(id)
   {
-    case 4098:
+    case DT_OPENCL_VENDOR_AMD:
       vendor = "AMD";
       break;
-    case 4318:
+    case DT_OPENCL_VENDOR_NVIDIA:
       vendor = "NVIDIA";
       break;
-    case 0x8086u:
+    case DT_OPENCL_VENDOR_INTEL:
       vendor = "INTEL";
       break;
     default:
@@ -942,174 +1161,10 @@ static const char *dt_opencl_get_vendor_by_id(unsigned int id)
   return vendor;
 }
 
-#define TEA_ROUNDS 8
-static void encrypt_tea(unsigned int *arg)
-{
-  const unsigned int key[] = { 0xa341316c, 0xc8013ea4, 0xad90777d, 0x7e95761e };
-  unsigned int v0 = arg[0], v1 = arg[1];
-  unsigned int sum = 0;
-  unsigned int delta = 0x9e3779b9;
-  for(int i = 0; i < TEA_ROUNDS; i++)
-  {
-    sum += delta;
-    v0 += ((v1 << 4) + key[0]) ^ (v1 + sum) ^ ((v1 >> 5) + key[1]);
-    v1 += ((v0 << 4) + key[2]) ^ (v0 + sum) ^ ((v0 >> 5) + key[3]);
-  }
-  arg[0] = v0;
-  arg[1] = v1;
-}
-
-static float tpdf(unsigned int urandom)
-{
-  float frandom = (float)urandom / 0xFFFFFFFFu;
-
-  return (frandom < 0.5f ? (sqrtf(2.0f * frandom) - 1.0f) : (1.0f - sqrtf(2.0f * (1.0f - frandom))));
-}
-
-static float dt_opencl_benchmark_gpu(const int devid, const size_t width, const size_t height, const int count, const float sigma)
-{
-  const int bpp = 4 * sizeof(float);
-  cl_int err = 666;
-  cl_mem dev_mem = NULL;
-  float *buf = NULL;
-  dt_gaussian_cl_t *g = NULL;
-
-  const float Labmax[] = { INFINITY, INFINITY, INFINITY, INFINITY };
-  const float Labmin[] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
-
-  unsigned int *const tea_states = calloc(2 * dt_get_num_threads(), sizeof(unsigned int));
-
-  buf = dt_alloc_align(64, width * height * bpp);
-  if(buf == NULL) goto error;
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(height, tea_states, width) \
-  shared(buf)
-#endif
-  for(size_t j = 0; j < height; j++)
-  {
-    unsigned int *tea_state = tea_states + 2 * dt_get_thread_num();
-    tea_state[0] = j + dt_get_thread_num();
-    size_t index = j * 4 * width;
-    for(int i = 0; i < 4 * width; i++)
-    {
-      encrypt_tea(tea_state);
-      buf[index + i] = 100.0f * tpdf(tea_state[0]);
-    }
-  }
-
-  // start timer
-  double start = dt_get_wtime();
-
-  // allocate dev_mem buffer
-  dev_mem = dt_opencl_alloc_device_use_host_pointer(devid, width, height, bpp, width*bpp, buf);
-  if(dev_mem == NULL) goto error;
-
-  // prepare gaussian filter
-  g = dt_gaussian_init_cl(devid, width, height, 4, Labmax, Labmin, sigma, 0);
-  if(!g) goto error;
-
-  // gaussian blur
-  for(int n = 0; n < count; n++)
-  {
-    err = dt_gaussian_blur_cl(g, dev_mem, dev_mem);
-    if(err != CL_SUCCESS) goto error;
-  }
-
-  // cleanup gaussian filter
-  dt_gaussian_free_cl(g);
-  g = NULL;
-
-  // copy dev_mem -> buf
-  err = dt_opencl_copy_device_to_host(devid, buf, dev_mem, width, height, bpp);
-  if(err != CL_SUCCESS) goto error;
-
-  // free dev_mem
-  dt_opencl_release_mem_object(dev_mem);
-
-  // end timer
-  double end = dt_get_wtime();
-
-  dt_free_align(buf);
-  free(tea_states);
-  return (end - start);
-
-error:
-  dt_gaussian_free_cl(g);
-  dt_free_align(buf);
-  free(tea_states);
-  dt_opencl_release_mem_object(dev_mem);
-  return INFINITY;
-}
-
-static float dt_opencl_benchmark_cpu(const size_t width, const size_t height, const int count, const float sigma)
-{
-  const int bpp = 4 * sizeof(float);
-  float *buf = NULL;
-  dt_gaussian_t *g = NULL;
-
-  const float Labmax[] = { INFINITY, INFINITY, INFINITY, INFINITY };
-  const float Labmin[] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
-
-  unsigned int *const tea_states = calloc(2 * dt_get_num_threads(), sizeof(unsigned int));
-
-  buf = dt_alloc_align(64, width * height * bpp);
-  if(buf == NULL) goto error;
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(height, width, tea_states) \
-  shared(buf)
-#endif
-  for(size_t j = 0; j < height; j++)
-  {
-    unsigned int *tea_state = tea_states + 2 * dt_get_thread_num();
-    tea_state[0] = j + dt_get_thread_num();
-    size_t index = j * 4 * width;
-    for(int i = 0; i < 4 * width; i++)
-    {
-      encrypt_tea(tea_state);
-      buf[index + i] = 100.0f * tpdf(tea_state[0]);
-    }
-  }
-
-  // start timer
-  double start = dt_get_wtime();
-
-  // prepare gaussian filter
-  g = dt_gaussian_init(width, height, 4, Labmax, Labmin, sigma, 0);
-  if(!g) goto error;
-
-  // gaussian blur
-  for(int n = 0; n < count; n++)
-  {
-    dt_gaussian_blur(g, buf, buf);
-  }
-
-  // cleanup gaussian filter
-  dt_gaussian_free(g);
-  g = NULL;
-
-  // end timer
-  double end = dt_get_wtime();
-
-  dt_free_align(buf);
-  free(tea_states);
-  return (end - start);
-
-error:
-  dt_gaussian_free(g);
-  dt_free_align(buf);
-  free(tea_states);
-  return INFINITY;
-}
-
-
-int dt_opencl_finish(const int devid)
+gboolean dt_opencl_finish(const int devid)
 {
   dt_opencl_t *cl = darktable.opencl;
-  if(!cl->inited || devid < 0) return -1;
+  if(!cl->inited || devid < 0) return FALSE;
 
   cl_int err = (cl->dlocl->symbols->dt_clFinish)(cl->dev[devid].cmd_queue);
 
@@ -1168,11 +1223,11 @@ static int _device_by_cname(const char *name)
 
 static char *_ascii_str_canonical(const char *in, char *out, int maxlen)
 {
-  if(out == NULL)
+  if(IS_NULL_PTR(out))
   {
     maxlen = strlen(in) + 1;
     out = malloc(maxlen);
-    if(out == NULL) return NULL;
+    if(IS_NULL_PTR(out)) return NULL;
   }
 
   int len = 0;
@@ -1191,59 +1246,20 @@ static char *_ascii_str_canonical(const char *in, char *out, int maxlen)
   return out;
 }
 
-
-static char *_strsep(char **stringp, const char *delim)
-{
-  char *begin, *end;
-
-  begin = *stringp;
-  if(begin == NULL) return NULL;
-
-  if(delim[0] == '\0' || delim[1] == '\0')
-  {
-    char ch = delim[0];
-
-    if(ch == '\0')
-      end = NULL;
-    else
-    {
-      if(*begin == ch)
-        end = begin;
-      else if(*begin == '\0')
-        end = NULL;
-      else
-        end = strchr(begin + 1, ch);
-    }
-  }
-  else
-    end = strpbrk(begin, delim);
-
-  if(end)
-  {
-    *end++ = '\0';
-    *stringp = end;
-  }
-  else
-    *stringp = NULL;
-
-  return begin;
-}
-
-
 // parse a single token of priority string and store priorities in priority_list
 static void dt_opencl_priority_parse(dt_opencl_t *cl, char *configstr, int *priority_list, int *mandatory)
 {
   int devs = cl->num_devs;
   int count = 0;
-  int *full = malloc((size_t)(devs + 1) * sizeof(int));
+  int *full = malloc(sizeof(int) * (devs + 1));
   int mnd = 0;
 
   // NULL or empty configstring?
-  if(configstr == NULL || *configstr == '\0')
+  if(IS_NULL_PTR(configstr) || *configstr == '\0')
   {
     priority_list[0] = -1;
     *mandatory = 0;
-    free(full);
+    dt_free(full);
     return;
   }
 
@@ -1261,7 +1277,7 @@ static void dt_opencl_priority_parse(dt_opencl_t *cl, char *configstr, int *prio
   gchar **tokens = g_strsplit(configstr, ",", 0);
   gchar **tokens_ptr = tokens;
 
-  while(tokens != NULL && *tokens_ptr != NULL && count < devs + 1 && full[0] != -1)
+  while(!IS_NULL_PTR(tokens) && !IS_NULL_PTR(*tokens_ptr) && count < devs + 1 && full[0] != -1)
   {
     gchar *str = *tokens_ptr;
     int not = 0;
@@ -1322,61 +1338,33 @@ static void dt_opencl_priority_parse(dt_opencl_t *cl, char *configstr, int *prio
   // opencl use can only be mandatory if at least one opencl device is given
   *mandatory = (priority_list[0] != -1) ? mnd : 0;
 
-  free(full);
-}
-
-// parse a complete priority string
-static void dt_opencl_priorities_parse(dt_opencl_t *cl, const char *configstr)
-{
-  char tmp[2048];
-  int len = 0;
-
-  // first get rid of all invalid characters
-  while(*configstr != '\0' && len < sizeof(tmp) - 1)
-  {
-    int n = strcspn(configstr, "/!,*+0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ");
-    configstr += n;
-    if(n != 0) continue;
-    tmp[len] = *configstr;
-    len++;
-    configstr++;
-  }
-  tmp[len] = '\0';
-
-  char *str = tmp;
-
-  // now split config string into tokens, separated by '/' and parse them one after the other
-  char *prio = _strsep(&str, "/");
-  dt_opencl_priority_parse(cl, prio, cl->dev_priority_image, &cl->mandatory[0]);
-
-  prio = _strsep(&str, "/");
-  dt_opencl_priority_parse(cl, prio, cl->dev_priority_preview, &cl->mandatory[1]);
-
-  prio = _strsep(&str, "/");
-  dt_opencl_priority_parse(cl, prio, cl->dev_priority_export, &cl->mandatory[2]);
-
-  prio = _strsep(&str, "/");
-  dt_opencl_priority_parse(cl, prio, cl->dev_priority_thumbnail, &cl->mandatory[3]);
-
-  prio = _strsep(&str, "/");
-  dt_opencl_priority_parse(cl, prio, cl->dev_priority_preview2, &cl->mandatory[4]);
+  dt_free(full);
 }
 
 // set device priorities according to config string
-static void dt_opencl_update_priorities(const char *configstr)
+static void dt_opencl_update_priorities()
 {
   dt_opencl_t *cl = darktable.opencl;
-  dt_opencl_priorities_parse(cl, configstr);
+  if(!cl->inited) return;
 
-  dt_print(DT_DEBUG_OPENCL, "[opencl_priorities] these are your device priorities:\n");
-  dt_print(DT_DEBUG_OPENCL, "[opencl_priorities] \t\timage\tpreview\texport\tthumbnail\tpreview2\n");
+  // Priority parsing iterates over the list of available devices.
+  // If !cl->inited, that means we have no available device, so empty list.
+  // Exit early of face a segfault
+  dt_opencl_priority_parse(cl, dt_conf_get_string("opencl_devid_darkroom"), cl->dev_priority_image, &cl->mandatory[0]);
+  dt_opencl_priority_parse(cl, dt_conf_get_string("opencl_devid_preview"), cl->dev_priority_preview, &cl->mandatory[1]);
+  dt_opencl_priority_parse(cl, dt_conf_get_string("opencl_devid_export"), cl->dev_priority_export, &cl->mandatory[2]);
+  dt_opencl_priority_parse(cl, dt_conf_get_string("opencl_devid_thumbnail"), cl->dev_priority_thumbnail, &cl->mandatory[3]);
+
+  dt_print_nts(DT_DEBUG_OPENCL, "[dt_opencl_update_priorities] these are your device priorities:\n");
+  dt_print_nts(DT_DEBUG_OPENCL, "[dt_opencl_update_priorities] \tid |\t\tIMAGE\tPREVIEW\tEXPORT\tTHUMBS\n");
   for(int i = 0; i < cl->num_devs; i++)
-    dt_print(DT_DEBUG_OPENCL, "[opencl_priorities]\t\t%d\t%d\t%d\t%d\t%d\n", cl->dev_priority_image[i],
-             cl->dev_priority_preview[i], cl->dev_priority_export[i], cl->dev_priority_thumbnail[i], cl->dev_priority_preview2[i]);
-  dt_print(DT_DEBUG_OPENCL, "[opencl_priorities] show if opencl use is mandatory for a given pixelpipe:\n");
-  dt_print(DT_DEBUG_OPENCL, "[opencl_priorities] \t\timage\tpreview\texport\tthumbnail\tpreview2\n");
-  dt_print(DT_DEBUG_OPENCL, "[opencl_priorities]\t\t%d\t%d\t%d\t%d\t%d\n", cl->mandatory[0],
-             cl->mandatory[1], cl->mandatory[2], cl->mandatory[3], cl->mandatory[4]);
+    dt_print_nts(DT_DEBUG_OPENCL, "[dt_opencl_update_priorities]\t%i |\t\t%d\t%d\t%d\t%d\n",
+                 i, cl->dev_priority_image[i],
+                 cl->dev_priority_preview[i], cl->dev_priority_export[i], cl->dev_priority_thumbnail[i]);
+  dt_print_nts(DT_DEBUG_OPENCL, "[dt_opencl_update_priorities] show if opencl use is mandatory for a given pixelpipe:\n");
+  dt_print_nts(DT_DEBUG_OPENCL, "[dt_opencl_update_priorities] \t\tIMAGE\tPREVIEW\tEXPORT\tTHUMBS\n");
+  dt_print_nts(DT_DEBUG_OPENCL, "[dt_opencl_update_priorities]\t\t%s\t%s\t%s\t%s\n", cl->mandatory[0] ? "yes" : "no",
+             cl->mandatory[1] ? "yes" : "no", cl->mandatory[2] ? "yes" : "no", cl->mandatory[3] ? "yes" : "no");
 }
 
 int dt_opencl_lock_device(const int pipetype)
@@ -1409,13 +1397,8 @@ int dt_opencl_lock_device(const int pipetype)
       memcpy(priority, cl->dev_priority_thumbnail, prio_size);
       mandatory = cl->mandatory[3];
       break;
-    case DT_DEV_PIXELPIPE_PREVIEW2:
-      memcpy(priority, cl->dev_priority_preview2, prio_size);
-      mandatory = cl->mandatory[4];
-      break;
     default:
-      free(priority);
-      priority = NULL;
+      dt_free(priority);
       mandatory = 0;
   }
 
@@ -1436,7 +1419,7 @@ int dt_opencl_lock_device(const int pipetype)
         if(!dt_pthread_mutex_BAD_trylock(&cl->dev[*prio].lock))
         {
           int devid = *prio;
-          free(priority);
+          dt_free(priority);
           return devid;
         }
         prio++;
@@ -1444,12 +1427,13 @@ int dt_opencl_lock_device(const int pipetype)
 
       if(!mandatory)
       {
-        free(priority);
+        dt_free(priority);
         return -1;
       }
 
       dt_iop_nap(usec);
     }
+    dt_print(DT_DEBUG_OPENCL, "[opencl_lock_device] reached opencl_mandatory_timeout trying to lock mandatory device, fallback to CPU\n");
   }
   else
   {
@@ -1461,7 +1445,7 @@ int dt_opencl_lock_device(const int pipetype)
     }
   }
 
-  free(priority);
+  dt_free(priority);
 
   // no free GPU :(
   // use CPU processing, if no free device:
@@ -1479,7 +1463,7 @@ void dt_opencl_unlock_device(const int dev)
 static FILE *fopen_stat(const char *filename, struct stat *st)
 {
   FILE *f = g_fopen(filename, "rb");
-  if(!f)
+  if(IS_NULL_PTR(f))
   {
     dt_print(DT_DEBUG_OPENCL, "[opencl_fopen_stat] could not open file `%s'!\n", filename);
     return NULL;
@@ -1496,9 +1480,9 @@ static FILE *fopen_stat(const char *filename, struct stat *st)
 
 void dt_opencl_md5sum(const char **files, char **md5sums)
 {
-  char dtpath[PATH_MAX] = { 0 };
+  char kerneldir[PATH_MAX] = { 0 };
   char filename[PATH_MAX] = { 0 };
-  dt_loc_get_datadir(dtpath, sizeof(dtpath));
+  dt_loc_get_kerneldir(kerneldir, sizeof(kerneldir));
 
   for(int n = 0; n < DT_OPENCL_MAX_INCLUDES; n++, files++, md5sums++)
   {
@@ -1508,12 +1492,12 @@ void dt_opencl_md5sum(const char **files, char **md5sums)
       continue;
     }
 
-    snprintf(filename, sizeof(filename), "%s" G_DIR_SEPARATOR_S "kernels" G_DIR_SEPARATOR_S "%s", dtpath, *files);
+    snprintf(filename, sizeof(filename), "%s" G_DIR_SEPARATOR_S "%s", kerneldir, *files);
 
     struct stat filestat;
     FILE *f = fopen_stat(filename, &filestat);
 
-    if(!f)
+    if(IS_NULL_PTR(f))
     {
       dt_print(DT_DEBUG_OPENCL, "[opencl_md5sums] could not open file `%s'!\n", filename);
       *md5sums = NULL;
@@ -1523,7 +1507,7 @@ void dt_opencl_md5sum(const char **files, char **md5sums)
     size_t filesize = filestat.st_size;
     char *file = (char *)malloc(filesize);
 
-    if(!file)
+    if(IS_NULL_PTR(file))
     {
       dt_print(DT_DEBUG_OPENCL, "[opencl_md5sums] could not allocate buffer for file `%s'!\n", filename);
       *md5sums = NULL;
@@ -1536,7 +1520,7 @@ void dt_opencl_md5sum(const char **files, char **md5sums)
 
     if(rd != filesize)
     {
-      free(file);
+      dt_free(file);
       dt_print(DT_DEBUG_OPENCL, "[opencl_md5sums] could not read all of file `%s'!\n", filename);
       *md5sums = NULL;
       continue;
@@ -1544,10 +1528,9 @@ void dt_opencl_md5sum(const char **files, char **md5sums)
 
     *md5sums = g_compute_checksum_for_data(G_CHECKSUM_MD5, (guchar *)file, filesize);
 
-    free(file);
+    dt_free(file);
   }
 }
-
 
 int dt_opencl_load_program(const int dev, const int prog, const char *filename, const char *binname,
                            const char *cachedir, char *md5sum, char **includemd5, int *loaded_cached)
@@ -1574,7 +1557,7 @@ int dt_opencl_load_program(const int dev, const int prog, const char *filename, 
   }
 
   FILE *f = fopen_stat(filename, &filestat);
-  if(!f) return 0;
+  if(IS_NULL_PTR(f)) return 0;
 
   size_t filesize = filestat.st_size;
   char *file = (char *)malloc(filesize + 2048);
@@ -1582,7 +1565,7 @@ int dt_opencl_load_program(const int dev, const int prog, const char *filename, 
   fclose(f);
   if(rd != filesize)
   {
-    free(file);
+    dt_free(file);
     dt_print(DT_DEBUG_OPENCL, "[opencl_load_source] could not read all of file `%s'!\n", filename);
     return 0;
   }
@@ -1601,20 +1584,21 @@ int dt_opencl_load_program(const int dev, const int prog, const char *filename, 
   (cl->dlocl->symbols->dt_clGetPlatformInfo)(platform, CL_PLATFORM_VERSION, end - start, start, &len);
   start += len;
 
-  len = snprintf(start, end - start, "%s", cl->dev[dev].options);
+  const char *options_md5 = cl->dev[dev].options_md5 ? cl->dev[dev].options_md5 : cl->dev[dev].options;
+  len = g_strlcpy(start, options_md5, end - start);
   start += len;
 
   /* make sure that the md5sums of all the includes are applied as well */
   for(int n = 0; n < DT_OPENCL_MAX_INCLUDES; n++)
   {
     if(!includemd5[n]) continue;
-    len = snprintf(start, end - start, "%s", includemd5[n]);
+    len = g_strlcpy(start, includemd5[n], end - start);
     start += len;
   }
 
   char *source_md5 = g_compute_checksum_for_data(G_CHECKSUM_MD5, (guchar *)file, start - file);
-  strncpy(md5sum, source_md5, 33);
-  g_free(source_md5);
+  g_strlcpy(md5sum, source_md5, 33);
+  dt_free(source_md5);
 
   file[filesize] = '\0';
 
@@ -1651,7 +1635,7 @@ int dt_opencl_load_program(const int dev, const int prog, const char *filename, 
         rd = fread(cached_content, sizeof(char), cached_filesize, cached);
         if(rd != cached_filesize)
         {
-          dt_print(DT_DEBUG_OPENCL, "[opencl_load_program] could not read all of file `%s'!\n", binname);
+          dt_print(DT_DEBUG_OPENCL, "[opencl_load_program] could not read all of file '%s' MD5: %s!\n", binname, md5sum);
         }
         else
         {
@@ -1661,8 +1645,8 @@ int dt_opencl_load_program(const int dev, const int prog, const char *filename, 
           if(err != CL_SUCCESS)
           {
             dt_print(DT_DEBUG_OPENCL,
-                     "[opencl_load_program] could not load cached binary program from file `%s'! (%d)\n",
-                     binname, err);
+                     "[opencl_load_program] could not load cached binary program from file '%s' MD5: '%s'! (%i)\n",
+                     binname, md5sum, err);
           }
           else
           {
@@ -1670,7 +1654,7 @@ int dt_opencl_load_program(const int dev, const int prog, const char *filename, 
             *loaded_cached = 1;
           }
         }
-        free(cached_content);
+        dt_free(cached_content);
       }
     }
     fclose(cached);
@@ -1681,6 +1665,7 @@ int dt_opencl_load_program(const int dev, const int prog, const char *filename, 
   {
     // if loading cached was unsuccessful for whatever reason,
     // try to remove cached binary & link
+#if !defined(_WIN32)
     if(linkedfile_len > 0)
     {
       char link_dest[PATH_MAX] = { 0 };
@@ -1688,16 +1673,20 @@ int dt_opencl_load_program(const int dev, const int prog, const char *filename, 
       g_unlink(link_dest);
     }
     g_unlink(binname);
+#else
+    // delete the file which contains the MD5 name
+    g_unlink(dup);
+#endif //!defined(_WIN32)
 
     dt_print(DT_DEBUG_OPENCL,
              "[opencl_load_program] could not load cached binary program, trying to compile source\n");
 
     cl->dev[dev].program[prog] = (cl->dlocl->symbols->dt_clCreateProgramWithSource)(
         cl->dev[dev].context, 1, (const char **)&file, &filesize, &err);
-    free(file);
-    if(err != CL_SUCCESS)
+    dt_free(file);
+    if((err != CL_SUCCESS) || (cl->dev[dev].program[prog] == NULL))
     {
-      dt_print(DT_DEBUG_OPENCL, "[opencl_load_source] could not create program from file `%s'! (%d)\n",
+      dt_print(DT_DEBUG_OPENCL, "[opencl_load_source] could not create program from file `%s'! (%i)\n",
                filename, err);
       return 0;
     }
@@ -1708,11 +1697,11 @@ int dt_opencl_load_program(const int dev, const int prog, const char *filename, 
   }
   else
   {
-    free(file);
-    dt_print(DT_DEBUG_OPENCL, "[opencl_load_program] loaded cached binary program from file `%s'\n", binname);
+    dt_free(file);
+    dt_vprint(DT_DEBUG_OPENCL, "[opencl_load_program] loaded cached binary program from file '%s' MD5: '%s' \n", binname, md5sum);
   }
 
-  dt_print(DT_DEBUG_OPENCL, "[opencl_load_program] successfully loaded program from `%s'\n", filename);
+  dt_vprint(DT_DEBUG_OPENCL, "[opencl_load_program] successfully loaded program from '%s' MD5: '%s'\n", filename, md5sum);
 
   return 1;
 }
@@ -1723,18 +1712,17 @@ int dt_opencl_build_program(const int dev, const int prog, const char *binname, 
   if(prog < 0 || prog >= DT_OPENCL_MAX_PROGRAMS) return -1;
   dt_opencl_t *cl = darktable.opencl;
   cl_program program = cl->dev[dev].program[prog];
-  cl_int err;
-  err = (cl->dlocl->symbols->dt_clBuildProgram)(program, 1, &(cl->dev[dev].devid), cl->dev[dev].options, 0, 0);
+  cl_int err = (cl->dlocl->symbols->dt_clBuildProgram)(program, 1, &(cl->dev[dev].devid), cl->dev[dev].options, 0, 0);
 
   if(err != CL_SUCCESS)
-    dt_print(DT_DEBUG_OPENCL, "[opencl_build_program] could not build program: %d\n", err);
+    dt_print(DT_DEBUG_OPENCL, "[opencl_build_program] could not build program: %i\n", err);
   else
-    dt_print(DT_DEBUG_OPENCL, "[opencl_build_program] successfully built program\n");
+    dt_vprint(DT_DEBUG_OPENCL, "[opencl_build_program] successfully built program\n");
 
   cl_build_status build_status;
   (cl->dlocl->symbols->dt_clGetProgramBuildInfo)(program, cl->dev[dev].devid, CL_PROGRAM_BUILD_STATUS,
                                                  sizeof(cl_build_status), &build_status, NULL);
-  dt_print(DT_DEBUG_OPENCL, "[opencl_build_program] BUILD STATUS: %d\n", build_status);
+  dt_vprint(DT_DEBUG_OPENCL, "[opencl_build_program] BUILD STATUS: %d\n", build_status);
 
   char *build_log;
   size_t ret_val_size;
@@ -1750,10 +1738,10 @@ int dt_opencl_build_program(const int dev, const int prog, const char *binname, 
 
       build_log[ret_val_size] = '\0';
 
-      dt_print(DT_DEBUG_OPENCL, "BUILD LOG:\n");
-      dt_print(DT_DEBUG_OPENCL, "%s\n", build_log);
+      dt_vprint(DT_DEBUG_OPENCL, "BUILD LOG:\n");
+      dt_vprint(DT_DEBUG_OPENCL, "%s\n", build_log);
 
-      free(build_log);
+      dt_free(build_log);
     }
   }
 
@@ -1763,45 +1751,45 @@ int dt_opencl_build_program(const int dev, const int prog, const char *binname, 
   {
     if(!loaded_cached)
     {
-      dt_print(DT_DEBUG_OPENCL, "[opencl_build_program] saving binary\n");
+      dt_vprint(DT_DEBUG_OPENCL, "[opencl_build_program] saving binary\n");
 
       cl_uint numdev = 0;
       err = (cl->dlocl->symbols->dt_clGetProgramInfo)(program, CL_PROGRAM_NUM_DEVICES, sizeof(cl_uint),
                                                       &numdev, NULL);
       if(err != CL_SUCCESS)
       {
-        dt_print(DT_DEBUG_OPENCL, "[opencl_build_program] CL_PROGRAM_NUM_DEVICES failed: %d\n", err);
+        dt_print(DT_DEBUG_OPENCL, "[opencl_build_program] CL_PROGRAM_NUM_DEVICES failed: %i\n", err);
         return CL_SUCCESS;
       }
 
-      cl_device_id *devices = malloc(numdev * sizeof(cl_device_id));
+      cl_device_id *devices = malloc(sizeof(cl_device_id) * numdev);
       err = (cl->dlocl->symbols->dt_clGetProgramInfo)(program, CL_PROGRAM_DEVICES,
                                                       sizeof(cl_device_id) * numdev, devices, NULL);
       if(err != CL_SUCCESS)
       {
-        dt_print(DT_DEBUG_OPENCL, "[opencl_build_program] CL_PROGRAM_DEVICES failed: %d\n", err);
-        free(devices);
+        dt_print(DT_DEBUG_OPENCL, "[opencl_build_program] CL_PROGRAM_DEVICES failed: %i\n", err);
+        dt_free(devices);
         return CL_SUCCESS;
       }
 
-      size_t *binary_sizes = malloc(numdev * sizeof(size_t));
+      size_t *binary_sizes = malloc(sizeof(size_t) * numdev);
       err = (cl->dlocl->symbols->dt_clGetProgramInfo)(program, CL_PROGRAM_BINARY_SIZES,
                                                       sizeof(size_t) * numdev, binary_sizes, NULL);
       if(err != CL_SUCCESS)
       {
-        dt_print(DT_DEBUG_OPENCL, "[opencl_build_program] CL_PROGRAM_BINARY_SIZES failed: %d\n", err);
-        free(binary_sizes);
-        free(devices);
+        dt_print(DT_DEBUG_OPENCL, "[opencl_build_program] CL_PROGRAM_BINARY_SIZES failed: %i\n", err);
+        dt_free(binary_sizes);
+        dt_free(devices);
         return CL_SUCCESS;
       }
 
-      unsigned char **binaries = malloc(numdev * sizeof(unsigned char *));
+      unsigned char **binaries = malloc(sizeof(unsigned char *) * numdev);
       for(int i = 0; i < numdev; i++) binaries[i] = (unsigned char *)malloc(binary_sizes[i]);
       err = (cl->dlocl->symbols->dt_clGetProgramInfo)(program, CL_PROGRAM_BINARIES,
                                                       sizeof(unsigned char *) * numdev, binaries, NULL);
       if(err != CL_SUCCESS)
       {
-        dt_print(DT_DEBUG_OPENCL, "[opencl_build_program] CL_PROGRAM_BINARIES failed: %d\n", err);
+        dt_print(DT_DEBUG_OPENCL, "[opencl_build_program] CL_PROGRAM_BINARIES failed: %i\n", err);
         goto ret;
       }
 
@@ -1811,8 +1799,8 @@ int dt_opencl_build_program(const int dev, const int prog, const char *binname, 
           // save opencl compiled binary as md5sum-named file
           char link_dest[PATH_MAX] = { 0 };
           snprintf(link_dest, sizeof(link_dest), "%s" G_DIR_SEPARATOR_S "%s", cachedir, md5sum);
-          FILE *f = g_fopen(link_dest, "w");
-          if(!f) goto ret;
+          FILE *f = g_fopen(link_dest, "wb");
+          if(IS_NULL_PTR(f)) goto ret;
           size_t bytes_written = fwrite(binaries[i], sizeof(char), binary_sizes[i], f);
           if(bytes_written != binary_sizes[i]) goto ret;
           fclose(f);
@@ -1837,10 +1825,10 @@ int dt_opencl_build_program(const int dev, const int prog, const char *binname, 
         }
 
     ret:
-      for(int i = 0; i < numdev; i++) free(binaries[i]);
-      free(binaries);
-      free(binary_sizes);
-      free(devices);
+      for(int i = 0; i < numdev; i++) dt_free(binaries[i]);
+      dt_free(binaries);
+      dt_free(binary_sizes);
+      dt_free(devices);
     }
     return CL_SUCCESS;
   }
@@ -1864,7 +1852,7 @@ int dt_opencl_create_kernel(const int prog, const char *name)
             = (cl->dlocl->symbols->dt_clCreateKernel)(cl->dev[dev].program[prog], name, &err);
         if(err != CL_SUCCESS)
         {
-          dt_print(DT_DEBUG_OPENCL, "[opencl_create_kernel] could not create kernel `%s'! (%d)\n", name, err);
+          dt_print(DT_DEBUG_OPENCL, "[opencl_create_kernel] could not create kernel `%s'! (%i)\n", name, err);
           cl->dev[dev].kernel_used[k] = 0;
           goto error;
         }
@@ -1873,7 +1861,7 @@ int dt_opencl_create_kernel(const int prog, const char *name)
       }
     if(k < DT_OPENCL_MAX_KERNELS)
     {
-      dt_print(DT_DEBUG_OPENCL, "[opencl_create_kernel] successfully loaded kernel `%s' (%d) for device %d\n",
+      dt_vprint(DT_DEBUG_OPENCL, "[opencl_create_kernel] successfully loaded kernel `%s' (%d) for device %d\n",
                name, k, dev);
     }
     else
@@ -1917,9 +1905,7 @@ int dt_opencl_get_work_group_limits(const int dev, size_t *sizes, size_t *workgr
   dt_opencl_t *cl = darktable.opencl;
   if(!cl->inited || dev < 0) return -1;
   cl_ulong lmemsize;
-  cl_int err;
-
-  err = (cl->dlocl->symbols->dt_clGetDeviceInfo)(cl->dev[dev].devid, CL_DEVICE_LOCAL_MEM_SIZE,
+  cl_int err = (cl->dlocl->symbols->dt_clGetDeviceInfo)(cl->dev[dev].devid, CL_DEVICE_LOCAL_MEM_SIZE,
                                                  sizeof(cl_ulong), &lmemsize, NULL);
   if(err != CL_SUCCESS) return err;
 
@@ -1966,15 +1952,18 @@ int dt_opencl_enqueue_kernel_2d_with_local(const int dev, const int kernel, cons
   dt_opencl_t *cl = darktable.opencl;
   if(!cl->inited || dev < 0) return -1;
   if(kernel < 0 || kernel >= DT_OPENCL_MAX_KERNELS) return -1;
-  int err;
+
   char buf[256];
   buf[0] = '\0';
-  (cl->dlocl->symbols->dt_clGetKernelInfo)(cl->dev[dev].kernel[kernel], CL_KERNEL_FUNCTION_NAME, 256, buf,
-                                           NULL);
+  if(darktable.unmuted & DT_DEBUG_OPENCL)
+    (cl->dlocl->symbols->dt_clGetKernelInfo)(cl->dev[dev].kernel[kernel], CL_KERNEL_FUNCTION_NAME, 256, buf, NULL);
   cl_event *eventp = dt_opencl_events_get_slot(dev, buf);
-  err = (cl->dlocl->symbols->dt_clEnqueueNDRangeKernel)(cl->dev[dev].cmd_queue, cl->dev[dev].kernel[kernel],
+  cl_int err = (cl->dlocl->symbols->dt_clEnqueueNDRangeKernel)(cl->dev[dev].cmd_queue, cl->dev[dev].kernel[kernel],
                                                         2, NULL, sizes, local, 0, NULL, eventp);
-  // if (err == CL_SUCCESS) err = dt_opencl_finish(dev);
+
+  if(err != CL_SUCCESS)
+    dt_print(DT_DEBUG_OPENCL, "[dt_opencl_enqueue_kernel_2d_with_local] kernel %i (%s) on device %d: %i\n", kernel, buf, dev, err);
+
   return err;
 }
 
@@ -2027,7 +2016,7 @@ int dt_opencl_read_host_from_device_raw(const int devid, void *host, void *devic
   cl_event *eventp = dt_opencl_events_get_slot(devid, "[Read Image (from device to host)]");
 
   return (darktable.opencl->dlocl->symbols->dt_clEnqueueReadImage)(darktable.opencl->dev[devid].cmd_queue,
-                                                                   device, blocking, origin, region, rowpitch,
+                                                                   device, blocking ? CL_TRUE : CL_FALSE, origin, region, rowpitch,
                                                                    0, host, 0, NULL, eventp);
 }
 
@@ -2072,7 +2061,7 @@ int dt_opencl_write_host_to_device_raw(const int devid, void *host, void *device
   cl_event *eventp = dt_opencl_events_get_slot(devid, "[Write Image (from host to device)]");
 
   return (darktable.opencl->dlocl->symbols->dt_clEnqueueWriteImage)(darktable.opencl->dev[devid].cmd_queue,
-                                                                    device, blocking, origin, region,
+                                                                    device, blocking ? CL_TRUE : CL_FALSE, origin, region,
                                                                     rowpitch, 0, host, 0, NULL, eventp);
 }
 
@@ -2080,11 +2069,10 @@ int dt_opencl_enqueue_copy_image(const int devid, cl_mem src, cl_mem dst, size_t
                                  size_t *region)
 {
   if(!darktable.opencl->inited || devid < 0) return -1;
-  cl_int err;
   cl_event *eventp = dt_opencl_events_get_slot(devid, "[Copy Image (on device)]");
-  err = (darktable.opencl->dlocl->symbols->dt_clEnqueueCopyImage)(
+  cl_int err = (darktable.opencl->dlocl->symbols->dt_clEnqueueCopyImage)(
       darktable.opencl->dev[devid].cmd_queue, src, dst, orig_src, orig_dst, region, 0, NULL, eventp);
-  if(err != CL_SUCCESS) dt_print(DT_DEBUG_OPENCL, "[opencl copy_image] could not copy image: %d\n", err);
+  if(err != CL_SUCCESS) dt_print(DT_DEBUG_OPENCL, "[opencl copy_image] could not copy image on device %d: %i\n", devid, err);
   return err;
 }
 
@@ -2092,12 +2080,11 @@ int dt_opencl_enqueue_copy_image_to_buffer(const int devid, cl_mem src_image, cl
                                            size_t *origin, size_t *region, size_t offset)
 {
   if(!darktable.opencl->inited) return -1;
-  cl_int err;
   cl_event *eventp = dt_opencl_events_get_slot(devid, "[Copy Image to Buffer (on device)]");
-  err = (darktable.opencl->dlocl->symbols->dt_clEnqueueCopyImageToBuffer)(
+  cl_int err = (darktable.opencl->dlocl->symbols->dt_clEnqueueCopyImageToBuffer)(
       darktable.opencl->dev[devid].cmd_queue, src_image, dst_buffer, origin, region, offset, 0, NULL, eventp);
   if(err != CL_SUCCESS)
-    dt_print(DT_DEBUG_OPENCL, "[opencl copy_image_to_buffer] could not copy image: %d\n", err);
+    dt_print(DT_DEBUG_OPENCL, "[opencl copy_image_to_buffer] could not copy image on device %d: %i\n", devid, err);
   return err;
 }
 
@@ -2105,12 +2092,11 @@ int dt_opencl_enqueue_copy_buffer_to_image(const int devid, cl_mem src_buffer, c
                                            size_t offset, size_t *origin, size_t *region)
 {
   if(!darktable.opencl->inited) return -1;
-  cl_int err;
   cl_event *eventp = dt_opencl_events_get_slot(devid, "[Copy Buffer to Image (on device)]");
-  err = (darktable.opencl->dlocl->symbols->dt_clEnqueueCopyBufferToImage)(
+  cl_int err = (darktable.opencl->dlocl->symbols->dt_clEnqueueCopyBufferToImage)(
       darktable.opencl->dev[devid].cmd_queue, src_buffer, dst_image, offset, origin, region, 0, NULL, eventp);
   if(err != CL_SUCCESS)
-    dt_print(DT_DEBUG_OPENCL, "[opencl copy_buffer_to_image] could not copy buffer: %d\n", err);
+    dt_print(DT_DEBUG_OPENCL, "[opencl copy_buffer_to_image] could not copy buffer on device %d: %i\n", devid, err);
   return err;
 }
 
@@ -2118,13 +2104,12 @@ int dt_opencl_enqueue_copy_buffer_to_buffer(const int devid, cl_mem src_buffer, 
                                             size_t srcoffset, size_t dstoffset, size_t size)
 {
   if(!darktable.opencl->inited) return -1;
-  cl_int err;
   cl_event *eventp = dt_opencl_events_get_slot(devid, "[Copy Buffer to Buffer (on device)]");
-  err = (darktable.opencl->dlocl->symbols->dt_clEnqueueCopyBuffer)(darktable.opencl->dev[devid].cmd_queue,
+  cl_int err = (darktable.opencl->dlocl->symbols->dt_clEnqueueCopyBuffer)(darktable.opencl->dev[devid].cmd_queue,
                                                                    src_buffer, dst_buffer, srcoffset,
                                                                    dstoffset, size, 0, NULL, eventp);
   if(err != CL_SUCCESS)
-    dt_print(DT_DEBUG_OPENCL, "[opencl copy_buffer_to_buffer] could not copy buffer: %d\n", err);
+    dt_print(DT_DEBUG_OPENCL, "[opencl copy_buffer_to_buffer] could not copy buffer on device %d: %i\n", devid, err);
   return err;
 }
 
@@ -2136,7 +2121,7 @@ int dt_opencl_read_buffer_from_device(const int devid, void *host, void *device,
   cl_event *eventp = dt_opencl_events_get_slot(devid, "[Read Buffer (from device to host)]");
 
   return (darktable.opencl->dlocl->symbols->dt_clEnqueueReadBuffer)(
-      darktable.opencl->dev[devid].cmd_queue, device, blocking, offset, size, host, 0, NULL, eventp);
+      darktable.opencl->dev[devid].cmd_queue, device, blocking ? CL_TRUE : CL_FALSE, offset, size, host, 0, NULL, eventp);
 }
 
 int dt_opencl_write_buffer_to_device(const int devid, void *host, void *device, const size_t offset,
@@ -2147,7 +2132,7 @@ int dt_opencl_write_buffer_to_device(const int devid, void *host, void *device, 
   cl_event *eventp = dt_opencl_events_get_slot(devid, "[Write Buffer (from host to device)]");
 
   return (darktable.opencl->dlocl->symbols->dt_clEnqueueWriteBuffer)(
-      darktable.opencl->dev[devid].cmd_queue, device, blocking, offset, size, host, 0, NULL, eventp);
+      darktable.opencl->dev[devid].cmd_queue, device, blocking ? CL_TRUE : CL_FALSE, offset, size, host, 0, NULL, eventp);
 }
 
 
@@ -2159,7 +2144,7 @@ void *dt_opencl_copy_host_to_device_constant(const int devid, const size_t size,
       darktable.opencl->dev[devid].context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, size, host, &err);
   if(err != CL_SUCCESS)
     dt_print(DT_DEBUG_OPENCL,
-             "[opencl copy_host_to_device_constant] could not alloc buffer on device %d: %d\n", devid, err);
+             "[opencl copy_host_to_device_constant] could not alloc buffer on device %d: %i\n", devid, err);
 
   dt_opencl_memory_statistics(devid, dev, OPENCL_MEMORY_ADD);
 
@@ -2194,7 +2179,7 @@ void *dt_opencl_copy_host_to_device_rowpitch(const int devid, void *host, const 
       rowpitch, host, &err);
   if(err != CL_SUCCESS)
     dt_print(DT_DEBUG_OPENCL,
-             "[opencl copy_host_to_device] could not alloc/copy img buffer on device %d: %d\n", devid, err);
+             "[opencl copy_host_to_device] could not alloc/copy img buffer on device %d: %i\n", devid, err);
 
   dt_opencl_memory_statistics(devid, dev, OPENCL_MEMORY_ADD);
 
@@ -2208,7 +2193,7 @@ void dt_opencl_release_mem_object(cl_mem mem)
 
   // the OpenCL specs are not absolutely clear if clReleaseMemObject(NULL) is a no-op. we take care of the
   // case in a centralized way at this place
-  if(mem == NULL) return;
+  if(IS_NULL_PTR(mem)) return;
 
   dt_opencl_memory_statistics(-1, mem, OPENCL_MEMORY_SUB);
 
@@ -2223,131 +2208,168 @@ void *dt_opencl_map_buffer(const int devid, cl_mem buffer, const int blocking, c
   void *ptr;
   cl_event *eventp = dt_opencl_events_get_slot(devid, "[Map Buffer]");
   ptr = (darktable.opencl->dlocl->symbols->dt_clEnqueueMapBuffer)(
-      darktable.opencl->dev[devid].cmd_queue, buffer, blocking, flags, offset, size, 0, NULL, eventp, &err);
-  if(err != CL_SUCCESS) dt_print(DT_DEBUG_OPENCL, "[opencl map buffer] could not map buffer: %d\n", err);
+      darktable.opencl->dev[devid].cmd_queue, buffer, blocking ? CL_TRUE : CL_FALSE, flags, offset, size, 0, NULL, eventp, &err);
+  if(err != CL_SUCCESS) dt_print(DT_DEBUG_OPENCL, "[opencl map buffer] could not map buffer on device %d: %i\n", devid, err);
   return ptr;
 }
+
+
+void *dt_opencl_map_image(const int devid, cl_mem buffer, const int blocking, const int flags, size_t width, size_t height, int bpp)
+{
+  if(!darktable.opencl->inited) return NULL;
+  cl_int err;
+  void *ptr;
+  cl_event *eventp = dt_opencl_events_get_slot(devid, "[Map Image 2D]");
+  size_t origin[3] = {0, 0, 0};
+  size_t region[3] = {width, height, 1};
+  size_t mapped_row_pitch;
+
+  ptr = (darktable.opencl->dlocl->symbols->dt_clEnqueueMapImage)(
+      darktable.opencl->dev[devid].cmd_queue, buffer, blocking ? CL_TRUE : CL_FALSE, flags, origin, region,
+      &mapped_row_pitch, NULL, 0, NULL, eventp, &err);
+
+  if(err != CL_SUCCESS)
+    dt_print(DT_DEBUG_OPENCL, "[opencl map buffer] could not map image on device %d: %i\n", devid, err);
+  return ptr;
+}
+
 
 int dt_opencl_unmap_mem_object(const int devid, cl_mem mem_object, void *mapped_ptr)
 {
   if(!darktable.opencl->inited) return -1;
-  cl_int err;
   cl_event *eventp = dt_opencl_events_get_slot(devid, "[Unmap Mem Object]");
-  err = (darktable.opencl->dlocl->symbols->dt_clEnqueueUnmapMemObject)(
+  cl_int err = (darktable.opencl->dlocl->symbols->dt_clEnqueueUnmapMemObject)(
       darktable.opencl->dev[devid].cmd_queue, mem_object, mapped_ptr, 0, NULL, eventp);
   if(err != CL_SUCCESS)
-    dt_print(DT_DEBUG_OPENCL, "[opencl unmap mem object] could not unmap mem object: %d\n", err);
+    dt_print(DT_DEBUG_OPENCL, "[opencl unmap mem object] could not unmap mem object on device %d: %i\n", devid, err);
   return err;
+}
+
+static inline void *_dt_opencl_alloc_image2d(const int devid, const int width, const int height,
+                                             const cl_mem_flags flags, const cl_image_format fmt, void *host,
+                                             const char *const context)
+{
+  if(!darktable.opencl->inited || devid < 0) return NULL;
+  cl_int err;
+  cl_mem dev = NULL;
+  for(int attempt = 0; attempt < 2; attempt++)
+  {
+    dev = (darktable.opencl->dlocl->symbols->dt_clCreateImage2D)(darktable.opencl->dev[devid].context, flags,
+                                                                  &fmt, width, height, 0, host, &err);
+    if(err == CL_SUCCESS) break;
+    if(attempt == 0 && (err == CL_MEM_OBJECT_ALLOCATION_FAILURE || err == CL_OUT_OF_RESOURCES))
+    {
+      dt_print(DT_DEBUG_OPENCL,
+               "[opencl %s] out of memory on device %d, flushing cached pinned buffers and retrying\n",
+               context, devid);
+      dt_dev_pixelpipe_cache_flush_clmem(darktable.pixelpipe_cache, devid, NULL);
+      continue;
+    }
+    break;
+  }
+
+  if(err != CL_SUCCESS)
+    dt_print(DT_DEBUG_OPENCL, "[opencl %s] could not alloc img buffer on device %d: %i\n", context, devid, err);
+
+  if(err == CL_SUCCESS) dt_opencl_memory_statistics(devid, dev, OPENCL_MEMORY_ADD);
+  return dev;
 }
 
 void *dt_opencl_alloc_device(const int devid, const int width, const int height, const int bpp)
 {
-  if(!darktable.opencl->inited || devid < 0) return NULL;
-  cl_int err;
+  const int effective_bpp = DT_OPENCL_BPP_DECODE(bpp);
+  const gboolean rgba8 = DT_OPENCL_BPP_IS_RGBA8(bpp);
   cl_image_format fmt;
-  // guess pixel format from bytes per pixel
-  if(bpp == 4 * sizeof(float))
+  // guess pixel format from bytes per pixel (+ optional format tag for ambiguous 4-byte formats)
+  if(rgba8 && effective_bpp == 4 * sizeof(uint8_t))
+    fmt = (cl_image_format){ CL_RGBA, CL_UNSIGNED_INT8 };
+  else if(effective_bpp == 4 * sizeof(float))
     fmt = (cl_image_format){ CL_RGBA, CL_FLOAT };
-  else if(bpp == sizeof(float))
+  else if(effective_bpp == sizeof(float))
     fmt = (cl_image_format){ CL_R, CL_FLOAT };
-  else if(bpp == sizeof(uint16_t))
+  else if(effective_bpp == sizeof(uint16_t))
     fmt = (cl_image_format){ CL_R, CL_UNSIGNED_INT16 };
+  else if(effective_bpp == sizeof(uint8_t))
+    fmt = (cl_image_format){ CL_R, CL_UNSIGNED_INT8 };
   else
     return NULL;
 
-  cl_mem dev = (darktable.opencl->dlocl->symbols->dt_clCreateImage2D)(
-      darktable.opencl->dev[devid].context, CL_MEM_READ_WRITE, &fmt, width, height, 0, NULL, &err);
-  if(err != CL_SUCCESS)
-    dt_print(DT_DEBUG_OPENCL, "[opencl alloc_device] could not alloc img buffer on device %d: %d\n", devid,
-             err);
-
-  dt_opencl_memory_statistics(devid, dev, OPENCL_MEMORY_ADD);
-
-  return dev;
+  return _dt_opencl_alloc_image2d(devid, width, height, CL_MEM_READ_WRITE, fmt, NULL, "alloc_device");
 }
-
 
 void *dt_opencl_alloc_device_use_host_pointer(const int devid, const int width, const int height,
-                                              const int bpp, const int rowpitch, void *host)
+                                              const int bpp, void *host, const int flags)
 {
-  if(!darktable.opencl->inited || devid < 0) return NULL;
-  cl_int err;
+  const int effective_bpp = DT_OPENCL_BPP_DECODE(bpp);
+  const gboolean rgba8 = DT_OPENCL_BPP_IS_RGBA8(bpp);
   cl_image_format fmt;
-  // guess pixel format from bytes per pixel
-  if(bpp == 4 * sizeof(float))
+  // guess pixel format from bytes per pixel (+ optional format tag for ambiguous 4-byte formats)
+  if(rgba8 && effective_bpp == 4 * sizeof(uint8_t))
+    fmt = (cl_image_format){ CL_RGBA, CL_UNSIGNED_INT8 };
+  else if(effective_bpp == 4 * sizeof(float))
     fmt = (cl_image_format){ CL_RGBA, CL_FLOAT };
-  else if(bpp == sizeof(float))
+  else if(effective_bpp == sizeof(float))
     fmt = (cl_image_format){ CL_R, CL_FLOAT };
-  else if(bpp == sizeof(uint16_t))
+  else if(effective_bpp == sizeof(uint16_t))
     fmt = (cl_image_format){ CL_R, CL_UNSIGNED_INT16 };
   else
     return NULL;
 
-  cl_mem dev = (darktable.opencl->dlocl->symbols->dt_clCreateImage2D)(
-      darktable.opencl->dev[devid].context,
-      CL_MEM_READ_WRITE | ((host == NULL) ? CL_MEM_ALLOC_HOST_PTR : CL_MEM_USE_HOST_PTR), &fmt, width, height,
-      rowpitch, host, &err);
-  if(err != CL_SUCCESS)
-    dt_print(DT_DEBUG_OPENCL,
-             "[opencl alloc_device_use_host_pointer] could not alloc img buffer on device %d: %d\n", devid,
-             err);
-
-  dt_opencl_memory_statistics(devid, dev, OPENCL_MEMORY_ADD);
-
-  return dev;
-}
-
-
-void *dt_opencl_alloc_device_buffer(const int devid, const size_t size)
-{
-  if(!darktable.opencl->inited) return NULL;
-  cl_int err;
-
-  cl_mem buf = (darktable.opencl->dlocl->symbols->dt_clCreateBuffer)(darktable.opencl->dev[devid].context,
-                                                                     CL_MEM_READ_WRITE, size, NULL, &err);
-  if(err != CL_SUCCESS)
-    dt_print(DT_DEBUG_OPENCL, "[opencl alloc_device_buffer] could not alloc buffer on device %d: %d\n", devid,
-             err);
-
-  dt_opencl_memory_statistics(devid, buf, OPENCL_MEMORY_ADD);
-
-  return buf;
+  return _dt_opencl_alloc_image2d(devid, width, height, flags, fmt, host, "alloc_device_use_host_pointer");
 }
 
 void *dt_opencl_alloc_device_buffer_with_flags(const int devid, const size_t size, const int flags)
 {
   if(!darktable.opencl->inited) return NULL;
   cl_int err;
-
-  cl_mem buf = (darktable.opencl->dlocl->symbols->dt_clCreateBuffer)(darktable.opencl->dev[devid].context,
-                                                                     flags, size, NULL, &err);
+  cl_mem buf = NULL;
+  for(int attempt = 0; attempt < 2; attempt++)
+  {
+    buf = (darktable.opencl->dlocl->symbols->dt_clCreateBuffer)(darktable.opencl->dev[devid].context,
+                                                               flags, size, NULL, &err);
+    if(err == CL_SUCCESS) break;
+    if(attempt == 0 && (err == CL_MEM_OBJECT_ALLOCATION_FAILURE || err == CL_OUT_OF_RESOURCES))
+    {
+      dt_print(DT_DEBUG_OPENCL,
+               "[opencl alloc_device_buffer] out of memory on device %d, flushing cached pinned buffers and retrying\n",
+               devid);
+      dt_dev_pixelpipe_cache_flush_clmem(darktable.pixelpipe_cache, devid, NULL);
+      continue;
+    }
+    break;
+  }
   if(err != CL_SUCCESS)
     dt_print(DT_DEBUG_OPENCL, "[opencl alloc_device_buffer] could not alloc buffer on device %d: %d\n", devid,
              err);
 
-  dt_opencl_memory_statistics(devid, buf, OPENCL_MEMORY_ADD);
+  if(err == CL_SUCCESS) dt_opencl_memory_statistics(devid, buf, OPENCL_MEMORY_ADD);
 
   return buf;
 }
 
+
+void *dt_opencl_alloc_device_buffer(const int devid, const size_t size)
+{
+  return dt_opencl_alloc_device_buffer_with_flags(devid, size,  CL_MEM_READ_WRITE);
+}
+
+
 size_t dt_opencl_get_mem_object_size(cl_mem mem)
 {
-  cl_int err;
   size_t size;
-  if(mem == NULL) return 0;
+  if(IS_NULL_PTR(mem)) return 0;
 
-  err = (darktable.opencl->dlocl->symbols->dt_clGetMemObjectInfo)(mem, CL_MEM_SIZE, sizeof(size), &size, NULL);
+  cl_int err = (darktable.opencl->dlocl->symbols->dt_clGetMemObjectInfo)(mem, CL_MEM_SIZE, sizeof(size), &size, NULL);
 
   return (err == CL_SUCCESS) ? size : 0;
 }
 
 int dt_opencl_get_mem_context_id(cl_mem mem)
 {
-  cl_int err;
   cl_context context;
-  if(mem == NULL) return -1;
+  if(IS_NULL_PTR(mem)) return -1;
 
-  err = (darktable.opencl->dlocl->symbols->dt_clGetMemObjectInfo)(mem, CL_MEM_CONTEXT, sizeof(context), &context, NULL);
+  cl_int err = (darktable.opencl->dlocl->symbols->dt_clGetMemObjectInfo)(mem, CL_MEM_CONTEXT, sizeof(context), &context, NULL);
   if(err != CL_SUCCESS)
     return -1;
 
@@ -2360,13 +2382,21 @@ int dt_opencl_get_mem_context_id(cl_mem mem)
   return -1;
 }
 
+cl_mem_flags dt_opencl_get_mem_flags(cl_mem mem)
+{
+  if(!darktable.opencl->inited || IS_NULL_PTR(mem)) return 0;
+  cl_mem_flags flags = 0;
+  cl_int err = (darktable.opencl->dlocl->symbols->dt_clGetMemObjectInfo)(mem, CL_MEM_FLAGS, sizeof(flags), &flags, NULL);
+  if(err != CL_SUCCESS) return 0;
+  return flags;
+}
+
 int dt_opencl_get_image_width(cl_mem mem)
 {
-  cl_int err;
   size_t size;
-  if(mem == NULL) return 0;
+  if(IS_NULL_PTR(mem)) return 0;
 
-  err = (darktable.opencl->dlocl->symbols->dt_clGetImageInfo)(mem, CL_IMAGE_WIDTH, sizeof(size), &size, NULL);
+  cl_int err = (darktable.opencl->dlocl->symbols->dt_clGetImageInfo)(mem, CL_IMAGE_WIDTH, sizeof(size), &size, NULL);
   if(size > INT_MAX) size = 0;
 
   return (err == CL_SUCCESS) ? (int)size : 0;
@@ -2374,11 +2404,10 @@ int dt_opencl_get_image_width(cl_mem mem)
 
 int dt_opencl_get_image_height(cl_mem mem)
 {
-  cl_int err;
   size_t size;
-  if(mem == NULL) return 0;
+  if(IS_NULL_PTR(mem)) return 0;
 
-  err = (darktable.opencl->dlocl->symbols->dt_clGetImageInfo)(mem, CL_IMAGE_HEIGHT, sizeof(size), &size, NULL);
+  cl_int err = (darktable.opencl->dlocl->symbols->dt_clGetImageInfo)(mem, CL_IMAGE_HEIGHT, sizeof(size), &size, NULL);
   if(size > INT_MAX) size = 0;
 
   return (err == CL_SUCCESS) ? (int)size : 0;
@@ -2386,11 +2415,10 @@ int dt_opencl_get_image_height(cl_mem mem)
 
 int dt_opencl_get_image_element_size(cl_mem mem)
 {
-  cl_int err;
   size_t size;
-  if(mem == NULL) return 0;
+  if(IS_NULL_PTR(mem)) return 0;
 
-  err = (darktable.opencl->dlocl->symbols->dt_clGetImageInfo)(mem, CL_IMAGE_ELEMENT_SIZE, sizeof(size), &size,
+  cl_int err = (darktable.opencl->dlocl->symbols->dt_clGetImageInfo)(mem, CL_IMAGE_ELEMENT_SIZE, sizeof(size), &size,
                                                               NULL);
   if(size > INT_MAX) size = 0;
 
@@ -2405,74 +2433,104 @@ void dt_opencl_memory_statistics(int devid, cl_mem mem, dt_opencl_memory_t actio
   if(devid < 0)
     return;
 
+  const size_t size = dt_opencl_get_mem_object_size(mem);
   if(action == OPENCL_MEMORY_ADD)
-    darktable.opencl->dev[devid].memory_in_use += dt_opencl_get_mem_object_size(mem);
+    darktable.opencl->dev[devid].memory_in_use += size;
   else
-    darktable.opencl->dev[devid].memory_in_use -= dt_opencl_get_mem_object_size(mem);
+    darktable.opencl->dev[devid].memory_in_use =
+      (darktable.opencl->dev[devid].memory_in_use > size)
+        ? (darktable.opencl->dev[devid].memory_in_use - size)
+        : 0;
 
   darktable.opencl->dev[devid].peak_memory = MAX(darktable.opencl->dev[devid].peak_memory,
                                                  darktable.opencl->dev[devid].memory_in_use);
 
-  if(darktable.unmuted & DT_DEBUG_MEMORY)
+  if((darktable.unmuted & DT_DEBUG_MEMORY) && (darktable.unmuted & DT_DEBUG_OPENCL))
     dt_print(DT_DEBUG_OPENCL,
               "[opencl memory] device %d: %zu bytes (%.1f MB) in use\n", devid, darktable.opencl->dev[devid].memory_in_use,
                                       (float)darktable.opencl->dev[devid].memory_in_use/(1024*1024));
 }
 
-/** check if image size fit into limits given by OpenCL runtime */
-int dt_opencl_image_fits_device(const int devid, const size_t width, const size_t height, const unsigned bpp,
+void dt_opencl_check_tuning(const int devid)
+{
+  dt_opencl_t *cl = darktable.opencl;
+  if(!cl->inited || devid < 0) return;
+
+  // Take the max of the device-specific and global param
+  size_t headroom = MAX(dt_conf_get_int64("memory_opencl_headroom"), cl->dev[devid].forced_headroom);
+
+  cl->dev[devid].used_available = MAX(0ul, cl->dev[devid].max_global_mem - headroom * 1024 * 1024);
+
+  dt_print(DT_DEBUG_OPENCL | DT_DEBUG_MEMORY,
+      "[dt_opencl_check_tuning] use %lu MiB on device `%s' id=%i\n",
+      cl->dev[devid].used_available / (1024 * 1024),
+      cl->dev[devid].name, devid);
+}
+
+cl_ulong dt_opencl_get_device_available(const int devid)
+{
+  if(!darktable.opencl->inited || devid < 0) return 0;
+  const cl_ulong limit = darktable.opencl->dev[devid].used_available;
+  const size_t in_use = darktable.opencl->dev[devid].memory_in_use;
+  return (limit > in_use) ? (limit - in_use) : 0;
+}
+
+static cl_ulong _opencl_get_device_memalloc(const int devid)
+{
+  return darktable.opencl->dev[devid].max_mem_alloc;
+}
+
+cl_ulong dt_opencl_get_device_memalloc(const int devid)
+{
+  if(!darktable.opencl->inited || devid < 0) return 0;
+  return _opencl_get_device_memalloc(devid);
+}
+
+gboolean dt_opencl_image_fits_device(const int devid, const size_t width, const size_t height, const unsigned bpp,
                                 const float factor, const size_t overhead)
 {
-  static float headroom = -1.0f;
+  dt_opencl_t *cl = darktable.opencl;
+  if(!cl->inited || devid < 0) return FALSE;
 
-  if(!darktable.opencl->inited || devid < 0) return FALSE;
+  const size_t required  = width * height * bpp;
+  const size_t total = (size_t)ceilf((float)required * factor) + overhead;
 
-  /* first time run */
-  if(headroom < 0.0f)
-  {
-    headroom = dt_conf_get_float("opencl_memory_headroom") * 1024.0f * 1024.0f;
-
-    /* don't let the user play games with us */
-    headroom = fmin((float)darktable.opencl->dev[devid].max_global_mem, fmax(headroom, 0.0f));
-    dt_conf_set_int("opencl_memory_headroom", headroom / 1024 / 1024);
-  }
-
-  float singlebuffer = (float)width * height * bpp;
-  float total = factor * singlebuffer + overhead;
-
-  if(darktable.opencl->dev[devid].max_image_width < width
-     || darktable.opencl->dev[devid].max_image_height < height)
+  if(cl->dev[devid].max_image_width < width || cl->dev[devid].max_image_height < height)
     return FALSE;
 
-  if(darktable.opencl->dev[devid].max_mem_alloc < singlebuffer) return FALSE;
-
-  if(darktable.opencl->dev[devid].max_global_mem < total + headroom) return FALSE;
-
-  return TRUE;
-}
-
-
-/** round size to a multiple of the value given in config parameter opencl_size_roundup */
-int dt_opencl_roundup(int size)
-{
-  static int roundup = -1;
-
-  /* first time run */
-  if(roundup < 0)
+  if(_opencl_get_device_memalloc(devid) < required)
   {
-    roundup = dt_conf_get_int("opencl_size_roundup");
-
-    /* if not yet defined (or unsane), set a sane default */
-    if(roundup <= 0)
-    {
-      roundup = 16;
-      dt_conf_set_int("opencl_size_roundup", roundup);
-    }
+    dt_print(DT_DEBUG_OPENCL,
+             "[opencl] trying to allocate %" PRIu64 " MiB of memory while the vRAM has %" PRIu64
+             " MiB total\n",
+             (uint64_t)(required / (1024 * 1024)),
+             (uint64_t)(_opencl_get_device_memalloc(devid) / (1024 * 1024)));
+    return FALSE;
   }
 
-  return (size % roundup == 0 ? size : (size / roundup + 1) * roundup);
+  if(dt_opencl_get_device_available(devid) >= total) 
+    return TRUE;
+
+  dt_print(DT_DEBUG_OPENCL,
+            "[opencl] trying to allocate %" PRIu64 " MiB of memory while the vRAM has %" PRIu64
+            " MiB left\n",
+            (uint64_t)(total / (1024 * 1024)),
+            (uint64_t)(dt_opencl_get_device_available(devid) / (1024 * 1024)));
+
+  return FALSE;
 }
 
+/** round size to a multiple of the value given in the device specifig config parameter clroundup_wd/ht */
+int dt_opencl_dev_roundup_width(int size, const int devid)
+{
+  const int roundup = darktable.opencl->dev[devid].clroundup_wd;
+  return (size % roundup == 0 ? size : (size / roundup + 1) * roundup);
+}
+int dt_opencl_dev_roundup_height(int size, const int devid)
+{
+  const int roundup = darktable.opencl->dev[devid].clroundup_ht;
+  return (size % roundup == 0 ? size : (size / roundup + 1) * roundup);
+}
 
 /** check if opencl is inited */
 int dt_opencl_is_inited(void)
@@ -2501,118 +2559,37 @@ void dt_opencl_disable(void)
 /** update enabled flag and profile with value from preferences, returns enabled flag */
 int dt_opencl_update_settings(void)
 {
+  dt_opencl_t *cl = darktable.opencl;
   // FIXME: This pulls in prefs every time the pixelpipe runs. Instead have a callback for DT_SIGNAL_PREFERENCES_CHANGE?
-  if(!darktable.opencl->inited) return FALSE;
+  if(!cl->inited) return FALSE;
   const int prefs = dt_conf_get_bool("opencl");
 
-  if(darktable.opencl->enabled != prefs)
+  if(cl->enabled != prefs)
   {
-    darktable.opencl->enabled = prefs;
-    darktable.opencl->stopped = 0;
-    darktable.opencl->error_count = 0;
+    cl->enabled = prefs;
+    cl->stopped = 0;
+    cl->error_count = 0;
     dt_print(DT_DEBUG_OPENCL, "[opencl_update_enabled] enabled flag set to %s\n", prefs ? "ON" : "OFF");
   }
 
-  dt_opencl_scheduling_profile_t profile = dt_opencl_get_scheduling_profile();
-
-  if(darktable.opencl->scheduling_profile != profile)
-  {
-    char *pstr = dt_conf_get_string("opencl_scheduling_profile");
-    dt_print(DT_DEBUG_OPENCL, "[opencl_update_scheduling_profile] scheduling profile set to %s\n", pstr);
-    g_free(pstr);
-    dt_opencl_apply_scheduling_profile(profile);
-  }
-
-  dt_opencl_sync_cache_t sync = dt_opencl_get_sync_cache();
-
-  if(darktable.opencl->sync_cache != sync)
-  {
-    char *pstr = dt_conf_get_string("opencl_synch_cache");
-    dt_print(DT_DEBUG_OPENCL, "[opencl_update_synch_cache] sync cache set to %s\n", pstr);
-    g_free(pstr);
-    darktable.opencl->sync_cache = sync;
-  }
-
-  return (darktable.opencl->enabled && !darktable.opencl->stopped);
+  return (cl->enabled && !cl->stopped);
 }
 
-/** read scheduling profile for config variables */
-static dt_opencl_scheduling_profile_t dt_opencl_get_scheduling_profile(void)
-{
-  char *pstr = dt_conf_get_string("opencl_scheduling_profile");
-  if(!pstr) return OPENCL_PROFILE_DEFAULT;
-
-  dt_opencl_scheduling_profile_t profile = OPENCL_PROFILE_DEFAULT;
-
-  if(!strcmp(pstr, "multiple GPUs"))
-    profile = OPENCL_PROFILE_MULTIPLE_GPUS;
-  else if(!strcmp(pstr, "very fast GPU"))
-    profile = OPENCL_PROFILE_VERYFAST_GPU;
-
-  g_free(pstr);
-
-  return profile;
-}
-
-/** read config of when/if to synch to cache */
-static dt_opencl_sync_cache_t dt_opencl_get_sync_cache(void)
-{
-  char *pstr = dt_conf_get_string("opencl_synch_cache");
-  if(!pstr) return OPENCL_SYNC_ACTIVE_MODULE;
-
-  dt_opencl_sync_cache_t sync = OPENCL_SYNC_ACTIVE_MODULE;
-
-  if(!strcmp(pstr, "true"))
-    sync = OPENCL_SYNC_TRUE;
-  else if(!strcmp(pstr, "false"))
-    sync = OPENCL_SYNC_FALSE;
-
-  g_free(pstr);
-
-  return sync;
-}
 
 /** set opencl specific synchronization timeout */
 static void dt_opencl_set_synchronization_timeout(int value)
 {
   darktable.opencl->opencl_synchronization_timeout = value;
-  dt_print(DT_DEBUG_OPENCL, "[opencl_synchronization_timeout] synchronization timeout set to %d\n", value);
+  dt_print_nts(DT_DEBUG_OPENCL, "[opencl_synchronization_timeout] synchronization timeout set to %d\n", value);
 }
 
 /** adjust opencl subsystem according to scheduling profile */
-static void dt_opencl_apply_scheduling_profile(dt_opencl_scheduling_profile_t profile)
+static void dt_opencl_apply_scheduling_profile()
 {
-  char *str;
-
   dt_pthread_mutex_lock(&darktable.opencl->lock);
-  darktable.opencl->scheduling_profile = profile;
-
-  switch(profile)
-  {
-    case OPENCL_PROFILE_MULTIPLE_GPUS:
-      dt_opencl_update_priorities("*/*/*/*");
-      dt_opencl_set_synchronization_timeout(20);
-      break;
-    case OPENCL_PROFILE_VERYFAST_GPU:
-      dt_opencl_update_priorities("+*/+*/+*/+*");
-      dt_opencl_set_synchronization_timeout(0);
-      break;
-    case OPENCL_PROFILE_DEFAULT:
-    default:
-      str = dt_conf_get_string("opencl_device_priority");
-      dt_opencl_update_priorities(str);
-      g_free(str);
-      dt_opencl_set_synchronization_timeout(dt_conf_get_int("pixelpipe_synchronization_timeout"));
-      break;
-  }
+  dt_opencl_update_priorities();
+  dt_opencl_set_synchronization_timeout(dt_conf_get_int("pixelpipe_synchronization_timeout"));
   dt_pthread_mutex_unlock(&darktable.opencl->lock);
-}
-
-/** get global memory of device */
-cl_ulong dt_opencl_get_max_global_mem(const int devid)
-{
-  if(!darktable.opencl->inited || devid < 0) return 0;
-  return darktable.opencl->dev[devid].max_global_mem;
 }
 
 
@@ -2623,7 +2600,7 @@ cl_event *dt_opencl_events_get_slot(const int devid, const char *tag)
 {
   dt_opencl_t *cl = darktable.opencl;
   if(!cl->inited || devid < 0) return NULL;
-  if(!cl->use_events) return NULL;
+  if(!cl->dev[devid].use_events) return NULL;
 
   static const cl_event zeroevent[1]; // implicitly initialized to zero
   cl_event **eventlist = &(cl->dev[devid].eventlist);
@@ -2634,19 +2611,20 @@ cl_event *dt_opencl_events_get_slot(const int devid, const char *tag)
   int *lostevents = &(cl->dev[devid].lostevents);
   int *totalevents = &(cl->dev[devid].totalevents);
   int *totallost = &(cl->dev[devid].totallost);
-
+  int *maxeventslot = &(cl->dev[devid].maxeventslot);
   // if first time called: allocate initial buffers
-  if(*eventlist == NULL)
+  if(IS_NULL_PTR(*eventlist))
   {
     int newevents = DT_OPENCL_EVENTLISTSIZE;
     *eventlist = calloc(newevents, sizeof(cl_event));
     *eventtags = calloc(newevents, sizeof(dt_opencl_eventtag_t));
     if(!*eventlist || !*eventtags)
     {
-      free(*eventlist);
-      free(*eventtags);
+      dt_free(*eventlist);
+      dt_free(*eventtags);
       *eventlist = NULL;
       *eventtags = NULL;
+      dt_print(DT_DEBUG_OPENCL, "[dt_opencl_events_get_slot] NO eventlist for device %i\n", devid);
       return NULL;
     }
     *maxevents = newevents;
@@ -2657,7 +2635,7 @@ cl_event *dt_opencl_events_get_slot(const int devid, const char *tag)
   {
     (*lostevents)++;
     (*totallost)++;
-    if(tag != NULL)
+    if(!IS_NULL_PTR(tag))
     {
       g_strlcpy((*eventtags)[*numevents - 1].tag, tag, DT_OPENCL_EVENTNAMELENGTH);
     }
@@ -2671,9 +2649,8 @@ cl_event *dt_opencl_events_get_slot(const int devid, const char *tag)
   }
 
   // check if we would exceed the number of available event handles. In that case first flush existing handles
-  if(*numevents - *eventsconsolidated + 1 > darktable.opencl->number_event_handles)
-    (void)dt_opencl_events_flush(devid, FALSE);
-
+  if((*numevents - *eventsconsolidated + 1 > cl->dev[devid].event_handles) || (*numevents == *maxevents))
+    (void)dt_opencl_events_flush(devid, 0);
 
   // if no more space left in eventlist: grow buffer
   if(*numevents == *maxevents)
@@ -2681,16 +2658,18 @@ cl_event *dt_opencl_events_get_slot(const int devid, const char *tag)
     int newevents = *maxevents + DT_OPENCL_EVENTLISTSIZE;
     cl_event *neweventlist = calloc(newevents, sizeof(cl_event));
     dt_opencl_eventtag_t *neweventtags = calloc(newevents, sizeof(dt_opencl_eventtag_t));
-    if(!neweventlist || !neweventtags)
+    if(!neweventlist || IS_NULL_PTR(neweventtags))
     {
-      free(neweventlist);
-      free(neweventtags);
+      dt_print(DT_DEBUG_OPENCL, "[dt_opencl_events_get_slot] NO new eventlist with size %i for device %i\n",
+         newevents, devid);
+      dt_free(neweventlist);
+      dt_free(neweventtags);
       return NULL;
     }
-    memcpy(neweventlist, *eventlist, *maxevents * sizeof(cl_event));
-    memcpy(neweventtags, *eventtags, *maxevents * sizeof(dt_opencl_eventtag_t));
-    free(*eventlist);
-    free(*eventtags);
+    memcpy(neweventlist, *eventlist, sizeof(cl_event) * *maxevents);
+    memcpy(neweventtags, *eventtags, sizeof(dt_opencl_eventtag_t) * *maxevents);
+    dt_free(*eventlist);
+    dt_free(*eventtags);
     *eventlist = neweventlist;
     *eventtags = neweventtags;
     *maxevents = newevents;
@@ -2699,7 +2678,7 @@ cl_event *dt_opencl_events_get_slot(const int devid, const char *tag)
   // init next event slot and return it
   (*numevents)++;
   memcpy((*eventlist) + *numevents - 1, zeroevent, sizeof(cl_event));
-  if(tag != NULL)
+  if(!IS_NULL_PTR(tag))
   {
     g_strlcpy((*eventtags)[*numevents - 1].tag, tag, DT_OPENCL_EVENTNAMELENGTH);
   }
@@ -2709,6 +2688,7 @@ cl_event *dt_opencl_events_get_slot(const int devid, const char *tag)
   }
 
   (*totalevents)++;
+  *maxeventslot = MAX(*maxeventslot, *numevents - 1);
   return (*eventlist) + *numevents - 1;
 }
 
@@ -2718,7 +2698,7 @@ void dt_opencl_events_reset(const int devid)
 {
   dt_opencl_t *cl = darktable.opencl;
   if(!cl->inited || devid < 0) return;
-  if(!cl->use_events) return;
+  if(!cl->dev[devid].use_events) return;
 
   cl_event **eventlist = &(cl->dev[devid].eventlist);
   dt_opencl_eventtag_t **eventtags = &(cl->dev[devid].eventtags);
@@ -2728,7 +2708,7 @@ void dt_opencl_events_reset(const int devid)
   int *lostevents = &(cl->dev[devid].lostevents);
   cl_int *summary = &(cl->dev[devid].summary);
 
-  if(*eventlist == NULL || *numevents == 0) return; // nothing to do
+  if(IS_NULL_PTR(*eventlist) || *numevents == 0) return; // nothing to do
 
   // release all remaining events in eventlist, not to waste resources
   for(int k = *eventsconsolidated; k < *numevents; k++)
@@ -2736,7 +2716,7 @@ void dt_opencl_events_reset(const int devid)
     (cl->dlocl->symbols->dt_clReleaseEvent)((*eventlist)[k]);
   }
 
-  memset(*eventtags, 0, *maxevents * sizeof(dt_opencl_eventtag_t));
+  memset(*eventtags, 0, sizeof(dt_opencl_eventtag_t) * *maxevents);
   *numevents = 0;
   *eventsconsolidated = 0;
   *lostevents = 0;
@@ -2751,7 +2731,7 @@ void dt_opencl_events_wait_for(const int devid)
 {
   dt_opencl_t *cl = darktable.opencl;
   if(!cl->inited || devid < 0) return;
-  if(!cl->use_events) return;
+  if(!cl->dev[devid].use_events) return;
 
   static const cl_event zeroevent[1]; // implicitly initialized to zero
   cl_event **eventlist = &(cl->dev[devid].eventlist);
@@ -2760,7 +2740,7 @@ void dt_opencl_events_wait_for(const int devid)
   int *totallost = &(cl->dev[devid].totallost);
   int *eventsconsolidated = &(cl->dev[devid].eventsconsolidated);
 
-  if(*eventlist == NULL || *numevents == 0) return; // nothing to do
+  if(IS_NULL_PTR(*eventlist) || *numevents == 0) return; // nothing to do
 
   // check if last event slot was actually used and correct numevents if needed
   if(!memcmp((*eventlist) + *numevents - 1, zeroevent, sizeof(cl_event)))
@@ -2777,10 +2757,11 @@ void dt_opencl_events_wait_for(const int devid)
   // now wait for all remaining events to terminate
   // Risk: might never return in case of OpenCL blocks or endless loops
   // TODO: run clWaitForEvents in separate thread and implement watchdog timer
-  (cl->dlocl->symbols->dt_clWaitForEvents)(*numevents - *eventsconsolidated,
+  cl_int err = (cl->dlocl->symbols->dt_clWaitForEvents)(*numevents - *eventsconsolidated,
                                            (*eventlist) + *eventsconsolidated);
-
-  return;
+  if((err != CL_SUCCESS) && (err != CL_INVALID_VALUE))
+    dt_vprint(DT_DEBUG_OPENCL, "[dt_opencl_events_wait_for] reported %i for device %i\n",
+       err, devid);
 }
 
 
@@ -2794,7 +2775,7 @@ cl_int dt_opencl_events_flush(const int devid, const int reset)
 {
   dt_opencl_t *cl = darktable.opencl;
   if(!cl->inited || devid < 0) return FALSE;
-  if(!cl->use_events) return FALSE;
+  if(!cl->dev[devid].use_events) return FALSE;
 
   cl_event **eventlist = &(cl->dev[devid].eventlist);
   dt_opencl_eventtag_t **eventtags = &(cl->dev[devid].eventtags);
@@ -2805,7 +2786,7 @@ cl_int dt_opencl_events_flush(const int devid, const int reset)
 
   cl_int *summary = &(cl->dev[devid].summary);
 
-  if(*eventlist == NULL || *numevents == 0) return CL_COMPLETE; // nothing to do, no news is good news
+  if(IS_NULL_PTR(*eventlist) || *numevents == 0) return CL_COMPLETE; // nothing to do, no news is good news
 
   // Wait for command queue to terminate (side effect: might adjust *numevents)
   dt_opencl_events_wait_for(devid);
@@ -2822,7 +2803,7 @@ cl_int dt_opencl_events_flush(const int devid, const int reset)
                                                   sizeof(cl_int), retval, NULL);
     if(err != CL_SUCCESS)
     {
-      dt_print(DT_DEBUG_OPENCL, "[opencl_events_flush] could not get event info for '%s': %d\n",
+      dt_print(DT_DEBUG_OPENCL, "[opencl_events_flush] could not get event info for '%s': %i\n",
                tag[0] == '\0' ? "<?>" : tag, err);
     }
     else if(*retval != CL_COMPLETE)
@@ -2883,7 +2864,7 @@ void dt_opencl_events_profiling(const int devid, const int aggregated)
 {
   dt_opencl_t *cl = darktable.opencl;
   if(!cl->inited || devid < 0) return;
-  if(!cl->use_events) return;
+  if(!cl->dev[devid].use_events) return;
 
   cl_event **eventlist = &(cl->dev[devid].eventlist);
   dt_opencl_eventtag_t **eventtags = &(cl->dev[devid].eventtags);
@@ -2891,11 +2872,11 @@ void dt_opencl_events_profiling(const int devid, const int aggregated)
   int *eventsconsolidated = &(cl->dev[devid].eventsconsolidated);
   int *lostevents = &(cl->dev[devid].lostevents);
 
-  if(*eventlist == NULL || *numevents == 0 || *eventtags == NULL || *eventsconsolidated == 0)
+  if(IS_NULL_PTR(*eventlist) || *numevents == 0 || IS_NULL_PTR(*eventtags) || *eventsconsolidated == 0)
     return; // nothing to do
 
-  char **tags = malloc((*eventsconsolidated + 1) * sizeof(char *));
-  float *timings = malloc((*eventsconsolidated + 1) * sizeof(float));
+  char **tags = malloc(sizeof(char *) * (*eventsconsolidated + 1));
+  float *timings = malloc(sizeof(float) * (*eventsconsolidated + 1));
   int items = 1;
   tags[0] = "";
   timings[0] = 0.0f;
@@ -2942,8 +2923,7 @@ void dt_opencl_events_profiling(const int devid, const int aggregated)
 
   // now display profiling info
   dt_print(DT_DEBUG_OPENCL,
-           "[opencl_profiling] profiling device %d ('%s'):\n", devid,
-           cl->dev[devid].name);
+           "[opencl_profiling] profiling device %d ('%s'):\n", devid, cl->dev[devid].name);
 
   float total = 0.0f;
   for(int i = 1; i < items; i++)
@@ -2963,8 +2943,8 @@ void dt_opencl_events_profiling(const int devid, const int aggregated)
            "[opencl_profiling] spent %7.4f seconds totally in command queue (with %d event%s missing)\n",
            (double)total, *lostevents, *lostevents == 1 ? "" : "s");
 
-  free(timings);
-  free(tags);
+  dt_free(timings);
+  dt_free(tags);
 
   return;
 }
@@ -3003,7 +2983,7 @@ int dt_opencl_local_buffer_opt(const int devid, const int kernel, dt_opencl_loca
     while(maxsizes[0] < *blocksizex || maxsizes[1] < *blocksizey
        || localmemsize < ((factors->xfactor * (*blocksizex) + factors->xoffset) *
                           (factors->yfactor * (*blocksizey) + factors->yoffset)) * factors->cellsize + factors->overhead
-       || workgroupsize < (*blocksizex) * (*blocksizey) || kernelworkgroupsize < (*blocksizex) * (*blocksizey))
+       || workgroupsize < (size_t)(*blocksizex) * (*blocksizey) || kernelworkgroupsize < (size_t)(*blocksizex) * (*blocksizey))
     {
       if(*blocksizex == 1 && *blocksizey == 1) return FALSE;
 
@@ -3015,8 +2995,7 @@ int dt_opencl_local_buffer_opt(const int devid, const int kernel, dt_opencl_loca
   }
   else
   {
-    dt_print(DT_DEBUG_OPENCL,
-         "[opencl_demosaic] can not identify resource limits for device %d\n", devid);
+    dt_print(DT_DEBUG_OPENCL, "[dt_opencl_local_buffer_opt] can not identify resource limits for device %d\n", devid);
     return FALSE;
   }
 
@@ -3026,6 +3005,8 @@ int dt_opencl_local_buffer_opt(const int devid, const int kernel, dt_opencl_loca
 
 #endif
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

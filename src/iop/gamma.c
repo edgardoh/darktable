@@ -1,21 +1,42 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2010 johannes hanika.
-
+    Copyright (C) 2009-2012 johannes hanika.
+    Copyright (C) 2010-2011 Bruce Guenter.
+    Copyright (C) 2010-2011 Henrik Andersson.
+    Copyright (C) 2010 José Carlos García Sogo.
+    Copyright (C) 2010 Pascal de Bruijn.
+    Copyright (C) 2011 Robert Bieber.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2012, 2014, 2017 Ulrich Pegelow.
+    Copyright (C) 2013, 2020 Aldric Renaudin.
+    Copyright (C) 2013-2014, 2016-2017, 2019 Tobias Ellinghaus.
+    Copyright (C) 2014-2016 Roman Lebedev.
+    Copyright (C) 2015 Pedro Côrte-Real.
+    Copyright (C) 2018, 2020, 2023, 2025-2026 Aurélien PIERRE.
+    Copyright (C) 2018-2019 Edgardo Hoszowski.
+    Copyright (C) 2019 Andreas Schneider.
+    Copyright (C) 2020 Diederik Ter Rahe.
+    Copyright (C) 2020 Harold le Clément de Saint-Marcq.
+    Copyright (C) 2020-2021 Pascal Obry.
+    Copyright (C) 2021 Ralf Brown.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 Philipp Lutz.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 #ifdef HAVE_CONFIG_H
+#include "common/darktable.h"
 #include "config.h"
 #endif
 #include <assert.h>
@@ -26,9 +47,16 @@
 #include "common/colorspaces_inline_conversions.h"
 #include "control/control.h"
 #include "develop/develop.h"
-#include "gui/accelerators.h"
+
 #include "gui/gtk.h"
 #include "iop/iop_api.h"
+
+/**
+ * @brief This module converts float32 RGBA pixels to uint8 BGRA pixels, for
+ * GUI pipelines only (darkroom main preview and navigation thumbnail).
+ * It self-disables for export pipelines.
+ *
+ */
 
 DT_MODULE_INTROSPECTION(1, dt_iop_gamma_params_t)
 
@@ -40,257 +68,266 @@ typedef struct dt_iop_gamma_params_t
 
 const char *name()
 {
-  return C_("modulename", "gamma");
+  return C_("modulename", "display encoding");
 }
 
 int default_group()
 {
-  return IOP_GROUP_COLOR;
+  return IOP_GROUP_TECHNICAL;
 }
 
 int flags()
 {
-  return IOP_FLAGS_HIDDEN | IOP_FLAGS_ONE_INSTANCE | IOP_FLAGS_FENCE;
+  return IOP_FLAGS_HIDDEN | IOP_FLAGS_ONE_INSTANCE | IOP_FLAGS_UNSAFE_COPY | IOP_FLAGS_NO_HISTORY_STACK;
 }
 
-int default_colorspace(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
+int default_colorspace(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece)
 {
-  return iop_cs_rgb;
+  return IOP_CS_RGB_DISPLAY;
 }
 
-static inline float Hue_2_RGB(float v1, float v2, float vH)
+void input_format(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece,
+                  dt_iop_buffer_dsc_t *dsc)
 {
-  if(vH < 0.0f) vH += 1.0f;
-  if(vH > 1.0f) vH -= 1.0f;
-  if((6.0f * vH) < 1.0f) return (v1 + (v2 - v1) * 6.0f * vH);
-  if((2.0f * vH) < 1.0f) return (v2);
-  if((3.0f * vH) < 2.0f) return (v1 + (v2 - v1) * ((2.0f / 3.0f) - vH) * 6.0f);
-  return v1;
+  default_input_format(self, pipe, piece, dsc);
+  dsc->channels = 4;
+  dsc->datatype = TYPE_FLOAT;
 }
 
-static inline void HSL_2_RGB(const float *HSL, float *RGB)
+void output_format(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece,
+                   dt_iop_buffer_dsc_t *dsc)
 {
-  float H = HSL[0];
-  float S = HSL[1];
-  float L = HSL[2];
+  dsc->channels = 4;
+  dsc->datatype = TYPE_UINT8;
+  dsc->cst = self->default_colorspace(self, pipe, piece);
+}
 
-  float var_1, var_2;
 
-  if(S < 1e-6f)
+__OMP_DECLARE_SIMD__(aligned(in, out, mask_color: 16) uniform(mask_color, alpha))
+static inline void _write_pixel(const float *const restrict in, uint8_t *const restrict out,
+                                const float *const restrict mask_color, const float alpha)
+{
+  // takes a linear RGB pixel as input
+  dt_aligned_pixel_t pixel;
+
+  // linear sRGB (REC 709) -> gamma corrected sRGB
+  for(size_t c = 0; c < 3; c++)
+    pixel[c] = in[c] <= 0.0031308f ? 12.92f * in[c] : (1.0f + 0.055f) * powf(in[c], 1.0f / 2.4f) - 0.055f;
+
+  // the output of this module is BGR(A) instead of RGBA; can't use for_each_channel here due to the index swap
+  for(size_t c = 0; c < 3; c++)
   {
-    RGB[0] = RGB[1] = RGB[2] = L;
+    const float value = roundf(255.0f * (pixel[c] * (1.0f - alpha) + mask_color[c] * alpha));
+    out[2 - c] = (uint8_t)(fminf(fmaxf(value, 0.0f), 255.0f));
   }
-  else
+}
+__OMP_DECLARE_SIMD__(aligned(pixel: 16) uniform(norm))
+static inline __attribute__((always_inline)) void _normalize_color(float *const restrict pixel, const float norm)
+{
+  // color may not be black!
+  const float factor = norm / fmaxf(pixel[0], fmaxf(pixel[1], pixel[2]));
+  for_each_channel(x)
+    pixel[x] *= factor;
+}
+
+__OMP_DECLARE_SIMD__(aligned(XYZ, sRGB: 16) uniform(norm))
+static inline void _XYZ_to_REC_709_normalized(const float *const restrict XYZ, float *const restrict sRGB,
+                                                  const float norm)
+{
+  dt_XYZ_to_Rec709_D50(XYZ, sRGB);
+  _normalize_color(sRGB, norm);
+}
+__DT_CLONE_TARGETS__
+static void _channel_display_monochrome(const float *const restrict in, uint8_t *const restrict out,
+                                        const size_t buffsize, const float alpha)
+{
+  const dt_aligned_pixel_t mask_color = { 1.0f, 1.0f, 0.0f }; // yellow; "unused" element enables vectorization
+  __OMP_PARALLEL_FOR_SIMD__(aligned(in, out: 64) aligned(mask_color: 16))
+  for(size_t j = 0; j < buffsize; j += 4)
   {
-    if(L < 0.5f)
-      var_2 = L * (1.0f + S);
-    else
-      var_2 = (L + S) - (S * L);
-
-    var_1 = 2.0f * L - var_2;
-
-    RGB[0] = Hue_2_RGB(var_1, var_2, H + (1.0f / 3.0f));
-    RGB[1] = Hue_2_RGB(var_1, var_2, H);
-    RGB[2] = Hue_2_RGB(var_1, var_2, H - (1.0f / 3.0f));
+    dt_aligned_pixel_t pixel = { in[j + 1], in[j + 1], in[j + 1], in[j + 1] };
+    _write_pixel(pixel, out + j, mask_color, in[j + 3] * alpha);
   }
 }
-
-static inline void LCH_2_Lab(const float *LCH, float *Lab)
+__DT_CLONE_TARGETS__
+static void _channel_display_false_color(const float *const restrict in, uint8_t *const restrict out,
+                                         const size_t buffsize, const float alpha,
+                                         dt_dev_pixelpipe_display_mask_t channel)
 {
-  Lab[0] = LCH[0];
-  Lab[1] = cosf(2.0f * M_PI * LCH[2]) * LCH[1];
-  Lab[2] = sinf(2.0f * M_PI * LCH[2]) * LCH[1];
-}
+  const dt_aligned_pixel_t mask_color = { 1.0f, 1.0f, 0.0f }; // yellow, "unused" element aids vectorization
 
-static inline void LCH_2_RGB(const float *LCH, float *RGB)
-{
-  float Lab[3], XYZ[3];
-  LCH_2_Lab(LCH, Lab);
-  dt_Lab_to_XYZ(Lab, XYZ);
-  dt_XYZ_to_sRGB_clipped(XYZ, RGB);
-}
-
-static inline void Lab_2_RGB(const float *Lab, float *RGB)
-{
-  float XYZ[3];
-  dt_Lab_to_XYZ(Lab, XYZ);
-  dt_XYZ_to_sRGB_clipped(XYZ, RGB);
-}
-
-static inline void false_color(float val, dt_dev_pixelpipe_display_mask_t channel, float *out)
-{
-  float in[3];
-
-  switch((channel & DT_DEV_PIXELPIPE_DISPLAY_ANY) & ~DT_DEV_PIXELPIPE_DISPLAY_OUTPUT)
+  switch(channel & DT_DEV_PIXELPIPE_DISPLAY_ANY & ~DT_DEV_PIXELPIPE_DISPLAY_OUTPUT)
   {
-    case DT_DEV_PIXELPIPE_DISPLAY_L:
-      in[0] = val * 100.0f;
-      in[1] = 0.0f;
-      in[2] = 0.0f;
-      Lab_2_RGB(in, out);
-      break;
     case DT_DEV_PIXELPIPE_DISPLAY_a:
-      in[0] = 80.0f;
-      in[1] = val * 256.0f - 128.0f;
-      in[2] = 0.0f;
-      Lab_2_RGB(in, out);
+      __OMP_PARALLEL_FOR_SIMD__(aligned(in, out: 64) aligned(mask_color: 16))
+      for(size_t j = 0; j < buffsize; j += 4)
+      {
+        dt_aligned_pixel_t xyz;
+        dt_aligned_pixel_t pixel;
+        // colors with "a" exceeding the range [-56,56] range will yield colors not representable in sRGB
+        const float value = fminf(fmaxf(in[j + 1] * 256.0f - 128.0f, -56.0f), 56.0f);
+        const dt_aligned_pixel_t lab = { 79.0f - value * (11.0f / 56.0f), value, 0.0f, 0.0f };
+        dt_Lab_to_XYZ(lab, xyz);
+        _XYZ_to_REC_709_normalized(xyz, pixel, 0.75f);
+        _write_pixel(pixel, out + j, mask_color, in[j + 3] * alpha);
+      }
       break;
     case DT_DEV_PIXELPIPE_DISPLAY_b:
-      in[0] = 80.0f;
-      in[1] = 0.0f;
-      in[2] = val * 256.0f - 128.0f;
-      Lab_2_RGB(in, out);
+      __OMP_PARALLEL_FOR_SIMD__(aligned(in, out: 64) aligned(mask_color: 16))
+      for(size_t j = 0; j < buffsize; j += 4)
+      {
+        dt_aligned_pixel_t xyz, pixel;
+        // colors with "b" exceeding the range [-65,65] range will yield colors not representable in sRGB
+        const float value = fminf(fmaxf(in[j + 1] * 256.0f - 128.0f, -65.0f), 65.0f);
+        const dt_aligned_pixel_t lab = { 60.0f + value * (2.0f / 65.0f), 0.0f, value, 0.0f };
+        dt_Lab_to_XYZ(lab, xyz);
+        _XYZ_to_REC_709_normalized(xyz, pixel, 0.75f);
+        _write_pixel(pixel, out + j, mask_color, in[j + 3] * alpha);
+      }
       break;
     case DT_DEV_PIXELPIPE_DISPLAY_R:
-      out[0] = val;
-      out[1] = out[2] = 0.0f;
+      __OMP_PARALLEL_FOR_SIMD__(aligned(in, out: 64) aligned(mask_color: 16))
+      for(size_t j = 0; j < buffsize; j += 4)
+      {
+        const dt_aligned_pixel_t pixel = { in[j + 1], 0.0f, 0.0f, 0.0f };
+        _write_pixel(pixel, out + j, mask_color, in[j + 3] * alpha);
+      }
       break;
     case DT_DEV_PIXELPIPE_DISPLAY_G:
-      out[1] = val;
-      out[0] = out[2] = 0.0f;
+      __OMP_PARALLEL_FOR_SIMD__(aligned(in, out: 64) aligned(mask_color: 16))
+      for(size_t j = 0; j < buffsize; j += 4)
+      {
+        const dt_aligned_pixel_t pixel = { 0.0f, in[j + 1], 0.0f, 0.0f };
+        _write_pixel(pixel, out + j, mask_color, in[j + 3] * alpha);
+      }
       break;
     case DT_DEV_PIXELPIPE_DISPLAY_B:
-      out[2] = val;
-      out[0] = out[1] = 0.0f;
+      __OMP_PARALLEL_FOR_SIMD__(aligned(in, out: 64) aligned(mask_color: 16))
+      for(size_t j = 0; j < buffsize; j += 4)
+      {
+        const dt_aligned_pixel_t pixel = { 0.0f, 0.0f, in[j + 1], 0.0f };
+        _write_pixel(pixel, out + j, mask_color, in[j + 3] * alpha);
+      }
       break;
     case DT_DEV_PIXELPIPE_DISPLAY_LCH_C:
-      in[0] = 80.0f;
-      in[1] = val * 128.0f * sqrtf(2.0f);
-      in[2] = 0.9111f;
-      LCH_2_RGB(in, out);
+    case DT_DEV_PIXELPIPE_DISPLAY_HSL_S:
+    case DT_DEV_PIXELPIPE_DISPLAY_JzCzhz_Cz:
+      __OMP_PARALLEL_FOR_SIMD__(aligned(in, out: 64) aligned(mask_color: 16))
+      for(size_t j = 0; j < buffsize; j += 4)
+      {
+        const dt_aligned_pixel_t pixel = { 0.5f, 0.5f * (1.0f - in[j + 1]), 0.5f, 0.0f };
+        _write_pixel(pixel, out + j, mask_color, in[j + 3] * alpha);
+      }
       break;
     case DT_DEV_PIXELPIPE_DISPLAY_LCH_h:
-      in[0] = 50.0f;
-      in[1] = 0.25f * 128.0f * sqrtf(2.0f);
-      in[2] = val;
-      LCH_2_RGB(in, out);
+      __OMP_PARALLEL_FOR_SIMD__(aligned(in, out: 64) aligned(mask_color: 16))
+      for(size_t j = 0; j < buffsize; j += 4)
+      {
+        dt_aligned_pixel_t lch = { 65.0f, 37.0f, in[j + 1], 0.0f };
+        dt_aligned_pixel_t lab, xyz, pixel;
+        dt_LCH_2_Lab(lch, lab);
+        lab[3] = 0.0f;
+        dt_Lab_to_XYZ(lab, xyz);
+        _XYZ_to_REC_709_normalized(xyz, pixel, 0.75f);
+        _write_pixel(pixel, out + j, mask_color, in[j + 3] * alpha);
+      }
       break;
     case DT_DEV_PIXELPIPE_DISPLAY_HSL_H:
-      in[0] = val;
-      in[1] = 1.0f;
-      in[2] = 0.5f;
-      HSL_2_RGB(in, out);
+      __OMP_PARALLEL_FOR__()
+      for(size_t j = 0; j < buffsize; j += 4)
+      {
+        dt_aligned_pixel_t hsl = { in[j + 1], 0.5f, 0.5f, 0.0f };
+        dt_aligned_pixel_t pixel;
+        dt_HSL_2_RGB(hsl, pixel);
+        _normalize_color(pixel, 0.75f);
+        _write_pixel(pixel, out + j, mask_color, in[j + 3] * alpha);
+      }
       break;
-    case DT_DEV_PIXELPIPE_DISPLAY_HSL_S:
-      in[0] = 0.8333f;
-      in[1] = val;
-      in[2] = 0.5f;
-      HSL_2_RGB(in, out);
+    case DT_DEV_PIXELPIPE_DISPLAY_JzCzhz_hz:
+      __OMP_PARALLEL_FOR__()
+      for(size_t j = 0; j < buffsize; j += 4)
+      {
+        const dt_aligned_pixel_t JzCzhz = { 0.011f, 0.01f, in[j + 1] };
+        dt_aligned_pixel_t JzAzBz;
+        dt_aligned_pixel_t XYZ_D65;
+        dt_aligned_pixel_t pixel;
+        dt_JzCzhz_2_JzAzBz(JzCzhz, JzAzBz);
+        dt_JzAzBz_2_XYZ(JzAzBz, XYZ_D65);
+        dt_XYZ_to_Rec709_D65(XYZ_D65, pixel);
+        _normalize_color(pixel, 0.75f);
+        _write_pixel(pixel, out + j, mask_color, in[j + 3] * alpha);
+      }
       break;
-    case DT_DEV_PIXELPIPE_DISPLAY_HSL_l:
-      in[0] = 0.0f;
-      in[1] = 0.0f;
-      in[2] = val;
-      HSL_2_RGB(in, out);
-      break;
+    case DT_DEV_PIXELPIPE_DISPLAY_L:
     case DT_DEV_PIXELPIPE_DISPLAY_GRAY:
+    case DT_DEV_PIXELPIPE_DISPLAY_HSL_l:
+    case DT_DEV_PIXELPIPE_DISPLAY_JzCzhz_Jz:
     default:
-      out[0] = out[1] = out[2] = val;
+      _channel_display_monochrome(in, out, buffsize, alpha);
       break;
   }
 }
-
-void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const i, void *const o,
-             const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+__DT_CLONE_TARGETS__
+static void _mask_display(const float *const restrict in, uint8_t *const restrict out, const size_t buffsize,
+                          const float alpha)
 {
-  const int ch = piece->colors;
-
-  const dt_dev_pixelpipe_display_mask_t mask_display = piece->pipe->mask_display;
-  char *str = dt_conf_get_string("channel_display");
-  const int fcolor = !strcmp(str, "false color");
-  g_free(str);
-
-  if((mask_display & DT_DEV_PIXELPIPE_DISPLAY_CHANNEL) && (mask_display & DT_DEV_PIXELPIPE_DISPLAY_ANY) && fcolor)
-  {
-    const float yellow[3] = { 1.0f, 1.0f, 0.0f };
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-    dt_omp_firstprivate(ch, i, mask_display, o, roi_out, yellow) \
-    schedule(static)
-#endif
-    for(int k = 0; k < roi_out->height; k++)
+  const dt_aligned_pixel_t mask_color = { 1.0f, 1.0f, 0.0f, 0.0f };
+    __OMP_PARALLEL_FOR_SIMD__(aligned(in, out: 64) aligned(mask_color: 16))
+    for(size_t j = 0; j < buffsize; j+= 4)
     {
-      const float *in = ((float *)i) + (size_t)ch * k * roi_out->width;
-      uint8_t *out = ((uint8_t *)o) + (size_t)ch * k * roi_out->width;
-      for(int j = 0; j < roi_out->width; j++, in += ch, out += ch)
-      {
-        const float alpha = (mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK) ? in[3] : 0.0f;
-        float colors[3];
-        false_color(in[1], mask_display, colors);
-        for(int c = 0; c < 3; c++)
-        {
-          const float value = colors[c] * (1.0f - alpha) + yellow[c] * alpha;
-          out[2 - c] = ((uint8_t)(CLAMP(round(255.0f * value), 0x0, 0xff)));
-        }
-      }
+      const float gray = 0.3f * in[j + 0] + 0.59f * in[j + 1] + 0.11f * in[j + 2];
+      const dt_aligned_pixel_t pixel = { gray, gray, gray, gray };
+      const float hide = 1.0f - fminf(fmaxf(in[j + 3] * alpha, 0.0f), 1.0f);
+      _write_pixel(pixel, out + j, mask_color, hide);
+    }
+}
+__DT_CLONE_TARGETS__
+static void _copy_output(const float *const restrict in, uint8_t *const restrict out, const size_t buffsize)
+{
+  __OMP_PARALLEL_FOR_SIMD__(aligned(in, out: 64))
+  for(size_t j = 0; j < buffsize; j += 4)
+  {
+    // the output of this module is BGR(A) instead of RGBA, so we can't use for_each_channel
+    for(size_t c = 0; c < 3; c++)
+    {
+      out[j + 2 - c] = (uint8_t)(fminf(roundf(255.0f * fmaxf(in[j + c], 0.0f)), 255.0f));
     }
   }
-  else if((mask_display & DT_DEV_PIXELPIPE_DISPLAY_CHANNEL) && (mask_display & DT_DEV_PIXELPIPE_DISPLAY_ANY))
+}
+
+
+int process(struct dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece, const void *const i, void *const o)
+{
+  const dt_iop_roi_t *const roi_out = &piece->roi_out;
+  const dt_dev_pixelpipe_display_mask_t mask_display = pipe->mask_display;
+  const gboolean fcolor = dt_conf_is_equal("channel_display", "false color");
+
+  const size_t buffsize = (size_t)roi_out->width * roi_out->height * 4;
+  const float alpha = (mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK) ? 1.0f : 0.0f;
+
+  if((mask_display & DT_DEV_PIXELPIPE_DISPLAY_CHANNEL) && (mask_display & DT_DEV_PIXELPIPE_DISPLAY_ANY))
   {
-    const float yellow[3] = { 1.0f, 1.0f, 0.0f };
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-    dt_omp_firstprivate(ch, i, mask_display, o, roi_out, yellow) \
-    schedule(static)
-#endif
-    for(int k = 0; k < roi_out->height; k++)
+    if(fcolor)
     {
-      const float *in = ((float *)i) + (size_t)ch * k * roi_out->width;
-      uint8_t *out = ((uint8_t *)o) + (size_t)ch * k * roi_out->width;
-      for(int j = 0; j < roi_out->width; j++, in += ch, out += ch)
-      {
-        float alpha = (mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK) ? in[3] : 0.0f;
-        for(int c = 0; c < 3; c++)
-        {
-          const float value = in[1] * (1.0f - alpha) + yellow[c] * alpha;
-          out[2 - c] = ((uint8_t)(CLAMP(round(255.0f * value), 0x0, 0xff)));
-        }
-      }
+      _channel_display_false_color((const float *const restrict)i, (uint8_t *const restrict)o, buffsize, alpha,
+                                   mask_display);
+    }
+    else
+    {
+      _channel_display_monochrome((const float *const restrict)i, (uint8_t *const restrict)o, buffsize, alpha);
     }
   }
   else if(mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK)
   {
-    const float yellow[3] = { 1.0f, 1.0f, 0.0f };
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-    dt_omp_firstprivate(ch, i, o, roi_out, yellow) \
-    schedule(static)
-#endif
-    for(int k = 0; k < roi_out->height; k++)
-    {
-      const float *in = ((float *)i) + (size_t)ch * k * roi_out->width;
-      uint8_t *out = ((uint8_t *)o) + (size_t)ch * k * roi_out->width;
-      for(int j = 0; j < roi_out->width; j++, in += ch, out += ch)
-      {
-        const float gray = 0.3f * in[0] + 0.59f * in[1] + 0.11f * in[2];
-        const float alpha = in[3];
-        for(int c = 0; c < 3; c++)
-        {
-          const float value = gray * (1.0f - alpha) + yellow[c] * alpha;
-          out[2 - c] = ((uint8_t)(CLAMP(round(255.0f * value), 0x0, 0xff)));
-        }
-      }
-    }
+    _mask_display((const float *const restrict)i, (uint8_t *const restrict)o, buffsize, 1.0f);
   }
   else
   {
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-    dt_omp_firstprivate(ch, i, o, roi_out) \
-    schedule(static)
-#endif
-    for(int k = 0; k < roi_out->height; k++)
-    {
-      const float *in = ((float *)i) + (size_t)ch * k * roi_out->width;
-      uint8_t *out = ((uint8_t *)o) + (size_t)ch * k * roi_out->width;
-      for(int j = 0; j < roi_out->width; j++, in += ch, out += ch)
-      {
-        for(int c = 0; c < 3; c++) out[2 - c] = ((uint8_t)(CLAMP(round(255.0f * in[c]), 0x0, 0xff)));
-      }
-    }
+    _copy_output((const float *const restrict)i, (uint8_t *const restrict)o, buffsize);
   }
-}
 
+  return 0;
+}
 void init(dt_iop_module_t *module)
 {
   // module->data = malloc(sizeof(dt_iop_gamma_data_t));
@@ -302,13 +339,28 @@ void init(dt_iop_module_t *module)
   module->default_enabled = 1;
 }
 
-void cleanup(dt_iop_module_t *module)
+void init_pipe(struct dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  free(module->params);
-  module->params = NULL;
+  piece->data = NULL;
+  piece->data_size = 0;
 }
 
+void cleanup_pipe(struct dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
+{
+}
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+void commit_params(dt_iop_module_t *self, dt_iop_params_t *params, dt_dev_pixelpipe_t *pipe,
+                   dt_dev_pixelpipe_iop_t *piece)
+{
+  // Only GUI pipes return 8 bits unsigned integer BGRA
+  if(pipe->type == DT_DEV_PIXELPIPE_PREVIEW || pipe->type == DT_DEV_PIXELPIPE_FULL)
+    piece->enabled = 1;
+  else
+    piece->enabled = 0;
+}
+
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

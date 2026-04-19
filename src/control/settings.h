@@ -1,17 +1,28 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2010 johannes hanika.
-
+    Copyright (C) 2009-2012 johannes hanika.
+    Copyright (C) 2010-2011 Henrik Andersson.
+    Copyright (C) 2011 Robert Bieber.
+    Copyright (C) 2011, 2013-2014, 2016 Tobias Ellinghaus.
+    Copyright (C) 2012 Christian Tellefsen.
+    Copyright (C) 2012 José Carlos García Sogo.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2013 Pierre Le Magourou.
+    Copyright (C) 2016 Roman Lebedev.
+    Copyright (C) 2020 Pascal Obry.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2025 Aurélien PIERRE.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -23,14 +34,6 @@
 #include "control/signal.h"
 
 #include <inttypes.h>
-
-typedef enum dt_dev_zoom_t
-{
-  DT_ZOOM_FIT = 0,
-  DT_ZOOM_FILL = 1,
-  DT_ZOOM_1 = 2,
-  DT_ZOOM_FREE = 3
-} dt_dev_zoom_t;
 
 typedef char dt_dev_operation_t[20];
 
@@ -54,6 +57,8 @@ typedef enum dt_lib_filter_t
   DT_LIB_FILTER_REJECT = 7
 } dt_lib_filter_t;
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

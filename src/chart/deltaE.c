@@ -1,17 +1,21 @@
 /*
  *    This file is part of darktable,
- *    copyright (c) 2016 tobias ellinghaus.
- *
+ *    Copyright (C) 2016 johannes hanika.
+ *    Copyright (C) 2016 Tobias Ellinghaus.
+ *    Copyright (C) 2020 Pascal Obry.
+ *    Copyright (C) 2021 Ralf Brown.
+ *    Copyright (C) 2022 Martin Bařinka.
+ *    
  *    darktable is free software: you can redistribute it and/or modify
  *    it under the terms of the GNU General Public License as published by
  *    the Free Software Foundation, either version 3 of the License, or
  *    (at your option) any later version.
- *
+ *    
  *    darktable is distributed in the hope that it will be useful,
  *    but WITHOUT ANY WARRANTY; without even the implied warranty of
  *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  *    GNU General Public License for more details.
- *
+ *    
  *    You should have received a copy of the GNU General Public License
  *    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
  */
@@ -29,7 +33,7 @@
 #define RAD2DEG(rad) (rad * 180.0 / M_PI)
 
 // http://www.brucelindbloom.com/index.html?Eqn_DeltaE_CIE76.html
-float dt_colorspaces_deltaE_1976(float Lab0[3], float Lab1[3])
+float dt_colorspaces_deltaE_1976(dt_aligned_pixel_t Lab0, dt_aligned_pixel_t Lab1)
 {
   float dE = 0.0;
   for(int i = 0; i < 3; i++)
@@ -41,7 +45,7 @@ float dt_colorspaces_deltaE_1976(float Lab0[3], float Lab1[3])
 }
 
 // http://www.brucelindbloom.com/index.html?Eqn_DeltaE_CIE2000.html
-float dt_colorspaces_deltaE_2000(float Lab0[3], float Lab1[3])
+float dt_colorspaces_deltaE_2000(dt_aligned_pixel_t Lab0, dt_aligned_pixel_t Lab1)
 {
   float L_ip = (Lab0[0] + Lab1[0]) * 0.5;
   float C1 = sqrtf(Lab0[1] * Lab0[1] + Lab0[2] * Lab0[2]);
@@ -90,7 +94,9 @@ float dt_colorspaces_deltaE_2000(float Lab0[3], float Lab1[3])
   return dE;
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
-// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces
-// modified;
+// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on
+

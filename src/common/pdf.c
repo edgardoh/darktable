@@ -1,17 +1,27 @@
 /*
  *    This file is part of darktable,
- *    copyright (c) 2015 tobias ellinghaus.
- *
+ *    Copyright (C) 2015-2016 Roman Lebedev.
+ *    Copyright (C) 2015-2017 Tobias Ellinghaus.
+ *    Copyright (C) 2017 Tobias Jakobs.
+ *    Copyright (C) 2019 Heiko Bauke.
+ *    Copyright (C) 2019 luzpaz.
+ *    Copyright (C) 2020 Hubert Kowalski.
+ *    Copyright (C) 2020 Pascal Obry.
+ *    Copyright (C) 2020 Ralf Brown.
+ *    Copyright (C) 2022 Aurélien PIERRE.
+ *    Copyright (C) 2022 Dan Torop.
+ *    Copyright (C) 2022 Martin Bařinka.
+ *    
  *    darktable is free software: you can redistribute it and/or modify
  *    it under the terms of the GNU General Public License as published by
  *    the Free Software Foundation, either version 3 of the License, or
  *    (at your option) any later version.
- *
+ *    
  *    darktable is distributed in the hope that it will be useful,
  *    but WITHOUT ANY WARRANTY; without even the implied warranty of
  *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  *    GNU General Public License for more details.
- *
+ *    
  *    You should have received a copy of the GNU General Public License
  *    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
  */
@@ -24,15 +34,15 @@
 // add the following define to compile this into a standalone test program:
 // #define STANDALONE
 // or use
-// gcc -W -Wall -std=c99 -lz -lm `pkg-config --cflags --libs glib-2.0` -g -O3 -fopenmp -DSTANDALONE -o darktable-pdf pdf.c
+// gcc -W -Wall -std=c99 -lz -lm `pkg-config --cflags --libs glib-2.0` -g -O3 -fopenmp -DSTANDALONE -o ansel-pdf pdf.c
 
 #ifdef HAVE_CONFIG_H
+#include "common/darktable.h"
 #include "config.h"
 #endif
 
 #define _XOPEN_SOURCE 700
 #include <errno.h>
-#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,8 +59,8 @@
 #endif
 
 #include "pdf.h"
-
-#define CLAMP_FLT(A) ((A) > (0.0f) ? ((A) < (1.0f) ? (A) : (1.0f)) : (0.0f))
+#include "common/math.h"
+#include "common/utility.h"
 
 #define SKIP_SPACES(s)  {while(*(s) == ' ')(s)++;}
 
@@ -62,7 +72,7 @@ int dt_pdf_parse_length(const char *str, float *length)
   int res = 0;
   char *nptr, *endptr;
 
-  if(str == NULL || length == NULL)
+  if(IS_NULL_PTR(str) || IS_NULL_PTR(length))
     return 0;
 
   SKIP_SPACES(str);
@@ -71,7 +81,7 @@ int dt_pdf_parse_length(const char *str, float *length)
 
   *length =  g_ascii_strtod(nptr, &endptr);
 
-  if(endptr == NULL || errno == ERANGE)
+  if(IS_NULL_PTR(endptr) || errno == ERANGE)
     goto end;
 
   // 0 is 0 is 0, why should we care about the unit?
@@ -98,7 +108,7 @@ int dt_pdf_parse_length(const char *str, float *length)
   }
 
 end:
-  g_free(nptr);
+  dt_free(nptr);
   return res;
 }
 
@@ -111,7 +121,7 @@ int dt_pdf_parse_paper_size(const char *str, float *width, float *height)
   gboolean width_has_unit = FALSE;
   char *ptr, *nptr, *endptr;
 
-  if(str == NULL || width == NULL || height == NULL)
+  if(IS_NULL_PTR(str) || IS_NULL_PTR(width) || IS_NULL_PTR(height))
     return 0;
 
   // first check if this is a well known size
@@ -132,7 +142,7 @@ int dt_pdf_parse_paper_size(const char *str, float *width, float *height)
 
   *width =  g_ascii_strtod(nptr, &endptr);
 
-  if(endptr == NULL || *endptr == '\0' || errno == ERANGE || !isnormal(*width))
+  if(IS_NULL_PTR(endptr) || *endptr == '\0' || errno == ERANGE || !isnormal(*width))
     goto end;
 
   nptr = endptr;
@@ -164,7 +174,7 @@ int dt_pdf_parse_paper_size(const char *str, float *width, float *height)
 
   *height =  g_ascii_strtod(nptr, &endptr);
 
-  if(endptr == NULL || *endptr == '\0' || errno == ERANGE || !isnormal(*height))
+  if(IS_NULL_PTR(endptr) || *endptr == '\0' || errno == ERANGE || !isnormal(*height))
     goto end;
 
   nptr = endptr;
@@ -185,7 +195,7 @@ int dt_pdf_parse_paper_size(const char *str, float *width, float *height)
   }
 
 end:
-  g_free(ptr);
+  dt_free(ptr);
   return res;
 }
 
@@ -200,7 +210,7 @@ static void _pdf_set_offset(dt_pdf_t *pdf, int id, size_t offset)
   if(id >= pdf->n_offsets)
   {
     pdf->n_offsets = MAX(pdf->n_offsets * 2, id);
-    pdf->offsets = realloc(pdf->offsets, pdf->n_offsets * sizeof(size_t));
+    pdf->offsets = realloc(pdf->offsets, sizeof(size_t) * pdf->n_offsets);
   }
   pdf->offsets[id] = offset;
 }
@@ -208,12 +218,12 @@ static void _pdf_set_offset(dt_pdf_t *pdf, int id, size_t offset)
 dt_pdf_t *dt_pdf_start(const char *filename, float width, float height, float dpi, dt_pdf_stream_encoder_t default_encoder)
 {
   dt_pdf_t *pdf = calloc(1, sizeof(dt_pdf_t));
-  if(!pdf) return NULL;
+  if(IS_NULL_PTR(pdf)) return NULL;
 
   pdf->fd = g_fopen(filename, "wb");
-  if(!pdf->fd)
+  if(IS_NULL_PTR(pdf->fd))
   {
-    free(pdf);
+    dt_free(pdf);
     return NULL;
   }
 
@@ -280,13 +290,13 @@ static size_t _pdf_stream_encoder_Flate(dt_pdf_t *pdf, const unsigned char *data
 
   if(result != Z_OK)
   {
-    free(buffer);
+    dt_free(buffer);
     return 0;
   }
 
   fwrite(buffer, 1, destLen, pdf->fd);
 
-  free(buffer);
+  dt_free(buffer);
   return destLen;
 }
 
@@ -302,39 +312,21 @@ static size_t _pdf_write_stream(dt_pdf_t *pdf, dt_pdf_stream_encoder_t encoder, 
       stream_size = _pdf_stream_encoder_Flate(pdf, data, len);
       break;
   }
-  pdf->bytes_written += stream_size;
   return stream_size;
 }
 
 int dt_pdf_add_icc(dt_pdf_t *pdf, const char *filename)
 {
-  FILE *in = g_fopen(filename, "rb");
-  if(!in) return 0;
-
-  fseek(in, 0, SEEK_END);
-  ssize_t file_size = ftell(in);
-  fseek(in, 0, SEEK_SET);
-
-  if(file_size < 0)
+  size_t len;
+  unsigned char *data = (unsigned char *)dt_read_file(filename, &len);
+  if (data)
   {
-    fclose(in);
-    return 0;
+    int icc_id = dt_pdf_add_icc_from_data(pdf, data, len);
+    dt_free(data);
+    return icc_id;
   }
-
-  unsigned char *data = (unsigned char *)malloc(file_size);
-  size_t len = fread(data, 1, file_size, in);
-  fclose(in);
-  if(len != file_size)
-  {
-    free(data);
+  else
     return 0;
-  }
-
-  int icc_id = dt_pdf_add_icc_from_data(pdf, data, len);
-
-  free(data);
-
-  return icc_id;
 }
 
 int dt_pdf_add_icc_from_data(dt_pdf_t *pdf, const unsigned char *data, size_t size)
@@ -380,18 +372,18 @@ int dt_pdf_add_icc_from_data(dt_pdf_t *pdf, const unsigned char *data, size_t si
 
 // this adds an image to the pdf file and returns the info needed to reference it later.
 // if icc_id is 0 then we suppose the pixel data to be in output device space, otherwise the ICC profile object is referenced.
-// if image == NULL only the outline can be shown later
+// if IS_NULL_PTR(image) only the outline can be shown later
 dt_pdf_image_t *dt_pdf_add_image(dt_pdf_t *pdf, const unsigned char *image, int width, int height, int bpp, int icc_id, float border)
 {
   size_t stream_size = 0;
   size_t bytes_written = 0;
 
   dt_pdf_image_t *pdf_image = calloc(1, sizeof(dt_pdf_image_t));
-  if(!pdf_image) return NULL;
+  if(IS_NULL_PTR(pdf_image)) return NULL;
 
   pdf_image->width = width;
   pdf_image->height = height;
-  pdf_image->outline_mode = (image == NULL);
+  pdf_image->outline_mode = (IS_NULL_PTR(image));
   // no need to do fancy math here:
   pdf_image->bb_x = border;
   pdf_image->bb_y = border;
@@ -435,10 +427,10 @@ dt_pdf_image_t *dt_pdf_add_image(dt_pdf_t *pdf, const unsigned char *image, int 
   );
 
   // the stream
-  stream_size = _pdf_write_stream(pdf, pdf->default_encoder, image, width * height * 3 * (bpp / 8));
+  stream_size = _pdf_write_stream(pdf, pdf->default_encoder, image, (size_t)3 * (bpp / 8) * width * height);
   if(stream_size == 0)
   {
-    free(pdf_image);
+    dt_free(pdf_image);
     return NULL;
   }
   bytes_written += stream_size;
@@ -466,7 +458,7 @@ dt_pdf_image_t *dt_pdf_add_image(dt_pdf_t *pdf, const unsigned char *image, int 
 dt_pdf_page_t *dt_pdf_add_page(dt_pdf_t *pdf, dt_pdf_image_t **images, int n_images)
 {
   dt_pdf_page_t *pdf_page = calloc(1, sizeof(dt_pdf_page_t));
-  if(!pdf_page) return NULL;
+  if(IS_NULL_PTR(pdf_page)) return NULL;
   pdf_page->object_id = pdf->next_id++;
   int content_id = pdf->next_id++;
   int length_id = pdf->next_id++;
@@ -558,7 +550,7 @@ dt_pdf_page_t *dt_pdf_add_page(dt_pdf_t *pdf, dt_pdf_image_t **images, int n_ima
       translate_x += scale_y;
     }
 
-    // unfortunately regular fprintf honours the decimal separator as set by the current locale,
+    // unfortunately regular fprintf honors the decimal separator as set by the current locale,
     // we want '.' in all cases though.
     char translate_x_str[G_ASCII_DTOSTR_BUF_SIZE];
     char translate_y_str[G_ASCII_DTOSTR_BUF_SIZE];
@@ -733,9 +725,9 @@ time_error:
   if(*time_str)
   {
     bytes_written += fprintf(pdf->fd,
-      "/CreationDate (%1$s)\n"
-      "/ModDate (%1$s)\n",
-      time_str
+      "/CreationDate (%s)\n"
+      "/ModDate (%s)\n",
+      time_str, time_str
     );
   }
   bytes_written += fprintf(pdf->fd, "/Producer (%s https://www.darktable.org)\n"
@@ -773,8 +765,8 @@ time_error:
           pdf->bytes_written);
 
   fclose(pdf->fd);
-  free(pdf->offsets);
-  free(pdf);
+  dt_free(pdf->offsets);
+  dt_free(pdf);
 }
 
 #ifdef STANDALONE
@@ -784,7 +776,7 @@ float * read_ppm(const char * filename, int * wd, int * ht)
 {
   FILE *f = g_fopen(filename, "rb");
 
-  if(!f)
+  if(IS_NULL_PTR(f))
   {
     fprintf(stderr, "can't open input file\n");
     return NULL;
@@ -810,18 +802,16 @@ float * read_ppm(const char * filename, int * wd, int * ht)
     if(res != width * height)
     {
       fprintf(stderr, "error reading 8 bit PPM\n");
-      free(tmp);
-      free(image);
+      dt_free(tmp);
+      dt_free(image);
       fclose(f);
       return NULL;
     }
     // and transform it into 0..1 range
-    #ifdef _OPENMP
-    #pragma omp parallel for schedule(static) default(none) shared(image, tmp, width, height, max)
-    #endif
+    __OMP_PARALLEL_FOR__()
     for(int i = 0; i < width * height * 3; i++)
       image[i] = (float)tmp[i] / max;
-    free(tmp);
+    dt_free(tmp);
   }
   else
   {
@@ -831,24 +821,20 @@ float * read_ppm(const char * filename, int * wd, int * ht)
     if(res != width * height)
     {
       fprintf(stderr, "error reading 16 bit PPM\n");
-      free(tmp);
-      free(image);
+      dt_free(tmp);
+      dt_free(image);
       fclose(f);
       return NULL;
     }
     // swap byte order
-    #ifdef _OPENMP
-    #pragma omp parallel for schedule(static) default(none) shared(tmp, width, height)
-    #endif
+    __OMP_PARALLEL_FOR__()
     for(int k = 0; k < 3 * width * height; k++)
       tmp[k] = ((tmp[k] & 0xff) << 8) | (tmp[k] >> 8);
     // and transform it into 0..1 range
-    #ifdef _OPENMP
-    #pragma omp parallel for schedule(static) default(none) shared(image, tmp, max, width, height)
-    #endif
+    __OMP_PARALLEL_FOR__()
     for(int i = 0; i < width * height * 3; i++)
       image[i] = (float)tmp[i] / max;
-    free(tmp);
+    dt_free(tmp);
   }
   fclose(f);
 
@@ -891,23 +877,20 @@ int main(int argc, char *argv[])
   {
     int width, height;
     float *image = read_ppm(argv[i + 1], &width, &height);
-    if(!image) exit(1);
-    uint16_t *data = (uint16_t *)malloc(width * height * 3 * sizeof(uint16_t));
-    if(!data)
+    if(IS_NULL_PTR(image)) exit(1);
+    uint16_t *data = (uint16_t *)malloc(sizeof(uint16_t) * 3 * width * height);
+    if(IS_NULL_PTR(data))
     {
-      free(image);
+      dt_free(image);
       exit(1);
     }
-
-#ifdef _OPENMP
-  #pragma omp parallel for schedule(static) default(none) shared(image, data, width, height)
-#endif
+    __OMP_PARALLEL_FOR__()
     for(int i = 0; i < width * height * 3; i++)
-      data[i] = CLAMP_FLT(image[i]) * 65535;
+      data[i] = CLIP(image[i]) * 65535;
 
     images[i] = dt_pdf_add_image(pdf, (unsigned char *)data, width, height, 16, icc_id, border);
-    free(image);
-    free(data);
+    dt_free(image);
+    dt_free(data);
   }
 
   // add pages with one image each, filling the page minus borders
@@ -948,15 +931,17 @@ int main(int argc, char *argv[])
   dt_pdf_finish(pdf, pages, n_pages);
 
   for(int i = 0; i < n_images; i++)
-    free(images[i]);
+    dt_free(images[i]);
   for(int i = 0; i < n_pages; i++)
-    free(pages[i]);
+    dt_free(pages[i]);
 
   return 0;
 }
 
 #endif // STANDALONE
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

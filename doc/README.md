@@ -1,74 +1,48 @@
-# darktable
+# Ansel Dev doc {#mainpage}
 
-This is darktable, a free raw photo viewer and organizer.
+[TOC]
 
-Build dependencies for many platforms are listed here:
+Welcome on the new [Ansel](https://ansel.photos) developer documentation. As it is brand-new, it is still in progress, but we are getting there.
 
-https://redmine.darktable.org/projects/darktable/wiki/Building_darktable_20
+## Getting started
 
-### Requirements
-In summary, you'll need:
+### Getting the source code
 
- - `gcc`, `g++`, GNU `make` and `cmake`
- - `gtk+-3.0` (and dependencies, e.g. `cairo`, `gdkpixbuf`, etc.)
- - `xml`, `pugixml`, `xslt` and `json` libraries
- - `png`, `jpeg`, `tiff`, `rsvg2` libraries
- - `sqlite3`, `exiv2`, `lensfun`, `lcms2`, `curl`
+You will need Git:
 
-Optionally, you might need for special features:
-
- - `libcups2` (for the print module)
- - `gphoto2` (for camera support, recommended)
- - `flickcurl` (for Flickr support)
- - SDL, SDL-image and Mesa OpenGL (to build darktable-viewer)
- - `osm-gps-map` and `libsoup` for geo tagging view
- - `lensfun` (lens distortion plugin)
- - OpenEXR for HDR export
- - `libsecret` for storing passwords
- - `libcolord-dev` `libcolord-gtk-dev` for colour profile support
- - `webp` and `openjpeg` libraries for WebP and JPEG 2000 support
- - GraphicsMagick library for TIFF-encoded EXIF thumbnails and LDR image format support
-
-### Build
-
-Then, type:
-
-```
-$ ./build.sh --prefix /usr --buildtype Release
-$ cd build && make install (or sudo make install)
-$ darktable
+```bash
+git clone --recurse-submodules https://github.com/aurelienpierreeng/ansel.git
 ```
 
-Optionally, to build the user manual:
+For cross-plateform building instructions, please refer to the [user doc](https://ansel.photos/en/doc/install/).
 
- - Java JDK, `gnome-doc-utils`, Saxon 6.5.x, FOP and ImageMagick
- - `xsltproc` and the DocBook XML DTD and XSL stylesheets
+### Getting in sync with the project
 
-Then, type:
+Who are our users ? What are we trying to to ? How do we tackle problems ? How do we manage the project and its priorities ? [Read the contributor section](https://ansel.photos/en/contribute).
 
-```
-$ cd build
-$ make darktable-usermanual
-$ evince doc/usermanual/darktable-usermanual.pdf
-```
+### Find issues to tackle
 
-Optionally, to build translations of the manual pages:
+- [TODO list](todo.html) from code `//TODO` and `//FIXME` comments,
+- [Github issues](https://github.com/aurelienpierreeng/ansel/issues)
 
- - PO for anything (`po4a`)
+## Scope and purpose of the present doc
 
-Other used packages (supplied in the source tree):
+At this stage, the present documentation is mostly the API reference automatically built by Doxygen from the (few) docstrings found in the source code, in particular in `.h` header files. Those documented objects aim at being reusable, so a documentation makes them public.
 
- - RawSpeed
- - Lua 5.2 and LuaAutoc (although the local system version can be used instead)
+Dependencies and function calls graphs are also plotted for each object. These are useful to track bugs through the chain of callings without having to grep them in the code, in a less graphical way. They also show the shitshow inherited from upstream Darktable in terms of non-modular modules : you see how everything includes everything, so the spaghetti code becomes quite literally visible.
 
-Darktable has OpenCL support for graphics cards with:
+As time will go, we will add real dev documentation, explaining how the core tasks are handled, based on what assumptions and covering what use cases. This should prevent re-implementing the same feature, sometimes 4 times or more, as was seen in Darktable since 2020.
 
- - at least 1GB graphics RAM (more is better)
- - a modern AMD or nVidia chipset
- - proprietary drivers from the manufacturer loaded (currently no open opencl
-   drivers support all of the features that darktable needs)
+## Useful links
 
-Enjoy!
-
-Send any bug reports to the mailing list: darktable-dev@lists.darktable.org
-Find more information on the web: https://www.darktable.org/
+- [User documentation](https://ansel.photos/en/doc/), in particular:
+    - [Build and test on Linux](https://ansel.photos/en/doc/install/linux)
+    - [Build and test on Windows](https://ansel.photos/en/doc/install/linux)
+- [Contributing guidelines](https://ansel.photos/en/contribute/), in particular:
+    - [Project organization](https://ansel.photos/en/contribute/organization/)
+    - [Translating](https://ansel.photos/en/contribute/translating/)
+    - [Coding style](https://ansel.photos/en/contribute/coding-style/)
+- [Project news](https://ansel.photos/en/news/)
+- [Community forum](https://community.ansel.photos/)
+- [Matrix chatrooms](https://app.element.io/#/room/#ansel:matrix.org)
+- [Support](https://ansel.photos/en/support/)

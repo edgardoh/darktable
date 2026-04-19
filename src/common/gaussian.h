@@ -1,17 +1,23 @@
 /*
     This file is part of darktable,
-    copyright (c) 2012 Ulrich Pegelow.
-
+    Copyright (C) 2012, 2017 Ulrich Pegelow.
+    Copyright (C) 2014, 2016 Tobias Ellinghaus.
+    Copyright (C) 2015-2016 Roman Lebedev.
+    Copyright (C) 2020 Aurélien PIERRE.
+    Copyright (C) 2020 Pascal Obry.
+    Copyright (C) 2021 Ralf Brown.
+    Copyright (C) 2022 Martin Bařinka.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -24,9 +30,9 @@
 
 typedef enum dt_gaussian_order_t
 {
-  DT_IOP_GAUSSIAN_ZERO = 0,
-  DT_IOP_GAUSSIAN_ONE = 1,
-  DT_IOP_GAUSSIAN_TWO = 2
+  DT_IOP_GAUSSIAN_ZERO = 0, // $DESCRIPTION: "order 0"
+  DT_IOP_GAUSSIAN_ONE = 1,  // $DESCRIPTION: "order 1"
+  DT_IOP_GAUSSIAN_TWO = 2   // $DESCRIPTION: "order 2"
 } dt_gaussian_order_t;
 
 
@@ -44,6 +50,9 @@ dt_gaussian_t *dt_gaussian_init(const int width, const int height, const int cha
                                 const float *min, const float sigma, const int order);
 
 size_t dt_gaussian_memory_use(const int width, const int height, const int channels);
+#ifdef HAVE_OPENCL
+size_t dt_gaussian_memory_use_cl(const int width, const int height, const int channels);
+#endif
 
 size_t dt_gaussian_singlebuffer_size(const int width, const int height, const int channels);
 
@@ -89,6 +98,9 @@ cl_int dt_gaussian_blur_cl(dt_gaussian_cl_t *g, cl_mem dev_in, cl_mem dev_out);
 void dt_gaussian_free_cl(dt_gaussian_cl_t *g);
 #endif
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on
+

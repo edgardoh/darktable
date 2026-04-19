@@ -1,4 +1,29 @@
 #!/usr/bin/env perl
+#   This file is part of darktable,
+#   Copyright (C) 2012, 2014, 2018 Tobias Ellinghaus.
+#   Copyright (C) 2020 Hubert Kowalski.
+#   
+#   darktable is free software: you can redistribute it and/or modify
+#   it under the terms of the GNU General Public License as published by
+#   the Free Software Foundation, either version 3 of the License, or
+#   (at your option) any later version.
+#   
+#   darktable is distributed in the hope that it will be useful,
+#   but WITHOUT ANY WARRANTY; without even the implied warranty of
+#   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#   GNU General Public License for more details.
+#   
+#   You should have received a copy of the GNU General Public License
+#   along with darktable.  If not, see <http://www.gnu.org/licenses/>.
+#   
+#   
+#   
+#   
+#   
+#   
+#   
+#   
+#   
 use File::Temp qw/ tempfile tempdir /;
 
 $ICONWIDTH = 50;
@@ -144,7 +169,7 @@ print TESTC <<EOF;
 EOF
 
 # compile & run the .c file
-system("gcc `pkg-config --cflags --libs gtk+-2.0` -lm -std=c99 -I$srcdir -o $tempdir/test $tempdir/test.c $srcdir/dtgtk/paint.c");
+system("gcc `pkg-config --cflags --libs gtk+-3.0 json-glib-1.0` -lm -std=c99 -I$srcdir -o $tempdir/test $tempdir/test.c $srcdir/dtgtk/paint.c");
 system("$tempdir/test");
 
 print "show_icons_in_paint_c.png created in the current directory\n";

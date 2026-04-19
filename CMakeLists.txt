@@ -1,35 +1,80 @@
-cmake_minimum_required(VERSION 3.4.0)
+cmake_minimum_required(VERSION 3.19)
 
 cmake_policy(SET CMP0011 NEW)
 cmake_policy(SET CMP0025 NEW)
-cmake_policy(SET CMP0048 OLD) # don't touch PROJECT_VERSION/VERSION
-
-#
-# Avoid source tree pollution
-#
-set(CMAKE_DISABLE_SOURCE_CHANGES ON)
-set(CMAKE_DISABLE_IN_SOURCE_BUILD ON)
-
-If(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
-  message(FATAL_ERROR "In-source builds are not permitted. Make a separate folder for building:\nmkdir build; cd build; cmake ..\nBefore that, remove the files already created:\nrm -rf CMakeCache.txt CMakeFiles")
-endif(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
+cmake_policy(SET CMP0048 NEW)
+cmake_policy(SET CMP0067 NEW)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake/modules/")
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake/")
 
-project(darktable CXX C)
+### Add defaults for cmake
+# These defaults need to be included before the project() call.
+include(DefineCMakeDefaults)
 
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+option(DT_MACOS_UNIVERSAL "Build universal macOS binaries" OFF)
+
+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin" AND DT_MACOS_UNIVERSAL)
+  set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "Build universal Apple binaries" FORCE)
+endif()
+
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
+  message(FATAL_ERROR "In-source builds are not permitted. Make a separate folder for building:\nmkdir build; cd build; cmake ..\nBefore that, remove the files already created:\nrm -rf CMakeCache.txt CMakeFiles")
+endif(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
+
+if(DEFINED PROJECT_VERSION)
+  project(ansel VERSION ${PROJECT_VERSION} LANGUAGES CXX C)
+else()
+  # Actual version string will be generated from git later
+  project(ansel VERSION 0 LANGUAGES CXX C)
+endif()
+
+set(CMAKE_C_STANDARD 11)
+
+# Shell to use for scripts (prefer bash for bash-specific scripts)
+if(WIN32)
+  if(CMAKE_SH)
+    set(ANSEL_SH_EXECUTABLE "${CMAKE_SH}")
+  else()
+    find_program(ANSEL_SH_EXECUTABLE sh)
+  endif()
+else()
+  find_program(ANSEL_SH_EXECUTABLE bash)
+  if(NOT ANSEL_SH_EXECUTABLE)
+    set(ANSEL_SH_EXECUTABLE "/bin/sh")
+  endif()
+endif()
+
+# Generated files in the build tree (shared across subdirectories)
+set(ANSEL_AUTHORS_FILE "${CMAKE_BINARY_DIR}/AUTHORS")
+
+# Ensure AUTHORS exists at install time (fallbacks to static AUTHORS if needed)
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/cmake")
+file(GENERATE
+  OUTPUT "${CMAKE_BINARY_DIR}/cmake/install_generate_authors.cmake"
+  CONTENT
+"execute_process(
+  COMMAND \"${CMAKE_COMMAND}\"
+    -DANSEL_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"
+    -DANSEL_AUTHORS_FILE=\"${ANSEL_AUTHORS_FILE}\"
+    -DANSEL_SH_EXECUTABLE=\"${ANSEL_SH_EXECUTABLE}\"
+    -DANSEL_BASE=release-3.9.0
+    -DANSEL_HEAD=HEAD
+    -P \"${CMAKE_SOURCE_DIR}/tools/generate-authors.cmake\"
+)
+"
+)
+install(SCRIPT "${CMAKE_BINARY_DIR}/cmake/install_generate_authors.cmake")
 
 # Allow forcing the C/CPP compiler that is actually used during the compilation
 # to something other than what is used by the cmake run. This is useful when
 # the compiler for some reason breaks the initial cmake checks but works fine
-# for actually compiling darktable. This allows building darktable using
+# for actually compiling ansel. This allows building ansel using
 # afl-clang-fast achieving a >4x speedup in fuzzing.
-IF(DEFINED DT_FORCE_C_COMPILER)
+if(DEFINED DT_FORCE_C_COMPILER)
   set(CMAKE_C_COMPILER ${DT_FORCE_C_COMPILER})
 endif()
-IF(DEFINED DT_FORCE_CXX_COMPILER)
+if(DEFINED DT_FORCE_CXX_COMPILER)
   set(CMAKE_CXX_COMPILER ${DT_FORCE_CXX_COMPILER})
 endif()
 
@@ -41,20 +86,60 @@ include(DefineOptions.cmake)
 # Some defaults are set for OpenBSD as well (info and man pages).
 
 include(GNUInstallDirs)
+include(FeatureSummary)
 
-if (USE_OPENMP)
-    if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR
-        CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+# Those are used to allow to copy program to other dir after installing. To
+# archieve this, 2 requirements are needed:
+#
+# 1. Binaries and libraries must be relocatable. We achieve this by using RPATH.
+# 2. Program must load libraries and resources relativly from where it is, so
+#    with Requirement 1 we could copy the installed files anywhere to run, just
+#    keep the strucrure. That's why we need such REL_* here.
+#
+# We will use REL_* in program to load files relatively, that is done by C code.
+# XXX(AZ): Some people may set `CMAKE_INSTALL_BINDIR` to absolute path, we
+#          should warn that this is not supported.
+get_filename_component(CMAKE_INSTALL_BINDIR_ABS "${CMAKE_INSTALL_FULL_BINDIR}" REALPATH "${CMAKE_INSTALL_PREFIX}")
+# Get relative dir name from system install dirs.
+file(RELATIVE_PATH REL_BIN_TO_LIBDIR    ${CMAKE_INSTALL_FULL_BINDIR} "${CMAKE_INSTALL_FULL_LIBDIR}")
+file(RELATIVE_PATH REL_BIN_TO_SHAREDIR  ${CMAKE_INSTALL_FULL_BINDIR} "${CMAKE_INSTALL_FULL_DATADIR}")
+file(RELATIVE_PATH REL_BIN_TO_LOCALEDIR ${CMAKE_INSTALL_FULL_BINDIR} "${CMAKE_INSTALL_FULL_LOCALEDIR}")
+# MODULEDIR is where we put all libraries that will be loaded dynamically at
+# runtime, so it is `${LIBDIR}/ansel`.
+set(REL_BIN_TO_MODULEDIR "${REL_BIN_TO_LIBDIR}/ansel")
+set(REL_BIN_TO_DATADIR   "${REL_BIN_TO_SHAREDIR}/ansel")
 
-        # Clang has an option to specify the OpenMP standard to use. Specify it.
-        # FIXME: Implement this in FindOpenMP.cmake
-        set(OPENMP_VERSION_SPECIFIER "-fopenmp-version=40")
+# https://medium.com/@alasher/colored-c-compiler-output-with-ninja-clang-gcc-10bfe7f2b949
+if(FORCE_COLORED_OUTPUT)
+  if("${CMAKE_CXX_COMPILER_ID}" STREQUAL "GNU")
+    add_compile_options(-fdiagnostics-color=always)
+  elseif("${CMAKE_CXX_COMPILER_ID}" STREQUAL "Clang")
+    add_compile_options(-fcolor-diagnostics)
+  endif()
+endif()
 
-        set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${OPENMP_VERSION_SPECIFIER}")
-        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OPENMP_VERSION_SPECIFIER}")
-    endif()
+# Unify the RPATH origin.
+# Those 2 vars need to be TRUE to let CMake obey the INSTALL_RPATH we set.
+set(CMAKE_SKIP_BUILD_RPATH TRUE)
+set(CMAKE_BUILD_WITH_INSTALL_RPATH TRUE)
+if(APPLE)
+  set(CMAKE_MACOSX_RPATH ON)
+  set(RPATH_ORIGIN @loader_path)
+else()
+  set(RPATH_ORIGIN $ORIGIN)
+endif()
 
-    find_package(OpenMP 4.0 REQUIRED)
+if(USE_OPENMP)
+  find_package(OpenMP 4.5 REQUIRED)
+endif()
+
+# Check for base threading library
+set(CMAKE_THREAD_PREFER_PTHREAD TRUE)
+find_package(Threads REQUIRED)
+
+# Fail if returned library is not pthread
+if(NOT CMAKE_USE_PTHREADS_INIT)
+  message(FATAL_ERROR "POSIX threads: not found")
 endif()
 
 include(ConfigureChecks.cmake)
@@ -62,46 +147,55 @@ include(ConfigureChecks.cmake)
 include(CheckCCompilerFlag)
 
 # Check if this is source package build
-if(NOT IS_DIRECTORY ${CMAKE_SOURCE_DIR}/.git)
+if(NOT EXISTS ${CMAKE_SOURCE_DIR}/.git)
   set(SOURCE_PACKAGE 1)
 else()
   set(SOURCE_PACKAGE 0)
 endif()
 
-if(BUILD_SSE2_CODEPATHS)
-  CHECK_C_COMPILER_FLAG("-msse2" _MSSE2)
-  if(NOT _MSSE2)
-    MESSAGE(WARNING "Building of SSE2-optimized codepaths is enabled, but the compiler does not understand -msse2.")
-    set(BUILD_SSE2_CODEPATHS OFF)
-  endif()
-endif()
-
-MESSAGE(STATUS "Building SSE2-optimized codepaths: ${BUILD_SSE2_CODEPATHS}")
-
 #
 # Set platform defaults...
 #
 if(APPLE)
-	message("-- Mac OS X build detected, setting default features")
+  message("-- Mac OS X build detected, setting default features")
+  message("-- Apple target architectures: ${CMAKE_OSX_ARCHITECTURES}")
+  if(HAVE_APPLE_X86_TARGET_CLONES)
+    message("-- Apple x86_64 target_clones enabled")
+    add_compile_definitions(DT_APPLE_X86_TARGET_CLONES=1)
+  else()
+    message("-- Apple x86_64 target_clones disabled")
+  endif()
 
-	# prefer macports and/or user-installed libraries over system ones
-	LIST(APPEND CMAKE_PREFIX_PATH /opt/local /usr/local)
-	set(CMAKE_FIND_FRAMEWORK "LAST")
-	# except libstdc++ (only one linked via -l flag, not full path)
-	set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -L/usr/lib" CACHE STRING "" FORCE)
-	set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -L/usr/lib" CACHE STRING "" FORCE)
-	set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} -L/usr/lib" CACHE STRING "" FORCE)
-	mark_as_advanced(CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS CMAKE_MODULE_LINKER_FLAGS)
+  find_program(HOMEBREW_EXISTS "brew")
+  if(HOMEBREW_EXISTS)
+    execute_process(COMMAND brew --prefix OUTPUT_VARIABLE HOMEBREW_PREFIX)
+    string(STRIP "${HOMEBREW_PREFIX}" HOMEBREW_PREFIX)
+    message("-- Homebrew detected, setting CMAKE_PREFIX_PATH to ${HOMEBREW_PREFIX}")
+    list(APPEND CMAKE_PREFIX_PATH ${HOMEBREW_PREFIX})
+    # Explicitly add llvm, icu4c and libsoup@2 to prefix path
+    list(APPEND CMAKE_PREFIX_PATH ${HOMEBREW_PREFIX}/opt/llvm)
+    list(APPEND CMAKE_PREFIX_PATH ${HOMEBREW_PREFIX}/opt/icu4c)
+    list(APPEND CMAKE_PREFIX_PATH ${HOMEBREW_PREFIX}/opt/libsoup@2)
+  else()
+    message("-- Setting CMAKE_PREFIX_PATH to prefer MacPorts and/or user-installed libraries over system ones")
+    list(APPEND CMAKE_PREFIX_PATH /opt/local /usr/local)
+  endif()
+  set(CMAKE_FIND_FRAMEWORK "LAST")
+  # except libstdc++ (only one linked via -l flag, not full path)
+  set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -L/usr/lib")
+  set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -L/usr/lib")
+  set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} -L/usr/lib")
 
-	set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -D_DARWIN_C_SOURCE")
-	set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -D_DARWIN_C_SOURCE")
-	add_definitions("-DOS_OBJECT_USE_OBJC=0")
+  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -D_DARWIN_C_SOURCE")
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -D_DARWIN_C_SOURCE")
+  add_definitions("-DOS_OBJECT_USE_OBJC=0")
 endif(APPLE)
 
 include(compiler-versions)
 
 if(WIN32)
   message("-- Win32 build detected, setting default features")
+  set(CMAKE_FIND_LIBRARY_SUFFIXES .dll ${CMAKE_FIND_LIBRARY_SUFFIXES})
   set(USE_COLORD OFF)
   set(USE_KWALLET OFF)
   set(BUILD_CMSTEST OFF)
@@ -116,7 +210,8 @@ endif(WIN32)
 #
 # Set package version
 #
-file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/src/") # the src/ subdirectory won't exist yet
+# The src/ subdirectory in build dir won't exist yet.
+file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/src)
 
 # adds custom command to generate header containing version info.
 # takes 1 optional parameter - version override.
@@ -133,7 +228,7 @@ function(generate_version_gen_c)
 
   add_custom_target(
     create_version_gen ALL
-    COMMAND ${CMAKE_SOURCE_DIR}/tools/create_version_c.sh ${CMAKE_BINARY_DIR}/src/version_gen.c ${_VERSION}
+    COMMAND sh ${CMAKE_SOURCE_DIR}/tools/create_version_c.sh ${CMAKE_BINARY_DIR}/src/version_gen.c ${_VERSION}
     DEPENDS ${CMAKE_SOURCE_DIR}/tools/create_version_c.sh
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     COMMENT "Updating version string (${_TYPE})"
@@ -141,11 +236,11 @@ function(generate_version_gen_c)
   )
 endfunction(generate_version_gen_c)
 
-if(DEFINED PROJECT_VERSION)
-  #project version is defined by -D on the cmake command line
+if(DEFINED PROJECT_VERSION AND PROJECT_VERSION VERSION_GREATER 0)
+  # project version is defined by -D on the cmake command line
   # only use that value, do not update it at make time
   generate_version_gen_c(${PROJECT_VERSION} "version override")
-else(DEFINED PROJECT_VERSION)
+else(DEFINED PROJECT_VERSION AND PROJECT_VERSION VERSION_GREATER 0)
   if(NOT SOURCE_PACKAGE) # i.e., a git checkout
     # this part is setting the corresponding CMake variable which gets used for example when creating a source package
     execute_process(
@@ -181,7 +276,7 @@ else(DEFINED PROJECT_VERSION)
       )
     endif(NOT EXISTS ${CMAKE_SOURCE_DIR}/src/version_gen.c)
   endif(NOT SOURCE_PACKAGE)
-endif(DEFINED PROJECT_VERSION)
+endif(DEFINED PROJECT_VERSION AND PROJECT_VERSION VERSION_GREATER 0)
 
 # needed to make sure that version string is actually updated.
 add_custom_command(
@@ -200,8 +295,8 @@ add_custom_target(
 
 # Add a sensible build type default and warning because empty means no optimization and no debug info.
 if(NOT CMAKE_BUILD_TYPE)
-	message("WARNING: CMAKE_BUILD_TYPE is not defined!\n         Defaulting to CMAKE_BUILD_TYPE=RelWithDebInfo. Use ccmake to set a proper value.")
-	SET(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Choose the type of build, options are: None Debug Release RelWithDebInfo MinSizeRel." FORCE)
+  message("WARNING: CMAKE_BUILD_TYPE is not defined!\n         Defaulting to CMAKE_BUILD_TYPE=RelWithDebInfo. Use ccmake to set a proper value.")
+  set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Choose the type of build, options are: None Debug Release RelWithDebInfo MinSizeRel." FORCE)
 endif(NOT CMAKE_BUILD_TYPE)
 
 if(CMAKE_BUILD_TYPE MATCHES "^[Dd][Ee][Bb][Uu][Gg]$" AND SOURCE_PACKAGE)
@@ -211,18 +306,7 @@ endif()
 include(compiler-warnings)
 include(windows-macros)
 
-# Setting the runtime path works differently on OSX than on Linux or BSD.
-# Hence use a variable that maps those in the correct way for each OS.
-if(APPLE)
-    # The string "@loader_path" should end up in the executable as-is.
-    set(RPATH_DT "@loader_path")
-else(APPLE)
-    # Note that $ORIGIN is not a variable but has a special meaning at runtime.
-    # The string "$ORIGIN" should end up in the executable as-is.
-    set(RPATH_DT "$ORIGIN")
-endif(APPLE)
-
-# we need some external programs for building darktable
+# we need some external programs for building ansel
 message(STATUS "Looking for external programs")
 set(EXTERNAL_PROGRAMS_FOUND 1)
 
@@ -235,7 +319,7 @@ else(${perl_BIN} STREQUAL "perl_BIN-NOTFOUND")
   message(STATUS "Found perl")
 endif(${perl_BIN} STREQUAL "perl_BIN-NOTFOUND")
 
-# we need intltool-merge for darktable.desktop
+# we need intltool-merge for ansel.desktop
 find_program(intltool_merge_BIN intltool-merge)
 if(${intltool_merge_BIN} STREQUAL "intltool_merge_BIN-NOTFOUND")
   message(STATUS "Missing intltool-merge")
@@ -244,21 +328,21 @@ else(${intltool_merge_BIN} STREQUAL "intltool_merge_BIN-NOTFOUND")
   message(STATUS "Found intltool-merge")
 endif(${intltool_merge_BIN} STREQUAL "intltool_merge_BIN-NOTFOUND")
 
-# we need desktop-file-validate to check darktable.desktop
+# we need desktop-file-validate to check ansel.desktop
 find_program(desktop_file_validate_BIN desktop-file-validate)
 if(${desktop_file_validate_BIN} STREQUAL "desktop_file_validate_BIN-NOTFOUND")
-  message(STATUS "Missing desktop-file-validate, problems in darktable.desktop might go unnoticed")
+  message(STATUS "Missing desktop-file-validate, problems in ansel.desktop might go unnoticed")
   set(VALIDATE_DESKTOP_FILE 0)
 else(${desktop_file_validate_BIN} STREQUAL "desktop_file_validate_BIN-NOTFOUND")
   message(STATUS "Found desktop-file-validate")
   set(VALIDATE_DESKTOP_FILE 1)
 endif(${desktop_file_validate_BIN} STREQUAL "desktop_file_validate_BIN-NOTFOUND")
 
-# we need appstream-util to check darktable.appdata.xml
+# we need appstream-util to check ansel.appdata.xml
 if(VALIDATE_APPDATA_FILE)
   find_program(appstream_util_BIN appstream-util)
   if(${appstream_util_BIN} STREQUAL "appstream_util_BIN-NOTFOUND")
-    message(STATUS "Missing appstream-util, problems in darktable.appdata.xml might go unnoticed")
+    message(STATUS "Missing appstream-util, problems in ansel.appdata.xml might go unnoticed")
     set(VALIDATE_APPDATA_FILE OFF)
   else(${appstream_util_BIN} STREQUAL "appstream_util_BIN-NOTFOUND")
     message(STATUS "Found appstream-util")
@@ -268,35 +352,31 @@ endif(VALIDATE_APPDATA_FILE)
 if(TESTBUILD_OPENCL_PROGRAMS)
   set(TESTBUILD_OPENCL_PROGRAMS OFF)
 
-  macro(find_llvm versions)
-    foreach(version ${versions})
-      find_package(LLVM ${version} CONFIG)
-      if(LLVM_FOUND)
-        break()
-      endif()
-    endforeach()
-  endmacro()
+  find_package(LLVM CONFIG)
 
-  # 3.9 is the first version with which this works.
-  find_llvm("8;7;6.0;5.0;4.0;3.9")
+  if(LLVM_FOUND)
+    if(${LLVM_VERSION} VERSION_LESS 7)
+      set(LLVM_FOUND FALSE)
+    endif()
+  endif()
 
-  if (LLVM_FOUND)
+  if(LLVM_FOUND)
     message(STATUS "Found LLVM ${LLVM_PACKAGE_VERSION}")
 
     find_program(CLANG_OPENCL_COMPILER
       NAMES clang-${LLVM_VERSION_MAJOR}.${LLVM_VERSION_MINOR} clang-${LLVM_PACKAGE_VERSION} clang${LLVM_VERSION_MAJOR}${LLVM_VERSION_MINOR} clang-${LLVM_VERSION_MAJOR} clang${LLVM_VERSION_MAJOR}
     )
 
-    if (NOT ${CLANG_OPENCL_COMPILER} STREQUAL "CLANG_OPENCL_COMPILER-NOTFOUND")
+    if(NOT ${CLANG_OPENCL_COMPILER} STREQUAL "CLANG_OPENCL_COMPILER-NOTFOUND")
       message(STATUS "Found clang compiler - ${CLANG_OPENCL_COMPILER}")
 
       find_path(CLANG_OPENCL_INCLUDE_DIR opencl-c.h
         HINTS ${LLVM_INSTALL_PREFIX}/lib/clang ${LLVM_INSTALL_PREFIX}/lib64/clang
-        PATH_SUFFIXES include ${LLVM_PACKAGE_VERSION}/include
+        PATH_SUFFIXES include ${LLVM_PACKAGE_VERSION}/include ${LLVM_VERSION_MAJOR}/include
         NO_DEFAULT_PATH
       )
 
-      if (NOT ${CLANG_OPENCL_INCLUDE_DIR} STREQUAL "CLANG_OPENCL_INCLUDE_DIR-NOTFOUND")
+      if(NOT ${CLANG_OPENCL_INCLUDE_DIR} STREQUAL "CLANG_OPENCL_INCLUDE_DIR-NOTFOUND")
         message(STATUS "Found clang opencl-c.h header in ${CLANG_OPENCL_INCLUDE_DIR}")
         set(TESTBUILD_OPENCL_PROGRAMS ON)
       else()
@@ -308,7 +388,7 @@ if(TESTBUILD_OPENCL_PROGRAMS)
       message(WARNING "Test-compilation of OpenCL programs can not be done.")
     endif()
   else()
-    message(WARNING "Could not find LLVM 3.9+")
+    message(WARNING "Could not find LLVM 7 or above")
     message(WARNING "Test-compilation of OpenCL programs can not be done.")
   endif()
 endif()
@@ -329,17 +409,17 @@ else(${jsonschema_BIN} STREQUAL "jsonschema_BIN-NOTFOUND")
   set(VALIDATE_JSON 1)
 endif(${jsonschema_BIN} STREQUAL "jsonschema_BIN-NOTFOUND")
 
-# we need an xslt interpreter to generate preferences_gen.h and darktablerc
+# we need an XSLT interpreter to generate preferences_gen.h and anselrc
 find_program(Xsltproc_BIN xsltproc)
 if(${Xsltproc_BIN} STREQUAL "Xsltproc_BIN-NOTFOUND")
   message(STATUS "Missing xsltproc")
   find_program(Saxon_BIN saxon-xslt)
   if(${Saxon_BIN} STREQUAL "Saxon_BIN-NOTFOUND")
-    message(STATUS "Missing saxon-xslt")
-    message(STATUS "No xslt interpreter found")
+    message(STATUS "Missing Saxon-XSLT")
+    message(STATUS "No XSLT interpreter found")
     set(EXTERNAL_PROGRAMS_FOUND 0)
   else(${Saxon_BIN} STREQUAL "Saxon_BIN-NOTFOUND")
-    message(STATUS "Found saxon-xslt")
+    message(STATUS "Found Saxon-XSLT")
   endif(${Saxon_BIN} STREQUAL "Saxon_BIN-NOTFOUND")
 else(${Xsltproc_BIN} STREQUAL "Xsltproc_BIN-NOTFOUND")
   message(STATUS "Found xsltproc")
@@ -356,6 +436,15 @@ if(USE_XMLLINT)
   endif(${Xmllint_BIN} STREQUAL "Xmllint_BIN-NOTFOUND")
 endif(USE_XMLLINT)
 
+find_program(exiftool_BIN exiftool)
+if(${exiftool_BIN} STREQUAL "exiftool_BIN-NOTFOUND")
+  message(STATUS "Missing exiftool")
+  set(HAVE_EXIFTOOL 0)
+else()
+  message(STATUS "Found exiftool")
+  set(HAVE_EXIFTOOL 1)
+endif()
+
 # done with looking for programs
 if(NOT EXTERNAL_PROGRAMS_FOUND)
   message(FATAL_ERROR "Some external programs couldn't be found")
@@ -365,20 +454,20 @@ endif(NOT EXTERNAL_PROGRAMS_FOUND)
 
 # The path can be modified by setting CMAKE_INSTALL_LOCALEDIR
 if(USE_NLS)
-    find_package(Gettext)
-    if(GETTEXT_MSGFMT_EXECUTABLE)
-        message(STATUS "Found msgfmt to convert .po file. Translation enabled")
-        add_subdirectory(po)
-    else()
-        message(STATUS "Cannot find msgfmt to convert .po file. Translation won't be enabled")
-    endif()
+  find_package(Gettext)
+  if(GETTEXT_MSGFMT_EXECUTABLE)
+    message(STATUS "Found msgfmt to convert .po file. Translation enabled")
+    add_subdirectory(po)
+  else()
+    message(STATUS "Cannot find msgfmt to convert .po file. Translation won't be enabled")
+  endif()
 endif(USE_NLS)
 
 # needed to generate file "preferences_gen.h" accordingly
 if(USE_OPENCL)
-	SET(HAVE_OPENCL 1)
+  set(HAVE_OPENCL 1)
 else()
-	SET(HAVE_OPENCL 0)
+  set(HAVE_OPENCL 0)
 endif(USE_OPENCL)
 
 if(NOT SOURCE_PACKAGE AND NOT (CMAKE_VERSION VERSION_LESS 3.3) AND DEFINED ENV{_DO_IWYU})
@@ -389,7 +478,7 @@ if(NOT SOURCE_PACKAGE AND NOT (CMAKE_VERSION VERSION_LESS 3.3) AND DEFINED ENV{_
   endif()
 
   find_program(iwyu_tool_path NAMES iwyu_tool.py)
-  if (iwyu_tool_path)
+  if(iwyu_tool_path)
     add_custom_command(
       OUTPUT "${CMAKE_BINARY_DIR}/iwyu.log"
       COMMAND "${iwyu_tool_path}" -v -p "${CMAKE_BINARY_DIR}"
@@ -407,7 +496,7 @@ if(NOT SOURCE_PACKAGE AND NOT (CMAKE_VERSION VERSION_LESS 3.3) AND DEFINED ENV{_
   endif()
 
   find_program(fix_includes_path NAMES fix_includes.py)
-  if (fix_includes_path)
+  if(fix_includes_path)
     add_custom_target(iwyu_fix
       COMMAND "${fix_includes_path}" --noblank_lines --comments
               --nosafe_headers < "${CMAKE_BINARY_DIR}/iwyu.log" || true
@@ -420,58 +509,33 @@ if(NOT SOURCE_PACKAGE AND NOT (CMAKE_VERSION VERSION_LESS 3.3) AND DEFINED ENV{_
   endif()
 endif()
 
-#
-# Test SSE level
-#
-# if(NOT USE_SSE_FLAG)
-# 	set(SSE_C_TESTS "sse4" "sse3" "sse2" "sse")
-# 	message("-- Checking SSE instructions support by current CPU")
-# 	foreach(sse_test ${SSE_C_TESTS})
-# 		if(NOT SSE_FOUND)
-# 			if(WIN32)
-# 				set(SSE_CHECK_COMMAND "FAILURE")
-# 			elseif(APPLE)
-# 				set(SSE_CHECK_COMMAND sysctl -a | grep ${sse_test})
-# 			else()#other os
-# 				set(SSE_CHECK_COMMAND grep ${sse_test} /proc/cpuinfo)
-# 			endif(WIN32)
-# 			execute_process(COMMAND ${SSE_CHECK_COMMAND} RESULT_VARIABLE ret_var OUTPUT_VARIABLE out_var)
-#
-# 			if(ret_var EQUAL 0) # grep returns 0 on success
-# 				set(SSE_FOUND TRUE)
-# 				message("--  ${sse_test} detected and working.")
-# 				set(USE_SSE_SET ${sse_test})
-# 			endif(ret_var EQUAL 0)
-#
-# 		endif(NOT SSE_FOUND)
-# 	endforeach(sse_test)
-# endif(NOT USE_SSE_FLAG)
-#
-# # set the SSE
-# if(USE_SSE_SET)
-# 	set(CMAKE_C_FLAGS ${CMAKE_C_FLAGS} "-m${USE_SSE_SET}")
-# endif(USE_SSE_SET)
-
-# setup some theme specific variables
-set(THEME hicolor)
-set(THEME_DIRECTORY "${CMAKE_INSTALL_DATAROOTDIR}/icons/${THEME}")
+if(BUILD_TESTING)
+  find_package(cmocka 1.1.0 CONFIG REQUIRED)
+  include(AddCMockaTest)
+  include(AddCMockaMockTest)
+  include_directories(${CMOCKA_INCLUDE_DIR} include)
+endif(BUILD_TESTING)
 
 # we need some specific functions:
 if(NOT WIN32)
-    if(CMAKE_SYSTEM MATCHES "SunOS.*")
-        add_definitions("-D_XOPEN_SOURCE=600")
-    else()
-        add_definitions("-D_XOPEN_SOURCE=700")
-    endif(CMAKE_SYSTEM MATCHES "SunOS.*")
-endif(NOT WIN32)
+  if(CMAKE_SYSTEM MATCHES "SunOS.*")
+    add_definitions("-D_XOPEN_SOURCE=600")
+  else()
+    add_definitions("-D_XOPEN_SOURCE=700")
+  endif(CMAKE_SYSTEM MATCHES "SunOS.*")
+else()
+  add_definitions("-D_USE_MATH_DEFINES")
+endif()
 
 # Set default component name - that way external modules like RawSpeed will install their
 # materials under the default component and not under 'Unspecified'
 set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME DTApplication)
 
 # lets continue into build directories
-include(data/supported_extensions.cmake) # this file needs to be included first as it gets amended in src/
-add_subdirectory(src) # src/ needs to be before data/ so that the correct CSS file gets installed
+# this file needs to be included first as it gets amended in src/ in build dir
+include(data/supported_extensions.cmake)
+# directory needs to be there before data directory so that the correct CSS file gets installed
+add_subdirectory(src)
 add_subdirectory(data)
 add_subdirectory(doc)
 add_subdirectory(tools)
@@ -481,13 +545,15 @@ add_subdirectory(tools)
 # that fixup_bundle will run _after_ all files has been installed
 add_subdirectory(packaging)
 
-include(cmake/darktable-packaging.cmake)
+include(cmake/ansel-packaging.cmake)
 
 # uninstall target
 configure_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/cmake_uninstall.cmake.in"
-    "${CMAKE_CURRENT_BINARY_DIR}/cmake_uninstall.cmake"
-    IMMEDIATE @ONLY)
+  "${CMAKE_CURRENT_SOURCE_DIR}/cmake/cmake_uninstall.cmake.in"
+  "${CMAKE_CURRENT_BINARY_DIR}/cmake_uninstall.cmake"
+  IMMEDIATE @ONLY)
 
 add_custom_target(uninstall
-    COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_BINARY_DIR}/cmake_uninstall.cmake)
+                  COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_BINARY_DIR}/cmake_uninstall.cmake)
+
+feature_summary(WHAT ALL)

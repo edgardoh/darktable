@@ -1,17 +1,24 @@
 /*
  *    This file is part of darktable,
- *    copyright (c) 2016 tobias ellinghaus.
- *
+ *    Copyright (C) 2016 johannes hanika.
+ *    Copyright (C) 2016 PkmX.
+ *    Copyright (C) 2016-2017 Tobias Ellinghaus.
+ *    Copyright (C) 2017 Peter Budai.
+ *    Copyright (C) 2019, 2025-2026 Aurélien PIERRE.
+ *    Copyright (C) 2020 Hubert Kowalski.
+ *    Copyright (C) 2020 Pascal Obry.
+ *    Copyright (C) 2022 Martin Bařinka.
+ *    
  *    darktable is free software: you can redistribute it and/or modify
  *    it under the terms of the GNU General Public License as published by
  *    the Free Software Foundation, either version 3 of the License, or
  *    (at your option) any later version.
- *
+ *    
  *    darktable is distributed in the hope that it will be useful,
  *    but WITHOUT ANY WARRANTY; without even the implied warranty of
  *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  *    GNU General Public License for more details.
- *
+ *    
  *    You should have received a copy of the GNU General Public License
  *    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
  */
@@ -27,7 +34,7 @@ float *read_pfm(const char *filename, int *wd, int *ht)
 {
   FILE *f = g_fopen(filename, "rb");
 
-  if(!f)
+  if(IS_NULL_PTR(f))
   {
     fprintf(stderr, "can't open input file\n");
     return NULL;
@@ -58,8 +65,8 @@ float *read_pfm(const char *filename, int *wd, int *ht)
   float scale_factor = g_ascii_strtod(scale_factor_string, NULL);
   int swap_byte_order = (scale_factor >= 0.0) ^ (G_BYTE_ORDER == G_BIG_ENDIAN);
 
-  float *image = (float *)dt_alloc_align(64, sizeof(float) * width * height * 3);
-  if(!image)
+  float *image = (float *)dt_pixelpipe_cache_alloc_align_float_cache((size_t)3 * width * height, 0);
+  if(IS_NULL_PTR(image))
   {
     fprintf(stderr, "error allocating memory\n");
     fclose(f);
@@ -72,7 +79,7 @@ float *read_pfm(const char *filename, int *wd, int *ht)
     if(ret != width * height)
     {
       fprintf(stderr, "error reading PFM\n");
-      dt_free_align(image);
+      dt_pixelpipe_cache_free_align(image);
       fclose(f);
       return NULL;
     }
@@ -103,7 +110,7 @@ float *read_pfm(const char *filename, int *wd, int *ht)
         if(ret != 1)
         {
           fprintf(stderr, "error reading PFM\n");
-          dt_free_align(image);
+          dt_pixelpipe_cache_free_align(image);
           fclose(f);
           return NULL;
         }
@@ -113,11 +120,11 @@ float *read_pfm(const char *filename, int *wd, int *ht)
   float *line = (float *)calloc(3 * width, sizeof(float));
   for(size_t j = 0; j < height / 2; j++)
   {
-    memcpy(line, image + width * j * 3, 3 * sizeof(float) * width);
-    memcpy(image + width * j * 3, image + width * (height - 1 - j) * 3, 3 * sizeof(float) * width);
-    memcpy(image + width * (height - 1 - j) * 3, line, 3 * sizeof(float) * width);
+    memcpy(line, image + width * j * 3, sizeof(float) * width * 3);
+    memcpy(image + width * j * 3, image + width * (height - 1 - j) * 3, sizeof(float) * width * 3);
+    memcpy(image + width * (height - 1 - j) * 3, line, sizeof(float) * width * 3);
   }
-  free(line);
+  dt_free(line);
   fclose(f);
 
   if(wd) *wd = width;
@@ -132,7 +139,9 @@ void write_pfm(const char *filename, int width, int height, float *data)
   {
     // INFO: per-line fwrite call seems to perform best. LebedevRI, 18.04.2014
     (void)fprintf(f, "PF\n%d %d\n-1.0\n", width, height);
-    void *buf_line = dt_alloc_align(64, 3 * sizeof(float) * width);
+    void *buf_line = dt_pixelpipe_cache_alloc_align_float_cache((size_t)3 * width, 0);
+    if(IS_NULL_PTR(buf_line)) goto error;
+    
     for(int j = 0; j < height; j++)
     {
       // NOTE: pfm has rows in reverse order
@@ -141,18 +150,21 @@ void write_pfm(const char *filename, int width, int height, float *data)
       float *out = (float *)buf_line;
       for(int i = 0; i < width; i++, in += 3, out += 3)
       {
-        memcpy(out, in, 3 * sizeof(float));
+        memcpy(out, in, sizeof(float) * 3);
       }
-      int cnt = fwrite(buf_line, 3 * sizeof(float), width, f);
+      int cnt = fwrite(buf_line, sizeof(float) * 3, width, f);
       if(cnt != width) break;
     }
-    dt_free_align(buf_line);
+
+  error:;
+    dt_pixelpipe_cache_free_align(buf_line);
     buf_line = NULL;
     fclose(f);
   }
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
-// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces
-// modified;
+// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

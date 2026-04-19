@@ -1,19 +1,39 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2010 johannes hanika.
-    copyright (c) 2011 henrik andersson.
-    copyright (c) 2014 LebedevRI.
-
+    Copyright (C) 2009-2012 johannes hanika.
+    Copyright (C) 2010 Christian Himpel.
+    Copyright (C) 2011 Henrik Andersson.
+    Copyright (C) 2011 Tim Harder.
+    Copyright (C) 2011-2017, 2019-2020 Tobias Ellinghaus.
+    Copyright (C) 2012-2014, 2020-2021 Pascal Obry.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2013 Jérémy Rosen.
+    Copyright (C) 2013 Pascal de Bruijn.
+    Copyright (C) 2013 Simon Spannagel.
+    Copyright (C) 2013 Thomas Pryds.
+    Copyright (C) 2013-2014 Ulrich Pegelow.
+    Copyright (C) 2014-2016 Roman Lebedev.
+    Copyright (C) 2017 Matthieu Moy.
+    Copyright (C) 2017 Simon Raffeiner.
+    Copyright (C) 2019, 2022, 2025-2026 Aurélien PIERRE.
+    Copyright (C) 2019 Philippe Weyland.
+    Copyright (C) 2020 Diederik Ter Rahe.
+    Copyright (C) 2020-2021 Hubert Kowalski.
+    Copyright (C) 2021 Ralf Brown.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 Miloš Komarčević.
+    Copyright (C) 2024 Alynx Zhou.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -121,25 +141,26 @@ static void PNGwriteRawProfile(png_struct *ping, png_info *ping_info, char *prof
 
 int write_image(dt_imageio_module_data_t *p_tmp, const char *filename, const void *ivoid,
                 dt_colorspaces_color_profile_type_t over_type, const char *over_filename,
-                void *exif, int exif_len, int imgid, int num, int total, struct dt_dev_pixelpipe_t *pipe)
+                void *exif, int exif_len, int32_t imgid, int num, int total, struct dt_dev_pixelpipe_t *pipe,
+                const gboolean export_masks)
 {
   dt_imageio_png_t *p = (dt_imageio_png_t *)p_tmp;
   const int width = p->global.width, height = p->global.height;
   FILE *f = g_fopen(filename, "wb");
-  if(!f) return 1;
+  if(IS_NULL_PTR(f)) return 1;
 
   png_structp png_ptr;
   png_infop info_ptr;
 
   png_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
-  if(!png_ptr)
+  if(IS_NULL_PTR(png_ptr))
   {
     fclose(f);
     return 1;
   }
 
   info_ptr = png_create_info_struct(png_ptr);
-  if(!info_ptr)
+  if(IS_NULL_PTR(info_ptr))
   {
     fclose(f);
     png_destroy_write_struct(&png_ptr, NULL);
@@ -168,31 +189,42 @@ int write_image(dt_imageio_module_data_t *p_tmp, const char *filename, const voi
   // metadata has to be written before the pixels
 
   // embed icc profile
-  if(imgid > 0)
+  cmsHPROFILE out_profile = dt_colorspaces_get_output_profile(imgid, &over_type, over_filename)->profile;
+  uint32_t len = 0;
+  cmsSaveProfileToMem(out_profile, NULL, &len);
+  if(len > 0)
   {
-    cmsHPROFILE out_profile = dt_colorspaces_get_output_profile(imgid, over_type, over_filename)->profile;
-    uint32_t len = 0;
-    cmsSaveProfileToMem(out_profile, 0, &len);
-    if(len > 0)
+    char *buf = malloc(sizeof(char) * len);
+    if(buf)
     {
-      char *buf = malloc(len * sizeof(char));
-      char name[512] = { 0 };
       cmsSaveProfileToMem(out_profile, buf, &len);
+      char name[512] = { 0 };
       dt_colorspaces_get_profile_name(out_profile, "en", "US", name, sizeof(name));
 
       png_set_iCCP(png_ptr, info_ptr, *name ? name : "icc", 0,
 #if(PNG_LIBPNG_VER < 10500)
-                   (png_charp)buf,
+                    (png_charp)buf,
 #else
-                   (png_const_bytep)buf,
+                    (png_const_bytep)buf,
 #endif
-                   len);
-      free(buf);
+                    len);
+      dt_free(buf);
     }
   }
 
   // write exif data
-  PNGwriteRawProfile(png_ptr, info_ptr, "exif", exif, exif_len);
+  if(exif && exif_len > 0)
+  {
+    /* The legacy tEXt chunk storage scheme implies the "Exif\0\0" APP1 prefix */
+    uint8_t *buf = malloc(exif_len + 6);
+    if(buf)
+    {
+      memcpy(buf, "Exif\0\0", 6);
+      memcpy(buf + 6, exif, exif_len);
+      PNGwriteRawProfile(png_ptr, info_ptr, "exif", buf, exif_len + 6);
+      dt_free(buf);
+    }
+  }
 
   png_write_info(png_ptr, info_ptr);
 
@@ -202,7 +234,7 @@ int write_image(dt_imageio_module_data_t *p_tmp, const char *filename, const voi
    */
   png_set_filler(png_ptr, 0, PNG_FILLER_AFTER);
 
-  png_bytep *row_pointers = malloc((size_t)height * sizeof(png_bytep));
+  png_bytep *row_pointers = dt_pixelpipe_cache_alloc_align_cache(sizeof(png_bytep) * height, 0);
 
   if(p->bpp > 8)
   {
@@ -218,7 +250,7 @@ int write_image(dt_imageio_module_data_t *p_tmp, const char *filename, const voi
 
   png_write_image(png_ptr, row_pointers);
 
-  free(row_pointers);
+  dt_pixelpipe_cache_free_align(row_pointers);
 
   png_write_end(png_ptr, info_ptr);
   png_destroy_write_struct(&png_ptr, &info_ptr);
@@ -231,7 +263,7 @@ static int __attribute__((__unused__)) read_header(const char *filename, dt_imag
   dt_imageio_png_t *png = (dt_imageio_png_t *)p_tmp;
   png->f = g_fopen(filename, "rb");
 
-  if(!png->f) return 1;
+  if(IS_NULL_PTR(png->f)) return 1;
 
 #define NUM_BYTES_CHECK (8)
 
@@ -247,14 +279,14 @@ static int __attribute__((__unused__)) read_header(const char *filename, dt_imag
 
   png->png_ptr = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
 
-  if(!png->png_ptr)
+  if(IS_NULL_PTR(png->png_ptr))
   {
     fclose(png->f);
     return 1;
   }
 
   png->info_ptr = png_create_info_struct(png->png_ptr);
-  if(!png->info_ptr)
+  if(IS_NULL_PTR(png->info_ptr))
   {
     fclose(png->f);
     png_destroy_read_struct(&png->png_ptr, NULL, NULL);
@@ -376,7 +408,6 @@ void *legacy_params(dt_imageio_module_format_t *self, const void *const old_para
     n->global.width = o->width;
     n->global.height = o->height;
     g_strlcpy(n->global.style, o->style, sizeof(o->style));
-    n->global.style_append = FALSE;
     n->bpp = o->bpp;
     n->compression = Z_BEST_COMPRESSION;
     n->f = o->f;
@@ -407,7 +438,6 @@ void *legacy_params(dt_imageio_module_format_t *self, const void *const old_para
     n->global.width = o->width;
     n->global.height = o->height;
     g_strlcpy(n->global.style, o->style, sizeof(o->style));
-    n->global.style_append = o->style_append;
     n->bpp = o->bpp;
     n->compression = Z_BEST_COMPRESSION;
     n->f = o->f;
@@ -422,11 +452,10 @@ void *legacy_params(dt_imageio_module_format_t *self, const void *const old_para
 void *get_params(dt_imageio_module_format_t *self)
 {
   dt_imageio_png_t *d = (dt_imageio_png_t *)calloc(1, sizeof(dt_imageio_png_t));
-  d->bpp = dt_conf_get_int("plugins/imageio/format/png/bpp");
-  if(d->bpp < 12)
+  const char *bpp = dt_conf_get_string_const("plugins/imageio/format/png/bpp");
+  d->bpp = atoi(bpp);
+  if(d->bpp != 8 && d->bpp != 16)
     d->bpp = 8;
-  else
-    d->bpp = 16;
 
   // PNG compression level might actually be zero!
   if(!dt_conf_key_exists("plugins/imageio/format/png/compression"))
@@ -442,7 +471,7 @@ void *get_params(dt_imageio_module_format_t *self)
 
 void free_params(dt_imageio_module_format_t *self, dt_imageio_module_data_t *params)
 {
-  free(params);
+  dt_free(params);
 }
 
 int set_params(dt_imageio_module_format_t *self, const void *params, const int size)
@@ -499,11 +528,8 @@ static void compression_level_changed(GtkWidget *slider, gpointer user_data)
 
 void init(dt_imageio_module_format_t *self)
 {
-#ifdef USE_LUA
-  luaA_struct(darktable.lua_state.state, dt_imageio_png_t);
-  dt_lua_register_module_member(darktable.lua_state.state, self, dt_imageio_png_t, bpp, int);
-#endif
 }
+
 void cleanup(dt_imageio_module_format_t *self)
 {
 }
@@ -512,7 +538,8 @@ void gui_init(dt_imageio_module_format_t *self)
 {
   dt_imageio_png_gui_t *gui = (dt_imageio_png_gui_t *)malloc(sizeof(dt_imageio_png_gui_t));
   self->gui_data = (void *)gui;
-  int bpp = dt_conf_get_int("plugins/imageio/format/png/bpp");
+  const char *conf_bpp = dt_conf_get_string_const("plugins/imageio/format/png/bpp");
+  int bpp = atoi(conf_bpp);
 
   // PNG compression level might actually be zero!
   int compression = 5;
@@ -522,8 +549,8 @@ void gui_init(dt_imageio_module_format_t *self)
   self->widget = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
 
   // Bit depth combo box
-  gui->bit_depth = dt_bauhaus_combobox_new(NULL);
-  dt_bauhaus_widget_set_label(gui->bit_depth, NULL, _("bit depth"));
+  gui->bit_depth = dt_bauhaus_combobox_new(darktable.bauhaus, DT_GUI_MODULE(NULL));
+  dt_bauhaus_widget_set_label(gui->bit_depth, N_("bit depth"));
   dt_bauhaus_combobox_add(gui->bit_depth, _("8 bit"));
   dt_bauhaus_combobox_add(gui->bit_depth, _("16 bit"));
   if(bpp == 16)
@@ -536,8 +563,13 @@ void gui_init(dt_imageio_module_format_t *self)
   g_signal_connect(G_OBJECT(gui->bit_depth), "value-changed", G_CALLBACK(bit_depth_changed), NULL);
 
   // Compression level slider
-  gui->compression = dt_bauhaus_slider_new_with_range(NULL, 0, 9, 1, 5, 0);
-  dt_bauhaus_widget_set_label(gui->compression, NULL, _("compression"));
+  gui->compression = dt_bauhaus_slider_new_with_range(darktable.bauhaus, DT_GUI_MODULE(NULL),
+                                                      dt_confgen_get_int("plugins/imageio/format/png/compression", DT_MIN),
+                                                      dt_confgen_get_int("plugins/imageio/format/png/compression", DT_MAX),
+                                                      1,
+                                                      dt_confgen_get_int("plugins/imageio/format/png/compression", DT_DEFAULT),
+                                                      0);
+  dt_bauhaus_widget_set_label(gui->compression, N_("compression"));
   dt_bauhaus_slider_set(gui->compression, compression);
   gtk_box_pack_start(GTK_BOX(self->widget), GTK_WIDGET(gui->compression), TRUE, TRUE, 0);
   g_signal_connect(G_OBJECT(gui->compression), "value-changed", G_CALLBACK(compression_level_changed), NULL);
@@ -545,11 +577,14 @@ void gui_init(dt_imageio_module_format_t *self)
 
 void gui_cleanup(dt_imageio_module_format_t *self)
 {
-  free(self->gui_data);
+  dt_free(self->gui_data);
 }
 
 void gui_reset(dt_imageio_module_format_t *self)
 {
+  dt_imageio_png_gui_t *gui = (dt_imageio_png_gui_t *)self->gui_data;
+  dt_bauhaus_combobox_set(gui->bit_depth, 0); // 8bpp
+  dt_bauhaus_slider_set(gui->compression, dt_confgen_get_int("plugins/imageio/format/png/compression", DT_DEFAULT));
 }
 
 int flags(dt_imageio_module_data_t *data)
@@ -557,6 +592,8 @@ int flags(dt_imageio_module_data_t *data)
   return FORMAT_FLAGS_SUPPORT_XMP;
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

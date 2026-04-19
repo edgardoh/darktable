@@ -1,21 +1,31 @@
 /*
  *    This file is part of darktable,
- *    copyright (c) 2017--2018 tobias ellinghaus.
- *
+ *    Copyright (C) 2018, 2020 parafin.
+ *    Copyright (C) 2018 Peter Budai.
+ *    Copyright (C) 2018 Tobias Ellinghaus.
+ *    Copyright (C) 2019 jakubfi.
+ *    Copyright (C) 2020-2021 Hubert Kowalski.
+ *    Copyright (C) 2020 Pascal Obry.
+ *    Copyright (C) 2021 Ralf Brown.
+ *    Copyright (C) 2022 Martin Bařinka.
+ *    Copyright (C) 2022 Miloš Komarčević.
+ *    Copyright (C) 2025 Aurélien PIERRE.
+ *    
  *    darktable is free software: you can redistribute it and/or modify
  *    it under the terms of the GNU General Public License as published by
  *    the Free Software Foundation, either version 3 of the License, or
  *    (at your option) any later version.
- *
+ *    
  *    darktable is distributed in the hope that it will be useful,
  *    but WITHOUT ANY WARRANTY; without even the implied warranty of
  *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  *    GNU General Public License for more details.
- *
+ *    
  *    You should have received a copy of the GNU General Public License
  *    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "common/darktable.h"
 #include "common/l10n.h"
 #include "common/file_location.h"
 #include "control/conf.h"
@@ -34,13 +44,68 @@
 #include <windows.h>
 #endif
 
+static gchar* _dt_full_locale_name(const char *locale)
+{
+#if defined(__linux__) || defined(__APPLE__)
+  gchar *output = NULL;
+  GError *error = NULL;
+  if(!g_spawn_command_line_sync("locale -a", &output, NULL, NULL, &error))
+  {
+    if(error)
+    {
+      fprintf(stderr, "couldn't check locale: '%s'\n", error->message);
+      g_error_free(error);
+    }
+  }
+  else
+  {
+    if(output)
+    {
+      gchar **locales = g_strsplit (output, "\n", -1);
+      dt_free(output);
+      int j = 0;
+      while(locales[j])
+      {
+        if(g_str_has_prefix(locales[j], locale))
+        {
+          // return first found variant - this is most likelly the best one
+          gchar *ret=g_strdup(locales[j]);
+          g_strfreev(locales);
+          return ret;
+        }
+        j++;
+      }
+      g_strfreev(locales);
+    }
+  }
+  return NULL;
+#else
+  // TODO: check a way to do above on windows
+  return NULL;
+#endif
+}
+
+static gboolean _l10n_gtk_locale_disabled = FALSE;
+
+void dt_l10n_disable_setlocale_early(void)
+{
+  if(_l10n_gtk_locale_disabled) return;
+  gtk_disable_setlocale();
+  _l10n_gtk_locale_disabled = TRUE;
+}
+
 static void set_locale(const char *ui_lang, const char *old_env)
 {
   if(ui_lang && *ui_lang)
   {
-    // TODO: Also set LANG
+    gchar *full_locale = _dt_full_locale_name(ui_lang);
+    if(full_locale)
+    {
+      g_setenv("LANG", full_locale, TRUE);
+      dt_free(full_locale);
+    }
     g_setenv("LANGUAGE", ui_lang, TRUE);
-    gtk_disable_setlocale();
+    dt_l10n_disable_setlocale_early();
   }
   else if(old_env && *old_env)
     g_setenv("LANGUAGE", old_env, TRUE);
@@ -57,8 +122,8 @@ static gint sort_languages(gconstpointer a, gconstpointer b)
 
   int result = g_strcmp0(name_a, name_b);
 
-  g_free(name_a);
-  g_free(name_b);
+  dt_free(name_a);
+  dt_free(name_b);
 
   return result;
 }
@@ -70,7 +135,7 @@ static void get_language_names(GList *languages)
   JsonReader *reader = NULL;
   JsonParser *parser = NULL;
   GError *error = NULL;
-  char *filename;
+  char *filename = NULL;
 #ifdef __APPLE__
   char *res_path = dt_osx_get_bundle_res_path();
 #endif
@@ -99,21 +164,21 @@ static void get_language_names(GList *languages)
   // on windows we are shipping the translations of iso-codes along ours
   char localedir[PATH_MAX] = { 0 };
   dt_loc_get_localedir(localedir, sizeof(localedir));
-  bindtextdomain("iso_639", localedir);
+  bindtextdomain("iso_639-2", localedir);
 #else
 #ifdef __APPLE__
   if(res_path)
   {
     char localedir[PATH_MAX] = { 0 };
     dt_loc_get_localedir(localedir, sizeof(localedir));
-    bindtextdomain("iso_639", localedir);
+    bindtextdomain("iso_639-2", localedir);
   }
   else
 #endif
-  bindtextdomain("iso_639", ISO_CODES_LOCALEDIR);
+  bindtextdomain("iso_639-2", ISO_CODES_LOCALEDIR);
 #endif
 
-  bind_textdomain_codeset("iso_639", "UTF-8");
+  bind_textdomain_codeset("iso_639-2", "UTF-8");
 
   parser = json_parser_new();
   if(!json_parser_load_from_file(parser, filename, &error))
@@ -124,7 +189,7 @@ static void get_language_names(GList *languages)
 
   // go over the json
   JsonNode *root = json_parser_get_root(parser);
-  if(!root)
+  if(IS_NULL_PTR(root))
   {
     fprintf(stderr, "[l10n] error: can't get root node of `%s'\n", filename);
     goto end;
@@ -144,6 +209,8 @@ static void get_language_names(GList *languages)
     goto end;
   }
 
+  char *saved_locale = strdup(setlocale(LC_ALL, NULL));
+
   int n_elements = json_reader_count_elements(reader);
   for(int i = 0; i < n_elements; i++)
   {
@@ -151,6 +218,7 @@ static void get_language_names(GList *languages)
     if(!json_reader_is_object(reader))
     {
       fprintf(stderr, "[l10n] error: unexpected layout of `%s' (element %d)\n", filename, i);
+      dt_free(saved_locale);
       goto end;
     }
 
@@ -179,19 +247,19 @@ static void get_language_names(GList *languages)
           g_setenv("LANGUAGE", language->code, TRUE);
           setlocale (LC_ALL, language->code);
 
-          char *localized_name = g_strdup(dgettext("iso_639", name));
+          char *localized_name = g_strdup(dgettext("iso_639-2", name));
 
           /* If original and localized names are the same for other than English,
            * maybe localization failed. Try now in the main dialect. */
           if(g_strcmp0(name, localized_name) == 0 &&
              g_strcmp0(language->code, language->base_code) != 0)
           {
-            g_free(localized_name);
+            dt_free(localized_name);
 
             g_setenv("LANGUAGE", language->base_code, TRUE);
             setlocale (LC_ALL, language->base_code);
 
-            localized_name = g_strdup(dgettext("iso_639", name));
+            localized_name = g_strdup(dgettext("iso_639-2", name));
           }
 
           /*  there might be several language names; use the first one  */
@@ -201,13 +269,13 @@ static void get_language_names(GList *languages)
           {
             char *tmp = localized_name;
             localized_name = g_strndup(localized_name, semicolon - localized_name);
-            g_free(tmp);
+            dt_free(tmp);
           }
 
           // we initialize the name to the language code to have something on systems lacking iso-codes, so free it!
-          g_free(language->name);
-          language->name = g_strdup_printf("%s (%s)%s", localized_name, language->code, language->is_default ? " *" : "");
-          g_free(localized_name);
+          dt_free(language->name);
+          language->name = g_strdup_printf("%s (%s)", localized_name, language->code);
+          dt_free(localized_name);
 
           // we can't break out of the loop here. at least pt is in our list twice!
         }
@@ -219,14 +287,20 @@ static void get_language_names(GList *languages)
     json_reader_end_element(reader);
   }
 
+  if(saved_locale)
+  {
+    setlocale(LC_ALL, saved_locale);
+    dt_free(saved_locale);
+  }
+
   json_reader_end_member(reader); // 639-2
 
 end:
   // cleanup
 #ifdef __APPLE__
-  g_free(res_path);
+  dt_free(res_path);
 #endif
-  g_free(filename);
+  dt_free(filename);
   if(error) g_error_free(error);
   if(reader) g_object_unref(reader);
   if(parser) g_object_unref(parser);
@@ -240,22 +314,22 @@ dt_l10n_t *dt_l10n_init(gboolean init_list)
   result->selected = -1;
   result->sys_default = -1;
 
-  char *ui_lang = dt_conf_get_string("ui_last/gui_language");
+  gchar *ui_lang = dt_conf_get_string("ui_last/gui_language");
   const char *old_env = g_getenv("LANGUAGE");
 
 #if defined(_WIN32)
   // get the default locale if no language preference was specified in the config file
-  if(!ui_lang || !*ui_lang)
+  if(IS_NULL_PTR(ui_lang) || !*ui_lang)
   {
     const wchar_t *wcLocaleName = NULL;
     wcLocaleName = dtwin_get_locale();
-    if(wcLocaleName != NULL)
+    if(!IS_NULL_PTR(wcLocaleName))
     {
       gchar *langLocale;
       langLocale = g_utf16_to_utf8(wcLocaleName, -1, NULL, NULL, NULL);
-      if(langLocale != NULL)
+      if(!IS_NULL_PTR(langLocale))
       {
-        g_free(ui_lang);
+        dt_free(ui_lang);
         ui_lang = g_strdup(langLocale);
       }
     }
@@ -304,11 +378,11 @@ dt_l10n_t *dt_l10n_init(gboolean init_list)
           {
             char *tmp = language->base_code;
             language->base_code = g_strndup(language->base_code, delimiter - language->base_code);
-            g_free(tmp);
+            dt_free(tmp);
           }
 
           // check if this is the system default
-          if(sys_default == NULL)
+          if(IS_NULL_PTR(sys_default))
           {
             for(const gchar * const * iter = default_languages; *iter; iter++)
             {
@@ -322,17 +396,24 @@ dt_l10n_t *dt_l10n_init(gboolean init_list)
           }
 
           language->code = g_strdup(locale);
-          language->name = g_strdup_printf("%s%s", locale, language->is_default ? " *" : "");
+          language->name = g_strdup(locale);
 
           if(g_strcmp0(ui_lang, language->code) == 0)
             selected = language;
         }
-        g_free(testname);
+        dt_free(testname);
       }
       g_dir_close(dir) ;
     }
     else
       fprintf(stderr, "[l10n] error: can't open directory `%s'\n", localedir);
+
+    // default to English if no other language matched
+    if(IS_NULL_PTR(sys_default))
+    {
+      sys_default = g_list_last(result->languages)->data;
+      sys_default->is_default = TRUE;
+    }
 
     // now try to find language names and translations!
     get_language_names(result->languages);
@@ -353,24 +434,32 @@ dt_l10n_t *dt_l10n_init(gboolean init_list)
       i++;
     }
 
-    if(selected == NULL)
+    if(IS_NULL_PTR(selected))
       result->selected = result->sys_default;
   }
   else
     set_locale(ui_lang, old_env);
 
-  g_free(ui_lang);
+  dt_free(ui_lang);
 
   return result;
 }
 
 const char *dt_l10n_get_name(const dt_l10n_language_t *language)
 {
-  if(!language) return NULL;
+  if(IS_NULL_PTR(language)) return NULL;
 
   return language->name ? language->name : language->code;
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+const char *dt_l10n_get_current_lang(dt_l10n_t *l10n)
+{
+  return ((dt_l10n_language_t *)g_list_nth(l10n->languages, l10n->selected)->data)->name;
+}
+
+
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

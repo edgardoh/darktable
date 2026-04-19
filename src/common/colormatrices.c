@@ -1,17 +1,28 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2010 johannes hanika.
-
+    Copyright (C) 2010-2011 Henrik Andersson.
+    Copyright (C) 2010-2012 johannes hanika.
+    Copyright (C) 2010-2015 Pascal de Bruijn.
+    Copyright (C) 2011 Simon Spannagel.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2014 Roman Lebedev.
+    Copyright (C) 2014, 2016 Tobias Ellinghaus.
+    Copyright (C) 2015 Pedro Côrte-Real.
+    Copyright (C) 2017 Tobias Jakobs.
+    Copyright (C) 2020-2021 Pascal Obry.
+    Copyright (C) 2021 Julien Moreau.
+    Copyright (C) 2022 Martin Bařinka.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -181,6 +192,9 @@ static dt_profiled_colormatrix_t dt_profiled_colormatrices[] =
   // Wolfgang Kuehnel, Wolf Faust IT8, strobe, well lit
   { "Minolta Dynax 5D",             { 910599, 389618,  20218}, { 330353, 1223724, -116943}, { 24384, -307190, 1156891}, {604309, 629196, 525848}},
 
+  // copied from Pentax K20d
+  { "Samsung GX20",                  {1008652, 388794, -36346}, { 162323, 1113815, -341446}, { 81863, -214325, 1431107}, {664963, 685287, 527252}},
+
   // Karl Mikaelsson, Homebrew ColorChecker, strobe, well lit
   { "Sony DSLR-A100",               { 823853, 374588,  28259}, { 220200,  934509, -108643}, { 48141, -226440, 1062881}, {689651, 715225, 602127}},
 
@@ -340,6 +354,9 @@ static dt_profiled_colormatrix_t dt_alternate_colormatrices[] =
 };
 
 static const int dt_alternate_colormatrix_cnt = sizeof(dt_alternate_colormatrices)/sizeof(dt_profiled_colormatrix_t);
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on
+

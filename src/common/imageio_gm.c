@@ -1,17 +1,26 @@
 /*
     This file is part of darktable,
-    copyright (c) 2012--2013 Ulrich Pegelow.
-
+    Copyright (C) 2012-2014 Ulrich Pegelow.
+    Copyright (C) 2013-2014, 2016 Roman Lebedev.
+    Copyright (C) 2013-2014, 2016 Tobias Ellinghaus.
+    Copyright (C) 2014 johannes hanika.
+    Copyright (C) 2014 Pascal de Bruijn.
+    Copyright (C) 2019 Hanno Schwalm.
+    Copyright (C) 2020 Hubert Kowalski.
+    Copyright (C) 2020-2021 Pascal Obry.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2023 Alynx Zhou.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -39,12 +48,12 @@
 static gboolean _supported_image(const gchar *filename)
 {
   const char *extensions_whitelist[] = { "tif",  "tiff", "gif", "jpc", "jp2", "bmp", "dcm", "jng",
-                                         "miff", "mng",  "pbm", "pnm", "ppm", "pgm", NULL };
+                                         "miff", "mng",  "pbm", "pnm", "ppm", "pgm", "webp", NULL };
   gboolean supported = FALSE;
   char *ext = g_strrstr(filename, ".");
-  if(!ext) return FALSE;
+  if(IS_NULL_PTR(ext)) return FALSE;
   ext++;
-  for(const char **i = extensions_whitelist; *i != NULL; i++)
+  for(const char **i = extensions_whitelist; !IS_NULL_PTR(*i); i++)
     if(!g_ascii_strncasecmp(ext, *i, strlen(*i)))
     {
       supported = TRUE;
@@ -73,14 +82,21 @@ dt_imageio_retval_t dt_imageio_open_gm(dt_image_t *img, const char *filename, dt
 
   image = ReadImage(image_info, &exception);
   if(exception.severity != UndefinedException) CatchException(&exception);
-  if(!image)
+  if(IS_NULL_PTR(image))
   {
     fprintf(stderr, "[GraphicsMagick_open] image `%s' not found\n", img->filename);
     err = DT_IMAGEIO_FILE_NOT_FOUND;
     goto error;
   }
 
-  fprintf(stderr, "[GraphicsMagick_open] image `%s' loading\n", img->filename);
+  dt_print(DT_DEBUG_IMAGEIO, "[GraphicsMagick_open] image `%s' loading\n", img->filename);
+
+  if(IsCMYKColorspace(image->colorspace))
+  {
+    fprintf(stderr, "[GraphicsMagick_open] error: CMYK images are not supported.\n");
+    err =  DT_IMAGEIO_FILE_CORRUPTED;
+    goto error;
+  }
 
   width = image->columns;
   height = image->rows;
@@ -88,11 +104,28 @@ dt_imageio_retval_t dt_imageio_open_gm(dt_image_t *img, const char *filename, dt
   img->width = width;
   img->height = height;
 
-  img->buf_dsc.channels = 4;
-  img->buf_dsc.datatype = TYPE_FLOAT;
+  img->dsc.channels = 4;
+  img->dsc.datatype = TYPE_FLOAT;
+  img->dsc.bpp = 4 * sizeof(float);
+  img->dsc.cst = IOP_CS_RGB;
+  img->dsc.filters = 0u;
+  img->flags &= ~DT_IMAGE_RAW;
+  img->flags &= ~DT_IMAGE_HDR;
+  img->flags &= ~DT_IMAGE_S_RAW;
+  img->flags |= DT_IMAGE_LDR;
+
+  img->loader = LOADER_GM;
+
+  if(IS_NULL_PTR(mbuf))
+  {
+    if(image) DestroyImage(image);
+    if(image_info) DestroyImageInfo(image_info);
+    DestroyExceptionInfo(&exception);
+    return DT_IMAGEIO_OK;
+  }
 
   float *mipbuf = (float *)dt_mipmap_cache_alloc(mbuf, img);
-  if(!mipbuf)
+  if(IS_NULL_PTR(mipbuf))
   {
     fprintf(stderr, "[GraphicsMagick_open] could not alloc full buffer for image `%s'\n", img->filename);
     err = DT_IMAGEIO_CACHE_FULL;
@@ -112,15 +145,18 @@ dt_imageio_retval_t dt_imageio_open_gm(dt_image_t *img, const char *filename, dt
     }
   }
 
+  size_t profile_length;
+  const uint8_t *profile_data = (const uint8_t *)GetImageProfile(image, "ICM", &profile_length);
+  if(profile_data)
+  {
+    img->profile_size = profile_length;
+    img->profile = (uint8_t *)g_malloc0(profile_length);
+    memcpy(img->profile, profile_data, profile_length);
+  }
+
   if(image) DestroyImage(image);
   if(image_info) DestroyImageInfo(image_info);
   DestroyExceptionInfo(&exception);
-
-  img->buf_dsc.filters = 0u;
-  img->flags &= ~DT_IMAGE_RAW;
-  img->flags &= ~DT_IMAGE_HDR;
-  img->flags |= DT_IMAGE_LDR;
-
   return DT_IMAGEIO_OK;
 
 error:
@@ -131,6 +167,8 @@ error:
 }
 #endif
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

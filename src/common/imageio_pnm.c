@@ -1,17 +1,23 @@
 /*
     This file is part of darktable,
-    copyright (c) 2018 tobias ellinghaus.
-
+    Copyright (C) 2018 Tobias Ellinghaus.
+    Copyright (C) 2019 Heiko Bauke.
+    Copyright (C) 2020-2021 Pascal Obry.
+    Copyright (C) 2021 Hubert Kowalski.
+    Copyright (C) 2021 luzpaz.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2023 Alynx Zhou.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -20,8 +26,10 @@
 #endif
 #include "common/darktable.h"
 #include "common/imageio_pfm.h"
+#include "develop/imageop.h" // for IOP_CS_RGB
 
 #include <assert.h>
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,7 +39,7 @@
 #include <time.h>
 #include <unistd.h>
 
-// pbm -- portable bit map. values are either 0 or 1, singel channel
+// pbm -- portable bit map. values are either 0 or 1, single channel
 static dt_imageio_retval_t _read_pbm(dt_image_t *img, FILE*f, float *buf)
 {
   dt_imageio_retval_t result = DT_IMAGEIO_OK;
@@ -61,7 +69,7 @@ static dt_imageio_retval_t _read_pbm(dt_image_t *img, FILE*f, float *buf)
     }
   }
 
-  free(line);
+  dt_free(line);
 
   return result;
 }
@@ -95,7 +103,7 @@ static dt_imageio_retval_t _read_pgm(dt_image_t *img, FILE*f, float *buf)
         buf_iter += 4;
       }
     }
-    free(line);
+    dt_free(line);
   }
   else
   {
@@ -120,7 +128,7 @@ static dt_imageio_retval_t _read_pgm(dt_image_t *img, FILE*f, float *buf)
         buf_iter += 4;
       }
     }
-    free(line);
+    dt_free(line);
   }
 
   return result;
@@ -157,7 +165,7 @@ static dt_imageio_retval_t _read_ppm(dt_image_t *img, FILE*f, float *buf)
         *buf_iter++ = 0.0;
       }
     }
-    free(line);
+    dt_free(line);
   }
   else
   {
@@ -185,7 +193,7 @@ static dt_imageio_retval_t _read_ppm(dt_image_t *img, FILE*f, float *buf)
         *buf_iter++ = 0.0;
       }
     }
-    free(line);
+    dt_free(line);
   }
 
   return result;
@@ -197,7 +205,7 @@ dt_imageio_retval_t dt_imageio_open_pnm(dt_image_t *img, const char *filename, d
   while(*ext != '.' && ext > filename) ext--;
   if(strcasecmp(ext, ".pbm") && strcasecmp(ext, ".pgm") && strcasecmp(ext, ".ppm")) return DT_IMAGEIO_FILE_CORRUPTED;
   FILE *f = g_fopen(filename, "rb");
-  if(!f) return DT_IMAGEIO_FILE_CORRUPTED;
+  if(IS_NULL_PTR(f)) return DT_IMAGEIO_FILE_CORRUPTED;
   int ret = 0;
   dt_imageio_retval_t result = DT_IMAGEIO_FILE_CORRUPTED;
 
@@ -205,14 +213,35 @@ dt_imageio_retval_t dt_imageio_open_pnm(dt_image_t *img, const char *filename, d
   ret = fscanf(f, "%c%c ", head, head + 1);
   if(ret != 2 || head[0] != 'P') goto end;
 
-  ret = fscanf(f, "%d %d ", &img->width, &img->height);
+  char width_string[10] = { 0 };
+  char height_string[10] = { 0 };
+  ret = fscanf(f, "%9s %9s ", width_string, height_string);
   if(ret != 2) goto end;
 
-  img->buf_dsc.channels = 4;
-  img->buf_dsc.datatype = TYPE_FLOAT;
+  errno = 0;
+  img->width = strtol(width_string, NULL, 0);
+  img->height = strtol(height_string, NULL, 0);
+  if(errno != 0 || img->width <= 0 || img->height <= 0) goto end;
+
+  img->dsc.channels = 4;
+  img->dsc.datatype = TYPE_FLOAT;
+  img->dsc.bpp = 4 * sizeof(float);
+  img->dsc.cst = IOP_CS_RGB; // pnm is always RGB
+  img->dsc.filters = 0u;
+  img->flags &= ~DT_IMAGE_RAW;
+  img->flags &= ~DT_IMAGE_S_RAW;
+  img->flags &= ~DT_IMAGE_HDR;
+  img->flags |= DT_IMAGE_LDR;
+  img->loader = LOADER_PNM;
+
+  if(IS_NULL_PTR(mbuf))
+  {
+    result = DT_IMAGEIO_OK;
+    goto end;
+  }
 
   float *buf = (float *)dt_mipmap_cache_alloc(mbuf, img);
-  if(!buf)
+  if(IS_NULL_PTR(buf))
   {
     result = DT_IMAGEIO_CACHE_FULL;
     goto end;
@@ -228,9 +257,12 @@ dt_imageio_retval_t dt_imageio_open_pnm(dt_image_t *img, const char *filename, d
 
 end:
   fclose(f);
+
   return result;
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

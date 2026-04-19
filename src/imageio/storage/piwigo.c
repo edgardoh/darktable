@@ -1,17 +1,30 @@
 /*
     This file is part of darktable,
-    copyright (c) 2018 Pascal Obry
-
+    Copyright (C) 2018-2022 Pascal Obry.
+    Copyright (C) 2019, 2023, 2025 Aurélien PIERRE.
+    Copyright (C) 2019 Denis Dyakov.
+    Copyright (C) 2019 Heiko Bauke.
+    Copyright (C) 2019 Jacques Le Clerc.
+    Copyright (C) 2019 jakubfi.
+    Copyright (C) 2019, 2021 luzpaz.
+    Copyright (C) 2019 Philippe Weyland.
+    Copyright (C) 2020-2021 Diederik Ter Rahe.
+    Copyright (C) 2020 Marco.
+    Copyright (C) 2020 Tobias Ellinghaus.
+    Copyright (C) 2021 Hubert Kowalski.
+    Copyright (C) 2021 Ralf Brown.
+    Copyright (C) 2022 Martin Bařinka.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -58,6 +71,7 @@ typedef struct _piwigo_api_context_t
   gchar *server;
   gchar *username;
   gchar *password;
+  gchar *pwg_token;
   gboolean error_occured;
 } _piwigo_api_context_t;
 
@@ -82,7 +96,7 @@ typedef struct dt_storage_piwigo_gui_data_t
   GtkEntry *server_entry;
   GtkEntry *user_entry, *pwd_entry, *new_album_entry;
   GtkBox *create_box;                               // Create album options...
-  GtkWidget *permission_list, *export_tags;
+  GtkWidget *permission_list;
   GtkWidget *album_list, *parent_album_list;
   GtkWidget *account_list;
 
@@ -107,7 +121,7 @@ typedef struct dt_storage_piwigo_params_t
   char *album;
   gboolean new_album;
   int privacy;
-  gboolean export_tags;
+  gboolean export_tags; // deprecated - let here not to change params size. to be removed on next version change
   gchar *tags;
 } dt_storage_piwigo_params_t;
 
@@ -142,6 +156,7 @@ static _piwigo_api_context_t *_piwigo_ctx_init(void)
   ctx->url = NULL;
   ctx->cookie_file = NULL;
   ctx->error_occured = FALSE;
+  ctx->pwg_token = NULL;
   return ctx;
 }
 
@@ -152,27 +167,27 @@ static void _piwigo_ctx_destroy(_piwigo_api_context_t **ctx)
     curl_easy_cleanup((*ctx)->curl_ctx);
     if((*ctx)->cookie_file) g_unlink((*ctx)->cookie_file);
     g_object_unref((*ctx)->json_parser);
-    g_free((*ctx)->cookie_file);
-    g_free((*ctx)->url);
-    g_free((*ctx)->server);
-    g_free((*ctx)->username);
-    g_free((*ctx)->password);
-    free(*ctx);
-    *ctx = NULL;
+    dt_free((*ctx)->cookie_file);
+    dt_free((*ctx)->url);
+    dt_free((*ctx)->server);
+    dt_free((*ctx)->username);
+    dt_free((*ctx)->password);
+    dt_free((*ctx)->pwg_token);
+    dt_free(*ctx);
   }
 }
 
 static void _piwigo_free_account(void *data)
 {
   _piwigo_account_t *account = (_piwigo_account_t *)data;
-  g_free(account->server);
-  g_free(account->username);
-  g_free(account->password);
+  dt_free(account->server);
+  dt_free(account->username);
+  dt_free(account->password);
 }
 
 static void _piwigo_load_account(dt_storage_piwigo_gui_data_t *ui)
 {
-  if(!ui->accounts)
+  if(IS_NULL_PTR(ui->accounts))
   {
     g_list_free_full(ui->accounts, _piwigo_free_account);
     ui->accounts = NULL;
@@ -204,6 +219,8 @@ static void _piwigo_load_account(dt_storage_piwigo_gui_data_t *ui)
 
         if(account->server && strlen(account->server)>0)
           ui->accounts = g_list_append(ui->accounts, account);
+        else
+          dt_free(account); // we didn't add account to list, freeing it
       }
 
       g_object_unref(parser);
@@ -215,15 +232,12 @@ static void _piwigo_load_account(dt_storage_piwigo_gui_data_t *ui)
 
 static _piwigo_account_t *_piwigo_get_account(dt_storage_piwigo_gui_data_t *ui, const gchar *server)
 {
-  if(!server) return NULL;
+  if(IS_NULL_PTR(server)) return NULL;
 
-  GList *a = ui->accounts;
-
-  while(a)
+  for(const GList *a = ui->accounts; a; a = g_list_next(a))
   {
     _piwigo_account_t *account = (_piwigo_account_t *)a->data;;
     if(account->server && !strcmp(server, account->server)) return account;
-    a = g_list_next(a);
   }
 
   return NULL;
@@ -264,10 +278,11 @@ static void _piwigo_set_account(dt_storage_piwigo_gui_data_t *ui)
 /** Set status connection text */
 static void _piwigo_set_status(dt_storage_piwigo_gui_data_t *ui, gchar *message, gchar *color)
 {
-  if(!color) color = "#ffffff";
+  if(IS_NULL_PTR(color)) color = "#ffffff";
   gchar mup[512] = { 0 };
   snprintf(mup, sizeof(mup), "<span foreground=\"%s\" ><small>%s</small></span>", color, message);
   gtk_label_set_markup(ui->status_label, mup);
+  gtk_widget_set_tooltip_markup(GTK_WIDGET(ui->status_label), mup);
 }
 
 static int _piwigo_api_post_internal(_piwigo_api_context_t *ctx, GList *args, char *filename, gboolean isauth)
@@ -310,15 +325,12 @@ static int _piwigo_api_post_internal(_piwigo_api_context_t *ctx, GList *args, ch
 
     form = curl_mime_init(ctx->curl_ctx);
 
-    GList *a = args;
-
-    while (a)
+    for(const GList *a = args; a; a = g_list_next(a))
     {
       _curl_args_t *ca = (_curl_args_t *)a->data;
       field = curl_mime_addpart(form);
       curl_mime_name(field, ca->name);
       curl_mime_data(field, ca->value, CURL_ZERO_TERMINATED);
-      a = g_list_next(a);
     }
 
     field = curl_mime_addpart(form);
@@ -331,24 +343,20 @@ static int _piwigo_api_post_internal(_piwigo_api_context_t *ctx, GList *args, ch
   {
     GString *gargs = g_string_new("");
 
-    GList *a = args;
-
-    while (a)
+    for(const GList *a = args; a; a = g_list_next(a))
     {
       _curl_args_t *ca = (_curl_args_t *)a->data;
       if(a!=args) g_string_append(gargs, "&");
       g_string_append(gargs, ca->name);
       g_string_append(gargs, "=");
       g_string_append(gargs, ca->value);
-
-      a = g_list_next(a);
     }
 
     curl_easy_setopt(ctx->curl_ctx, CURLOPT_COPYPOSTFIELDS, gargs->str);
     g_string_free(gargs, TRUE);
   }
 
-  int res = curl_easy_perform(ctx->curl_ctx);
+  const int res = curl_easy_perform(ctx->curl_ctx);
 
 #if piwigo_EXTRA_VERBOSE == TRUE
   g_printf("curl_easy_perform status %d\n", res);
@@ -397,6 +405,25 @@ static void _piwigo_api_authenticate(_piwigo_api_context_t *ctx)
   _piwigo_api_post(ctx, args, NULL, TRUE);
 
   g_list_free(args);
+  args = NULL;
+
+  //  getStatus to retrieve the pwd_token
+
+  args = NULL;
+
+  args = _piwigo_query_add_arguments(args, "method", "pwg.session.getStatus");
+
+  _piwigo_api_post(ctx, args, NULL, TRUE);
+
+  if(ctx->response && !ctx->error_occured)
+  {
+    JsonObject *result = json_node_get_object(json_object_get_member(ctx->response, "result"));
+    const gchar *pwg_token = json_object_get_string_member(result, "pwg_token");
+    ctx->pwg_token = g_strdup(pwg_token);
+  }
+
+  g_list_free(args);
+  args = NULL;
 }
 
 static void _piwigo_api_post(_piwigo_api_context_t *ctx, GList *args, char *filename, gboolean isauth)
@@ -444,7 +471,7 @@ static void _piwigo_api_post(_piwigo_api_context_t *ctx, GList *args, char *file
 
 static void _piwigo_authenticate(dt_storage_piwigo_gui_data_t *ui)
 {
-  if(!ui->api) ui->api = _piwigo_ctx_init();
+  if(IS_NULL_PTR(ui->api)) ui->api = _piwigo_ctx_init();
 
   ui->api->server = g_strdup(gtk_entry_get_text(ui->server_entry));
   ui->api->username = g_uri_escape_string(gtk_entry_get_text(ui->user_entry), NULL, FALSE);
@@ -521,13 +548,34 @@ static void _piwigo_album_changed(GtkComboBox *cb, gpointer data)
   dt_storage_piwigo_gui_data_t *ui = (dt_storage_piwigo_gui_data_t *)data;
   const gchar *value = dt_bauhaus_combobox_get_text(ui->album_list);
 
-  if(value != NULL && strcmp(value, _("create new album")) == 0)
+  // early return if the combo is not yet populated
+  if(IS_NULL_PTR(value)) return;
+
+  if(strcmp(value, _("create new album")) == 0)
   {
     gtk_widget_set_no_show_all(GTK_WIDGET(ui->create_box), FALSE);
     gtk_widget_show_all(GTK_WIDGET(ui->create_box));
   }
   else
+  {
     gtk_widget_hide(GTK_WIDGET(ui->create_box));
+
+    // As the album name has spaces as prefix (for indentation) and a
+    // count of entries in parenthesis as suffix, we need to do some clean-up.
+    gchar *v = g_strstrip(g_strdup(value));
+    gchar *p = v + strlen(v) - 1;
+    if(*p == ')')
+    {
+      while(p != v && *p != '(') p--;
+      if(*p == '(')
+      {
+        p--;
+        if(p >= v) *p = '\0';
+      }
+    }
+    dt_conf_set_string("storage/piwigo/last_album", v);
+    dt_free(v);
+  }
 }
 
 /** Refresh albums */
@@ -536,17 +584,17 @@ static void _piwigo_refresh_albums(dt_storage_piwigo_gui_data_t *ui, const gchar
   gtk_widget_set_sensitive(GTK_WIDGET(ui->album_list), FALSE);
   gtk_widget_set_sensitive(GTK_WIDGET(ui->parent_album_list), FALSE);
 
-  if(ui->api == NULL || ui->api->authenticated == FALSE)
+  if(IS_NULL_PTR(ui->api) || ui->api->authenticated == FALSE)
   {
     _piwigo_authenticate(ui);
-    if(ui->api == NULL || !ui->api->authenticated) return;
+    if(IS_NULL_PTR(ui->api) || !ui->api->authenticated) return;
   }
 
   gchar *to_select;
   int index = 0;
 
   // get the new album name, it will be checked in the
-  if(select_album == NULL)
+  if(IS_NULL_PTR(select_album))
   {
     to_select = g_strdup(dt_bauhaus_combobox_get_text(ui->album_list));
     if(to_select)
@@ -582,6 +630,7 @@ static void _piwigo_refresh_albums(dt_storage_piwigo_gui_data_t *ui, const gchar
   _piwigo_api_post(ui->api, args, NULL, FALSE);
 
   g_list_free(args);
+  args = NULL;
 
   if(ui->api->response && !ui->api->error_occured)
   {
@@ -609,6 +658,7 @@ static void _piwigo_refresh_albums(dt_storage_piwigo_gui_data_t *ui, const gchar
 
       if(!isroot)
       {
+        // Ids of parent albums coma separated
         const char *hierarchy = json_object_get_string_member(album, "uppercats");
         char const *p = hierarchy;
         while(*p++) if(*p == ',') indent++;
@@ -629,11 +679,12 @@ static void _piwigo_refresh_albums(dt_storage_piwigo_gui_data_t *ui, const gchar
   else
     dt_control_log(_("cannot refresh albums"));
 
-  g_free(to_select);
+  dt_free(to_select);
 
   gtk_widget_set_sensitive(GTK_WIDGET(ui->album_list), TRUE);
   gtk_widget_set_sensitive(GTK_WIDGET(ui->parent_album_list), TRUE);
   dt_bauhaus_combobox_set(ui->album_list, index);
+  dt_bauhaus_combobox_set(ui->parent_album_list, 0);
 }
 
 
@@ -654,8 +705,9 @@ static gboolean _piwigo_api_create_new_album(dt_storage_piwigo_params_t *p)
   _piwigo_api_post(p->api, args, NULL, FALSE);
 
   g_list_free(args);
+  args = NULL;
 
-  if (!p->api->response || p->api->error_occured)
+  if(!p->api->response || p->api->error_occured)
   {
     return FALSE;
   }
@@ -676,6 +728,8 @@ static gboolean _piwigo_api_upload_photo(dt_storage_piwigo_params_t *p, gchar *f
   char cat[10];
   char privacy[10];
 
+  // upload picture
+
   snprintf(cat, sizeof(cat), "%"PRId64, p->album_id);
   snprintf(privacy, sizeof(privacy), "%d", p->privacy);
 
@@ -693,12 +747,13 @@ static gboolean _piwigo_api_upload_photo(dt_storage_piwigo_params_t *p, gchar *f
   if(description && strlen(description)>0)
     args = _piwigo_query_add_arguments(args, "comment", description);
 
-  if(p->export_tags && p->tags && strlen(p->tags)>0)
+  if(p->tags && strlen(p->tags)>0)
     args = _piwigo_query_add_arguments(args, "tags", p->tags);
 
   _piwigo_api_post(p->api, args, fname, FALSE);
 
   g_list_free(args);
+  args = NULL;
 
   return !p->api->error_occured;
 }
@@ -708,19 +763,27 @@ static void _piwigo_login_clicked(GtkButton *button, gpointer data)
 {
   dt_storage_piwigo_gui_data_t *ui = (dt_storage_piwigo_gui_data_t *)data;
   _piwigo_ctx_destroy(&ui->api);
-  _piwigo_refresh_albums(ui, NULL);
+
+  gchar *last_album = dt_conf_get_string("storage/piwigo/last_album");
+  _piwigo_refresh_albums(ui, last_album);
+  dt_conf_set_string("storage/piwigo/last_album", last_album);
+  dt_free(last_album);
 }
 
 // Refresh button pressed...
 static void _piwigo_refresh_clicked(GtkButton *button, gpointer data)
 {
   dt_storage_piwigo_gui_data_t *ui = (dt_storage_piwigo_gui_data_t *)data;
+
+  gchar *last_album = dt_conf_get_string("storage/piwigo/last_album");
   _piwigo_refresh_albums(ui, NULL);
+  dt_conf_set_string("storage/piwigo/last_album", last_album);
+  dt_free(last_album);
 }
 
 const char *name(const struct dt_imageio_module_storage_t *self)
 {
-  return _("piwigo");
+  return _("Piwigo website");
 }
 
 void gui_init(dt_imageio_module_storage_t *self)
@@ -744,17 +807,15 @@ void gui_init(dt_imageio_module_storage_t *self)
   GtkWidget *hbox, *label, *button;
 
   // account
-  ui->account_list = dt_bauhaus_combobox_new(NULL);
-  dt_bauhaus_widget_set_label(ui->account_list, NULL, _("accounts"));
-  GList *a = ui->accounts;
+  ui->account_list = dt_bauhaus_combobox_new(darktable.bauhaus, DT_GUI_MODULE(NULL));
+  dt_bauhaus_widget_set_label(ui->account_list, N_("accounts"));
   int account_index = -1, index=0;
-  while(a)
+  for(const GList *a = ui->accounts; a; a = g_list_next(a))
   {
     _piwigo_account_t *account = (_piwigo_account_t *)a->data;
     dt_bauhaus_combobox_add(ui->account_list, account->server);
     if(!strcmp(account->server, server)) account_index = index;
     index++;
-    a = g_list_next(a);
   }
   gtk_widget_set_hexpand(ui->account_list, TRUE);
   g_signal_connect(G_OBJECT(ui->account_list), "value-changed", G_CALLBACK(_piwigo_account_changed), (gpointer)ui);
@@ -762,47 +823,41 @@ void gui_init(dt_imageio_module_storage_t *self)
 
   // server
   hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-  label = gtk_label_new(_("server"));
-  g_object_set(G_OBJECT(label), "xalign", 0.0, (gchar *)0);
   ui->server_entry = GTK_ENTRY(gtk_entry_new());
+  dt_accels_disconnect_on_text_input(GTK_WIDGET(ui->server_entry));
   gtk_widget_set_tooltip_text(GTK_WIDGET(ui->server_entry),
                               _("the server name\ndefault protocol is https\nspecify http:// if non secure server"));
   gtk_widget_set_hexpand(GTK_WIDGET(ui->server_entry), TRUE);
-  dt_gui_key_accel_block_on_focus_connect(GTK_WIDGET(ui->server_entry));
   gtk_entry_set_text(ui->server_entry, last_account?last_account->server:"piwigo.com");
   g_signal_connect(G_OBJECT(ui->server_entry), "changed", G_CALLBACK(_piwigo_server_entry_changed), (gpointer)ui);
   gtk_entry_set_width_chars(GTK_ENTRY(ui->server_entry), 0);
-  gtk_box_pack_start(GTK_BOX(hbox), GTK_WIDGET(label), FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(hbox), dt_ui_label_new(_("server")), FALSE, FALSE, 0);
   gtk_box_pack_start(GTK_BOX(hbox), GTK_WIDGET(ui->server_entry), TRUE, TRUE, 0);
   gtk_box_pack_start(GTK_BOX(self->widget), GTK_WIDGET(hbox), TRUE, TRUE, 0);
-  g_free(server);
+  dt_free(server);
 
   // login
   hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-  label = gtk_label_new(_("user"));
-  g_object_set(G_OBJECT(label), "xalign", 0.0, (gchar *)0);
   ui->user_entry = GTK_ENTRY(gtk_entry_new());
+  dt_accels_disconnect_on_text_input(GTK_WIDGET(ui->user_entry));
   gtk_widget_set_hexpand(GTK_WIDGET(ui->user_entry), TRUE);
-  dt_gui_key_accel_block_on_focus_connect(GTK_WIDGET(ui->user_entry));
   gtk_entry_set_text(ui->user_entry, last_account?last_account->username:"");
   g_signal_connect(G_OBJECT(ui->user_entry), "changed", G_CALLBACK(_piwigo_entry_changed), (gpointer)ui);
   gtk_entry_set_width_chars(GTK_ENTRY(ui->user_entry), 0);
-  gtk_box_pack_start(GTK_BOX(hbox), GTK_WIDGET(label), FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(hbox), dt_ui_label_new(_("user")), FALSE, FALSE, 0);
   gtk_box_pack_start(GTK_BOX(hbox), GTK_WIDGET(ui->user_entry), TRUE, TRUE, 0);
   gtk_box_pack_start(GTK_BOX(self->widget), GTK_WIDGET(hbox), TRUE, TRUE, 0);
 
   // password
   hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-  label = gtk_label_new(_("password"));
-  g_object_set(G_OBJECT(label), "xalign", 0.0, (gchar *)0);
   ui->pwd_entry = GTK_ENTRY(gtk_entry_new());
+  dt_accels_disconnect_on_text_input(GTK_WIDGET(ui->pwd_entry));
   gtk_entry_set_visibility(GTK_ENTRY(ui->pwd_entry), FALSE);
   gtk_widget_set_hexpand(GTK_WIDGET(ui->pwd_entry), TRUE);
-  dt_gui_key_accel_block_on_focus_connect(GTK_WIDGET(ui->pwd_entry));
   gtk_entry_set_text(ui->pwd_entry, last_account?last_account->password:"");
   g_signal_connect(G_OBJECT(ui->pwd_entry), "changed", G_CALLBACK(_piwigo_entry_changed), (gpointer)ui);
   gtk_entry_set_width_chars(GTK_ENTRY(ui->pwd_entry), 0);
-  gtk_box_pack_start(GTK_BOX(hbox), GTK_WIDGET(label), FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(hbox), dt_ui_label_new(_("password")), FALSE, FALSE, 0);
   gtk_box_pack_start(GTK_BOX(hbox), GTK_WIDGET(ui->pwd_entry), TRUE, TRUE, 0);
   gtk_box_pack_start(GTK_BOX(self->widget), GTK_WIDGET(hbox), TRUE, TRUE, 0);
 
@@ -814,41 +869,34 @@ void gui_init(dt_imageio_module_storage_t *self)
 
   // status area
   ui->status_label = GTK_LABEL(gtk_label_new(NULL));
+  gtk_label_set_ellipsize(ui->status_label, PANGO_ELLIPSIZE_END);
   gtk_widget_set_halign(GTK_WIDGET(ui->status_label), GTK_ALIGN_START);
   gtk_box_pack_start(GTK_BOX(self->widget), GTK_WIDGET(ui->status_label), FALSE, FALSE, 0);
-
-  ui->export_tags = dt_bauhaus_combobox_new(NULL);
-  dt_bauhaus_widget_set_label(ui->export_tags, NULL, _("export tags"));
-  dt_bauhaus_combobox_add(ui->export_tags, _("yes"));
-  dt_bauhaus_combobox_add(ui->export_tags, _("no"));
-  dt_bauhaus_combobox_set(ui->export_tags, 0);
-  gtk_widget_set_hexpand(ui->export_tags, TRUE);
-  gtk_box_pack_start(GTK_BOX(self->widget), ui->export_tags, FALSE, FALSE, 0);
 
   // select account
   if(account_index != -1) dt_bauhaus_combobox_set(ui->account_list, account_index);
 
   // permissions list
-  ui->permission_list = dt_bauhaus_combobox_new(NULL);
-  dt_bauhaus_widget_set_label(ui->permission_list, NULL, _("visible to"));
+  ui->permission_list = dt_bauhaus_combobox_new(darktable.bauhaus, DT_GUI_MODULE(NULL));
+  dt_bauhaus_widget_set_label(ui->permission_list, N_("visible to"));
   dt_bauhaus_combobox_add(ui->permission_list, _("everyone"));
   dt_bauhaus_combobox_add(ui->permission_list, _("contacts"));
   dt_bauhaus_combobox_add(ui->permission_list, _("friends"));
   dt_bauhaus_combobox_add(ui->permission_list, _("family"));
   dt_bauhaus_combobox_add(ui->permission_list, _("you"));
-  dt_bauhaus_combobox_set(ui->permission_list, 0); // Set default permission to private
+  dt_bauhaus_combobox_set(ui->permission_list, 0); // Set default permission to everyone
   gtk_box_pack_start(GTK_BOX(self->widget), ui->permission_list, FALSE, FALSE, 0);
 
   // album list
   hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
 
-  ui->album_list = dt_bauhaus_combobox_new(NULL); // Available albums
-  dt_bauhaus_widget_set_label(ui->album_list, NULL, _("albums"));
+  ui->album_list = dt_bauhaus_combobox_new(darktable.bauhaus, DT_GUI_MODULE(NULL)); // Available albums
+  dt_bauhaus_widget_set_label(ui->album_list, N_("album"));
   g_signal_connect(G_OBJECT(ui->album_list), "value-changed", G_CALLBACK(_piwigo_album_changed), (gpointer)ui);
   gtk_widget_set_sensitive(ui->album_list, FALSE);
   gtk_box_pack_start(GTK_BOX(hbox), ui->album_list, TRUE, TRUE, 0);
 
-  button = dtgtk_button_new(dtgtk_cairo_paint_refresh, CPF_DO_NOT_USE_BORDER, NULL);
+  button = dtgtk_button_new(dtgtk_cairo_paint_refresh, CPF_NONE, NULL);
   gtk_widget_set_tooltip_text(button, _("refresh album list"));
   g_signal_connect(G_OBJECT(button), "clicked", G_CALLBACK(_piwigo_refresh_clicked), (gpointer)ui);
   gtk_box_pack_start(GTK_BOX(hbox), button, FALSE, FALSE, 0);
@@ -867,7 +915,7 @@ void gui_init(dt_imageio_module_storage_t *self)
   gtk_box_pack_start(GTK_BOX(hbox), label, FALSE, FALSE, 0);
 
   ui->new_album_entry = GTK_ENTRY(gtk_entry_new()); // Album title
-  dt_gui_key_accel_block_on_focus_connect(GTK_WIDGET(ui->new_album_entry));
+  dt_accels_disconnect_on_text_input(GTK_WIDGET(ui->new_album_entry));
   gtk_entry_set_text(ui->new_album_entry, _("new album"));
   gtk_box_pack_start(GTK_BOX(hbox), GTK_WIDGET(ui->new_album_entry), TRUE, TRUE, 0);
   gtk_entry_set_width_chars(GTK_ENTRY(ui->new_album_entry), 0);
@@ -875,8 +923,8 @@ void gui_init(dt_imageio_module_storage_t *self)
   gtk_box_pack_start(ui->create_box, hbox, FALSE, FALSE, 0);
 
   // parent album list
-  ui->parent_album_list = dt_bauhaus_combobox_new(NULL); // Available albums
-  dt_bauhaus_widget_set_label(ui->parent_album_list, NULL, _("parent album"));
+  ui->parent_album_list = dt_bauhaus_combobox_new(darktable.bauhaus, DT_GUI_MODULE(NULL)); // Available albums
+  dt_bauhaus_widget_set_label(ui->parent_album_list, N_("parent album"));
   gtk_widget_set_sensitive(ui->parent_album_list, TRUE);
   gtk_box_pack_start(ui->create_box, ui->parent_album_list, TRUE, TRUE, 0);
 
@@ -885,10 +933,7 @@ void gui_init(dt_imageio_module_storage_t *self)
 
 void gui_cleanup(dt_imageio_module_storage_t *self)
 {
-  dt_storage_piwigo_gui_data_t *ui = self->gui_data;
-  dt_gui_key_accel_block_on_focus_disconnect(GTK_WIDGET(ui->user_entry));
-  dt_gui_key_accel_block_on_focus_disconnect(GTK_WIDGET(ui->new_album_entry));
-  g_free(self->gui_data);
+  dt_free(self->gui_data);
 }
 
 void gui_reset(dt_imageio_module_storage_t *self)
@@ -898,7 +943,24 @@ void gui_reset(dt_imageio_module_storage_t *self)
 static gboolean _finalize_store(gpointer user_data)
 {
   dt_storage_piwigo_gui_data_t *g = (dt_storage_piwigo_gui_data_t *)user_data;
+
+  // notify that uploads are completed to empty the lounge
+
+  if(!g->api->error_occured)
+  {
+    GList *args = NULL;
+
+    args = _piwigo_query_add_arguments(args, "method", "pwg.images.uploadCompleted");
+    args = _piwigo_query_add_arguments(args, "pwg_token", g->api->pwg_token);
+
+    _piwigo_api_post(g->api, args, NULL, FALSE);
+
+    g_list_free(args);
+    args = NULL;
+  }
+
   _piwigo_refresh_albums(g, dt_bauhaus_combobox_get_text(g->album_list));
+
   return FALSE;
 }
 
@@ -907,10 +969,11 @@ void finalize_store(struct dt_imageio_module_storage_t *self, dt_imageio_module_
   g_main_context_invoke(NULL, _finalize_store, self->gui_data);
 }
 
-int store(dt_imageio_module_storage_t *self, dt_imageio_module_data_t *sdata, const int imgid,
+int store(dt_imageio_module_storage_t *self, dt_imageio_module_data_t *sdata, const int32_t imgid,
           dt_imageio_module_format_t *format, dt_imageio_module_data_t *fdata, const int num, const int total,
-          const gboolean high_quality, const gboolean upscale, dt_colorspaces_color_profile_type_t icc_type,
-          const gchar *icc_filename, dt_iop_color_intent_t icc_intent)
+          const gboolean high_quality, const gboolean export_masks,
+          dt_colorspaces_color_profile_type_t icc_type, const gchar *icc_filename, dt_iop_color_intent_t icc_intent,
+          dt_export_metadata_t *metadata)
 {
   dt_storage_piwigo_gui_data_t *ui = self->gui_data;
 
@@ -938,56 +1001,61 @@ int store(dt_imageio_module_storage_t *self, dt_imageio_module_data_t *sdata, co
     return 1;
   }
   close(fd);
-  const dt_image_t *img = dt_image_cache_get(darktable.image_cache, imgid, 'r');
 
+  if((metadata->flags & DT_META_METADATA) && !(metadata->flags & DT_META_CALCULATED))
+  {
+    const dt_image_t *img = dt_image_cache_get(darktable.image_cache, imgid, 'r');
   // If title is not existing, then use the filename without extension. If not, then use title instead
-  GList *title = dt_metadata_get(img->id, "Xmp.dc.title", NULL);
-  if(title != NULL)
-  {
-    caption = g_strdup(title->data);
-    g_list_free_full(title, &g_free);
-  }
-  else
-  {
-    caption = g_path_get_basename(img->filename);
-    (g_strrstr(caption, "."))[0] = '\0'; // chop extension...
-  }
+    GList *title = dt_metadata_get(img->id, "Xmp.dc.title", NULL);
+    if(!IS_NULL_PTR(title))
+    {
+      caption = g_strdup(title->data);
+      g_list_free_full(title, dt_free_gpointer);
+      title = NULL;
+    }
+    else
+    {
+      caption = g_path_get_basename(img->filename);
+      gchar *dot = g_strrstr(caption, ".");
+      if(dot) dot[0] = '\0'; // chop extension...
+    }
 
-  GList *desc = dt_metadata_get(img->id, "Xmp.dc.description", NULL);
-  if(desc != NULL)
-  {
-    description = g_strdup(desc->data);
-    g_list_free_full(desc, &g_free);
-  }
-  dt_image_cache_read_release(darktable.image_cache, img);
+    GList *desc = dt_metadata_get(img->id, "Xmp.dc.description", NULL);
+    if(!IS_NULL_PTR(desc))
+    {
+      description = g_strdup(desc->data);
+      g_list_free_full(desc, dt_free_gpointer);
+      desc = NULL;
+    }
+    dt_image_cache_read_release(darktable.image_cache, img);
 
-  GList *auth = dt_metadata_get(img->id, "Xmp.dc.creator", NULL);
-  if(auth != NULL)
-  {
-    author = g_strdup(auth->data);
-    g_list_free_full(auth, &g_free);
+    GList *auth = dt_metadata_get(img->id, "Xmp.dc.creator", NULL);
+    if(!IS_NULL_PTR(auth))
+    {
+      author = g_strdup(auth->data);
+      g_list_free_full(auth, dt_free_gpointer);
+      auth = NULL;
+    }
   }
-
-  if(dt_imageio_export(imgid, fname, format, fdata, high_quality, upscale, FALSE, icc_type, icc_filename, icc_intent,
-                       self, sdata, num, total) != 0)
+  if(dt_imageio_export(imgid, fname, format, fdata, TRUE, TRUE, export_masks, icc_type, icc_filename,
+                       icc_intent, self, sdata, num, total, metadata) != 0)
   {
     fprintf(stderr, "[imageio_storage_piwigo] could not export to file: `%s'!\n", fname);
     dt_control_log(_("could not export to file `%s'!"), fname);
     result = 1;
     goto cleanup;
   }
-
   dt_pthread_mutex_lock(&darktable.plugin_threadsafe);
   {
     gboolean status = TRUE;
     dt_storage_piwigo_params_t *p = (dt_storage_piwigo_params_t *)sdata;
 
-    if(p->export_tags)
+    if(metadata->flags & DT_META_TAG)
     {
-      GList *tags_list = dt_tag_get_list(imgid);
-      if(p->tags) g_free(p->tags);
+      GList *tags_list = dt_tag_get_list_export(imgid, metadata->flags);
       p->tags = dt_util_glist_to_str(",", tags_list);
-      g_list_free_full(tags_list, g_free);
+      g_list_free_full(tags_list, dt_free_gpointer);
+      tags_list = NULL;
     }
 
     if(p->new_album)
@@ -1005,12 +1073,16 @@ int store(dt_imageio_module_storage_t *self, dt_imageio_module_data_t *sdata, co
         dt_control_log(_("could not upload to piwigo!"));
         result = 1;
       }
-      else if (p->new_album)
+      else if(p->new_album)
       {
         // we do not want to create more albums when multiple upload
         p->new_album = FALSE;
         _piwigo_refresh_albums(ui, p->album);
       }
+    }
+    if(p->tags)
+    {
+      dt_free(p->tags);
     }
   }
   dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
@@ -1019,9 +1091,9 @@ cleanup:
 
   // And remove from filesystem..
   g_unlink(fname);
-  g_free(caption);
-  g_free(description);
-  g_free(author);
+  dt_free(caption);
+  dt_free(description);
+  dt_free(author);
 
   if(!result)
   {
@@ -1045,8 +1117,7 @@ static uint64_t _piwigo_album_id(const gchar *name, GList *albums)
 {
   uint64_t id = 0;
 
-  GList *a = albums;
-  while(a)
+  for(const GList *a = albums; a; a = g_list_next(a))
   {
     _piwigo_album_t *album = (_piwigo_album_t *)a->data;
     if(!strcmp(name, album->label))
@@ -1054,7 +1125,6 @@ static uint64_t _piwigo_album_id(const gchar *name, GList *albums)
       id = album->id;
       break;
     }
-    a = g_list_next(a);
   }
 
   return id;
@@ -1063,10 +1133,10 @@ static uint64_t _piwigo_album_id(const gchar *name, GList *albums)
 void *get_params(dt_imageio_module_storage_t *self)
 {
   dt_storage_piwigo_gui_data_t *ui = (dt_storage_piwigo_gui_data_t *)self->gui_data;
-  if(!ui) return NULL; // gui not initialized, CLI mode
+  if(IS_NULL_PTR(ui)) return NULL; // gui not initialized, CLI mode
   dt_storage_piwigo_params_t *p = (dt_storage_piwigo_params_t *)g_malloc0(sizeof(dt_storage_piwigo_params_t));
 
-  if(!p) return NULL;
+  if(IS_NULL_PTR(p)) return NULL;
 
   // fill d from controls in ui
   if(ui->api && ui->api->authenticated == TRUE)
@@ -1077,12 +1147,12 @@ void *get_params(dt_imageio_module_storage_t *self)
     p->api->server = g_strdup(ui->api->server);
     p->api->username = g_strdup(ui->api->username);
     p->api->password = g_strdup(ui->api->password);
+
     _piwigo_api_authenticate(p->api);
 
     int index = dt_bauhaus_combobox_get(ui->album_list);
 
     p->album_id = 0;
-    p->export_tags = (dt_bauhaus_combobox_get(ui->export_tags) == 0);
     p->tags = NULL;
 
     switch(dt_bauhaus_combobox_get(ui->permission_list))
@@ -1117,7 +1187,7 @@ void *get_params(dt_imageio_module_storage_t *self)
           p->album = g_strdup(dt_bauhaus_combobox_get_text(ui->album_list));
           p->new_album = FALSE;
 
-          if(p->album == NULL)
+          if(IS_NULL_PTR(p->album))
           {
             // Something went wrong...
             fprintf(stderr, "Something went wrong.. album index %d = NULL\n", index - 2);
@@ -1144,7 +1214,7 @@ void *get_params(dt_imageio_module_storage_t *self)
   return p;
 
  cleanup:
-    g_free(p);
+    dt_free(p);
     return NULL;
 }
 
@@ -1172,13 +1242,15 @@ void free_params(dt_imageio_module_storage_t *self, dt_imageio_module_data_t *pa
 
   if(p)
   {
-    g_free(p->album);
-    g_free(p->tags);
+    dt_free(p->album);
+    dt_free(p->tags);
     _piwigo_ctx_destroy(&p->api);
-    free(p);
+    dt_free(p);
   }
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

@@ -1,18 +1,30 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2010 johannes hanika.
-    copyright (c) 2015 johannes hanika
-
+    Copyright (C) 2010-2011 johannes hanika.
+    Copyright (C) 2012 Jean-Sébastien Pédron.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2013-2014, 2016 Tobias Ellinghaus.
+    Copyright (C) 2014-2016 Roman Lebedev.
+    Copyright (C) 2017 luzpaz.
+    Copyright (C) 2018 Peter Budai.
+    Copyright (C) 2018 Robert Bridge.
+    Copyright (C) 2019 Andreas Schneider.
+    Copyright (C) 2019, 2025-2026 Aurélien PIERRE.
+    Copyright (C) 2020 Heiko Bauke.
+    Copyright (C) 2020 Pascal Obry.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2024 Alynx Zhou.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -52,7 +64,7 @@ static inline void dt_points_init(dt_points_t *p, const unsigned int num_threads
 
 static inline void dt_points_cleanup(dt_points_t *p)
 {
-  free(p->s);
+  dt_free(p->s);
 }
 
 static inline float dt_points_get_for(dt_points_t *p, const unsigned int thread_num)
@@ -82,9 +94,6 @@ static inline float dt_points_get()
 
 #else
 
-#if defined(__SSE__)
-#include <xmmintrin.h>
-#endif
 #include <inttypes.h>
 
 #define MEXP 19937
@@ -345,36 +354,10 @@ typedef unsigned __int64 uint64_t;
 
 static inline uint32_t gen_rand32(struct sfmt_state_t *s);
 static inline uint64_t gen_rand64(struct sfmt_state_t *s);
-static inline void fill_array32(struct sfmt_state_t *s, uint32_t *array, int size) __attribute__((unused));
-static inline void fill_array64(struct sfmt_state_t *s, uint64_t *array, int size) __attribute__((unused));
 static inline void init_gen_rand(struct sfmt_state_t *s, uint32_t seed) __attribute__((unused));
 static inline void init_by_array(struct sfmt_state_t *s, uint32_t *init_key, int key_length)
     __attribute__((unused));
 static inline const char *get_idstring(void) __attribute__((unused));
-static inline int get_min_array_size32(void) __attribute__((unused));
-static inline int get_min_array_size64(void) __attribute__((unused));
-
-/* These real versions are due to Isaku Wada */
-/** generates a random number on [0,1]-real-interval */
-inline static double to_real1(uint32_t v)
-{
-  return v * (1.0 / 4294967295.0);
-  /* divided by 2^32-1 */
-}
-
-/** generates a random number on [0,1]-real-interval */
-inline static double genrand_real1(struct sfmt_state_t *s)
-{
-  return to_real1(gen_rand32(s));
-}
-
-/** generates a random number on [0,1)-real-interval */
-inline static double to_real2(uint32_t v)
-{
-  return v * (1.0 / 4294967296.0);
-  /* divided by 2^32 */
-}
-
 /** generates a random number on [0,1)-real-interval (float) */
 inline static float to_real2f(uint32_t v)
 {
@@ -386,63 +369,11 @@ inline static float to_real2f(uint32_t v)
   return x.f - 1.0f;
   /* divided by 2^32 */
 }
-
-/** generates a random number on [0,1)-real-interval */
-inline static double genrand_real2(struct sfmt_state_t *s)
-{
-  return to_real2(gen_rand32(s));
-}
-
 inline static float genrand_real2f(struct sfmt_state_t *s)
 {
   return to_real2f(gen_rand32(s));
 }
 
-/** generates a random number on (0,1)-real-interval */
-inline static double to_real3(uint32_t v)
-{
-  return (((double)v) + 0.5) * (1.0 / 4294967296.0);
-  /* divided by 2^32 */
-}
-
-/** generates a random number on (0,1)-real-interval */
-inline static double genrand_real3(struct sfmt_state_t *s)
-{
-  return to_real3(gen_rand32(s));
-}
-/** These real versions are due to Isaku Wada */
-
-/** generates a random number on [0,1) with 53-bit resolution*/
-inline static double to_res53(uint64_t v)
-{
-  return v * (1.0 / 18446744073709551616.0L);
-}
-
-/** generates a random number on [0,1) with 53-bit resolution from two
- * 32 bit integers */
-inline static double to_res53_mix(uint32_t x, uint32_t y)
-{
-  return to_res53(x | ((uint64_t)y << 32));
-}
-
-/** generates a random number on [0,1) with 53-bit resolution
-*/
-inline static double genrand_res53(struct sfmt_state_t *s)
-{
-  return to_res53(gen_rand64(s));
-}
-
-/** generates a random number on [0,1) with 53-bit resolution
-  using 32bit integer.
-  */
-inline static double genrand_res53_mix(struct sfmt_state_t *s)
-{
-  uint32_t x, y;
-
-  x = gen_rand32(s);
-  y = gen_rand32(s);
-  return to_res53_mix(x, y);
-}
 #endif
 /**
  * @file  SFMT-sse2.h
@@ -791,13 +722,10 @@ inline static void do_recursion(w128_t *r, w128_t *a, w128_t *b, w128_t *c, w128
 #if defined(BIG_ENDIAN64) && !defined(ONLY64) && !defined(HAVE_ALTIVEC)
 inline static void swap(w128_t *array, int size)
 {
-  int i;
-  uint32_t x, y;
-
-  for(i = 0; i < size; i++)
+  for(int i = 0; i < size; i++)
   {
-    x = array[i].u[0];
-    y = array[i].u[2];
+    uint32_t x = array[i].u[0];
+    uint32_t y = array[i].u[2];
     array[i].u[0] = array[i].u[1];
     array[i].u[2] = array[i].u[3];
     array[i].u[1] = x;
@@ -833,11 +761,9 @@ static uint32_t func2(uint32_t x)
 static void period_certification(sfmt_state_t *s)
 {
   int inner = 0;
-  int i, j;
-  uint32_t work;
 
-  for(i = 0; i < 4; i++) inner ^= s->psfmt32[idxof(i)] & s->parity[i];
-  for(i = 16; i > 0; i >>= 1) inner ^= inner >> i;
+  for(int i = 0; i < 4; i++) inner ^= s->psfmt32[idxof(i)] & s->parity[i];
+  for(int i = 16; i > 0; i >>= 1) inner ^= inner >> i;
   inner &= 1;
   /* check OK */
   if(inner == 1)
@@ -845,10 +771,10 @@ static void period_certification(sfmt_state_t *s)
     return;
   }
   /* check NG, and modification */
-  for(i = 0; i < 4; i++)
+  for(int i = 0; i < 4; i++)
   {
-    work = 1;
-    for(j = 0; j < 32; j++)
+    uint32_t work = 1;
+    for(int j = 0; j < 32; j++)
     {
       if((work & s->parity[i]) != 0)
       {
@@ -871,26 +797,6 @@ static void period_certification(sfmt_state_t *s)
 const char *get_idstring(void)
 {
   return IDSTR;
-}
-
-/**
- * This function returns the minimum size of array used for \b
- * fill_array32() function.
- * @return minimum size of array used for fill_array32() function.
- */
-int get_min_array_size32(void)
-{
-  return N32;
-}
-
-/**
- * This function returns the minimum size of array used for \b
- * fill_array64() function.
- * @return minimum size of array used for fill_array64() function.
- */
-int get_min_array_size64(void)
-{
-  return N64;
 }
 
 #ifndef ONLY64
@@ -948,83 +854,6 @@ uint64_t gen_rand64(sfmt_state_t *s)
 #endif
 }
 
-#ifndef ONLY64
-/**
- * This function generates pseudorandom 32-bit integers in the
- * specified array[] by one call. The number of pseudorandom integers
- * is specified by the argument size, which must be at least 624 and a
- * multiple of four.  The generation by this function is much faster
- * than the following gen_rand function.
- *
- * For initialization, init_gen_rand or init_by_array must be called
- * before the first call of this function. This function can not be
- * used after calling gen_rand function, without initialization.
- *
- * @param array an array where pseudorandom 32-bit integers are filled
- * by this function.  The pointer to the array must be \b "aligned"
- * (namely, must be a multiple of 16) in the SIMD version, since it
- * refers to the address of a 128-bit integer.  In the standard C
- * version, the pointer is arbitrary.
- *
- * @param size the number of 32-bit pseudorandom integers to be
- * generated.  size must be a multiple of 4, and greater than or equal
- * to (MEXP / 128 + 1) * 4.
- *
- * @note \b memalign or \b posix_memalign is available to get aligned
- * memory. Mac OSX doesn't have these functions, but \b malloc of OSX
- * returns the pointer to the aligned memory block.
- */
-void fill_array32(sfmt_state_t *s, uint32_t *array, int size)
-{
-  // assert(s->initialized);
-  // assert(s->idx == N32);
-  // assert(size % 4 == 0);
-  // assert(size >= N32);
-
-  gen_rand_array(s, (w128_t *)array, size / 4);
-  s->idx = N32;
-}
-#endif
-
-/**
- * This function generates pseudorandom 64-bit integers in the
- * specified array[] by one call. The number of pseudorandom integers
- * is specified by the argument size, which must be at least 312 and a
- * multiple of two.  The generation by this function is much faster
- * than the following gen_rand function.
- *
- * For initialization, init_gen_rand or init_by_array must be called
- * before the first call of this function. This function can not be
- * used after calling gen_rand function, without initialization.
- *
- * @param array an array where pseudorandom 64-bit integers are filled
- * by this function.  The pointer to the array must be "aligned"
- * (namely, must be a multiple of 16) in the SIMD version, since it
- * refers to the address of a 128-bit integer.  In the standard C
- * version, the pointer is arbitrary.
- *
- * @param size the number of 64-bit pseudorandom integers to be
- * generated.  size must be a multiple of 2, and greater than or equal
- * to (MEXP / 128 + 1) * 2
- *
- * @note \b memalign or \b posix_memalign is available to get aligned
- * memory. Mac OSX doesn't have these functions, but \b malloc of OSX
- * returns the pointer to the aligned memory block.
- */
-void fill_array64(sfmt_state_t *s, uint64_t *array, int size)
-{
-  // assert(s->initialized);
-  // assert(s->idx == N32);
-  // assert(size % 2 == 0);
-  // assert(size >= N64);
-
-  gen_rand_array(s, (w128_t *)array, size / 2);
-  s->idx = N32;
-
-#if defined(BIG_ENDIAN64) && !defined(ONLY64)
-  swap((w128_t *)array, size / 2);
-#endif
-}
 
 /**
  * This function initializes the internal state array with a 32-bit
@@ -1133,7 +962,8 @@ void init_by_array(sfmt_state_t *s, uint32_t *init_key, int key_length)
 
 static inline void dt_points_init(dt_points_t *p, const unsigned int num_threads)
 {
-  sfmt_state_t *states = (sfmt_state_t *)dt_alloc_align(64, sizeof(sfmt_state_t) * num_threads);
+  sfmt_state_t *states = (sfmt_state_t *)dt_pixelpipe_cache_alloc_align_cache(
+      sizeof(sfmt_state_t) * num_threads, 0);
   p->s = (sfmt_state_t **)calloc(num_threads, sizeof(sfmt_state_t *));
   p->num = num_threads;
 
@@ -1157,8 +987,8 @@ static inline void dt_points_init(dt_points_t *p, const unsigned int num_threads
 
 static inline void dt_points_cleanup(dt_points_t *p)
 {
-  dt_free_align(p->s[0]);
-  free(p->s);
+  dt_pixelpipe_cache_free_align(p->s[0]);
+  dt_free(p->s);
 }
 
 static inline float dt_points_get_for(dt_points_t *p, const unsigned int thread_num)
@@ -1172,6 +1002,8 @@ static inline float dt_points_get()
 }
 
 #endif
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

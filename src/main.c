@@ -1,17 +1,28 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2010 johannes hanika.
-
+    Copyright (C) 2009-2011 johannes hanika.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2014 Jérémy Rosen.
+    Copyright (C) 2014, 2016-2018 Tobias Ellinghaus.
+    Copyright (C) 2018 Peter Budai.
+    Copyright (C) 2019 Michael Baumgaertner.
+    Copyright (C) 2019 parafin.
+    Copyright (C) 2019-2020 Pascal Obry.
+    Copyright (C) 2022 Aurélien PIERRE.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 Philippe Weyland.
+    Copyright (C) 2025 Guillaume Stutin.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -19,17 +30,25 @@
 #include "gui/gtk.h"
 #include <stdlib.h>
 
+#ifdef __APPLE__
+#include "osx/osx.h"
+#endif
+
 #ifdef _WIN32
 #include "win/main_wrapper.h"
+#include "common/datetime.h"
 #endif
 
 int main(int argc, char *argv[])
 {
+#ifdef __APPLE__
+  dt_osx_prepare_environment();
+#endif
 #ifdef _WIN32
   // on Windows we have a hard time showing stuff printed to stdout/stderr to the user.
   // because of that we write it to a log file.
-  char datetime[20];
-  dt_gettime(datetime, sizeof(datetime));
+  char datetime[DT_DATETIME_EXIF_LENGTH];
+  dt_datetime_now_to_exif(datetime);
 
   // make sure to not redirect output when the output is already being redirected, either to a file or a pipe.
   int out_type = GetFileType(GetStdHandle(STD_OUTPUT_HANDLE));
@@ -40,7 +59,8 @@ int main(int argc, char *argv[])
   for(int k = 1; k < argc; k++)
   {
     // For simple arguments do not redirect stdout
-    if(!strcmp(argv[k], "--help") || !strcmp(argv[k], "-h") || !strcmp(argv[k], "/?") || !strcmp(argv[k], "--version"))
+    if(!strcmp(argv[k], "--help") || !strcmp(argv[k], "-h") || !strcmp(argv[k], "/?") || !strcmp(argv[k], "--version")
+    || !strcmp(argv[k], "-d") || !strcmp(argv[k], "--debug"))
     {
       redirect_output = FALSE;
       break;
@@ -49,9 +69,9 @@ int main(int argc, char *argv[])
 
   if(redirect_output)
   {
-    // something like C:\Users\username\AppData\Local\Microsoft\Windows\Temporary Internet Files\darktable\darktable-log.txt
-    char *logdir = g_build_filename(g_get_user_cache_dir(), "darktable", NULL);
-    char *logfile = g_build_filename(logdir, "darktable-log.txt", NULL);
+    // something like C:\Users\username\AppData\Local\Microsoft\Windows\Temporary Internet Files\ansel\ansel-log.txt
+    char *logdir = g_build_filename(g_get_user_cache_dir(), "ansel", NULL);
+    char *logfile = g_build_filename(logdir, "ansel-log.txt", NULL);
 
     g_mkdir_with_parents(logdir, 0700);
 
@@ -62,8 +82,8 @@ int main(int argc, char *argv[])
     // This ensures that only darktable's main window will be visible
     FreeConsole();
 
-    g_free(logdir);
-    g_free(logfile);
+    dt_free(logdir);
+    dt_free(logfile);
 
     // don't buffer stdout/stderr. we have basically two options: unbuffered or line buffered.
     // unbuffered keeps the order in which things are printed but concurrent threads printing can lead to intermangled output. ugly.
@@ -77,15 +97,17 @@ int main(int argc, char *argv[])
     printf("start: %s\n", datetime);
     printf("\n");
   }
+
+  // make sure GTK client side decoration is disabled, otherwise windows resizing issues can be observed
+  g_setenv("GTK_CSD", "0", TRUE);
 #endif
 
-  if(dt_init(argc, argv, TRUE, TRUE, NULL)) exit(1);
+  if(dt_init(argc, argv, TRUE, TRUE)) exit(1);
   dt_gui_gtk_run(darktable.gui);
 
 #ifdef _WIN32
   if(redirect_output)
   {
-    dt_gettime(datetime, sizeof(datetime));
     printf("\n");
     printf("end:   %s\n", datetime);
     printf("========================================\n");
@@ -96,6 +118,8 @@ int main(int argc, char *argv[])
   exit(0);
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

@@ -1,73 +1,87 @@
 /*
     This file is part of darktable,
-    copyright (c) 2014-2017 Roman Lebedev.
-
-    (based on code by johannes hanika)
-
+    Copyright (C) 2014-2017, 2020 Roman Lebedev.
+    Copyright (C) 2016 Dan Torop.
+    Copyright (C) 2016, 2018 johannes hanika.
+    Copyright (C) 2016, 2018-2019 Tobias Ellinghaus.
+    Copyright (C) 2016 Ulrich Pegelow.
+    Copyright (C) 2018 Edgardo Hoszowski.
+    Copyright (C) 2018 Maurizio Paglia.
+    Copyright (C) 2018, 2020-2022 Pascal Obry.
+    Copyright (C) 2018 rawfiner.
+    Copyright (C) 2019 Andreas Schneider.
+    Copyright (C) 2019-2022 Hanno Schwalm.
+    Copyright (C) 2020 Aldric Renaudin.
+    Copyright (C) 2020-2021, 2023, 2025-2026 Aurélien PIERRE.
+    Copyright (C) 2020, 2022 Diederik Ter Rahe.
+    Copyright (C) 2020 Hubert Kowalski.
+    Copyright (C) 2020, 2022 Ralf Brown.
+    Copyright (C) 2021 luzpaz.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 paolodepetrillo.
+    Copyright (C) 2022 Philipp Lutz.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 #ifdef HAVE_CONFIG_H
+#include "common/darktable.h"
 #include "config.h"
 #endif
 #include "bauhaus/bauhaus.h"
 #include "common/imageio_rawspeed.h" // for dt_rawspeed_crop_dcraw_filters
 #include "common/opencl.h"
+#include "common/imagebuf.h"
+#include "common/image.h"
 #include "develop/imageop.h"
+#include "develop/imageop_gui.h"
 #include "develop/tiling.h"
-#include "gui/accelerators.h"
+#include "common/image_cache.h"
+
 #include "gui/gtk.h"
 #include "gui/presets.h"
 #include "iop/iop_api.h"
+#include "common/dng_opcode.h"
 
 #include <gtk/gtk.h>
 #include <stdint.h>
 #include <stdlib.h>
-#if defined(__SSE__)
-#include <xmmintrin.h>
-#endif
 
-DT_MODULE_INTROSPECTION(1, dt_iop_rawprepare_params_t)
+DT_MODULE_INTROSPECTION(2, dt_iop_rawprepare_params_t)
 
-static const struct
+typedef enum dt_iop_rawprepare_flat_field_t
 {
-  const char *label;
-  const char *tooltip;
-} crop_labels[4] = { { N_("crop x"), N_("crop from left border") },
-                     { N_("crop y"), N_("crop from top") },
-                     { N_("crop width"), N_("crop from right border") },
-                     { N_("crop height"), N_("crop from bottom") } };
+  FLAT_FIELD_OFF = 0,     // $DESCRIPTION: "disabled"
+  FLAT_FIELD_EMBEDDED = 1 // $DESCRIPTION: "embedded GainMap"
+} dt_iop_rawprepare_flat_field_t;
 
 typedef struct dt_iop_rawprepare_params_t
 {
-  union {
-    struct
-    {
-      int32_t x, y, width, height;
-    } named;
-    int32_t array[4];
-  } crop;
-  uint16_t raw_black_level_separate[4];
-  uint16_t raw_white_point;
+  int32_t x; // $MIN: 0 $MAX: UINT16_MAX $DESCRIPTION: "crop left"
+  int32_t y; // $MIN: 0 $MAX: UINT16_MAX $DESCRIPTION: "crop top"
+  int32_t width; // $MIN: 0 $MAX: UINT16_MAX $DESCRIPTION: "crop right"
+  int32_t height; // $MIN: 0 $MAX: UINT16_MAX $DESCRIPTION: "crop bottom"
+  uint16_t raw_black_level_separate[4]; // $MIN: 0 $MAX: UINT16_MAX $DESCRIPTION: "black level"
+  uint16_t raw_white_point; // $MIN: 0 $MAX: UINT16_MAX $DESCRIPTION: "white point"
+  dt_iop_rawprepare_flat_field_t flat_field; // $DEFAULT: FLAT_FIELD_OFF $DESCRIPTION: "flat field correction"
 } dt_iop_rawprepare_params_t;
 
 typedef struct dt_iop_rawprepare_gui_data_t
 {
-  GtkWidget *box_raw;
   GtkWidget *black_level_separate[4];
   GtkWidget *white_point;
-  GtkWidget *crop[4];
-  GtkWidget *label_non_raw;
+  GtkWidget *x, *y, *width, *height;
+  GtkWidget *flat_field;
 } dt_iop_rawprepare_gui_data_t;
 
 typedef struct dt_iop_rawprepare_data_t
@@ -82,19 +96,26 @@ typedef struct dt_iop_rawprepare_data_t
     uint16_t raw_black_level;
     uint16_t raw_white_point;
   } rawprepare;
+
+  // image contains GainMaps that should be applied
+  gboolean apply_gainmaps;
+  // GainMap for each filter of RGGB Bayer pattern
+  dt_dng_gain_map_t *gainmaps[4];
 } dt_iop_rawprepare_data_t;
 
 typedef struct dt_iop_rawprepare_global_data_t
 {
   int kernel_rawprepare_1f;
+  int kernel_rawprepare_1f_gainmap;
   int kernel_rawprepare_1f_unnormalized;
+  int kernel_rawprepare_1f_unnormalized_gainmap;
   int kernel_rawprepare_4f;
 } dt_iop_rawprepare_global_data_t;
 
 
 const char *name()
 {
-  return C_("modulename", "raw black/white point");
+  return C_("modulename", "Raw settings");
 }
 
 int operation_tags()
@@ -104,142 +125,180 @@ int operation_tags()
 
 int flags()
 {
-  return IOP_FLAGS_ALLOW_TILING | IOP_FLAGS_TILING_FULL_ROI | IOP_FLAGS_ONE_INSTANCE;
+  return IOP_FLAGS_ALLOW_TILING | IOP_FLAGS_TILING_FULL_ROI | IOP_FLAGS_ONE_INSTANCE
+    | IOP_FLAGS_UNSAFE_COPY;
 }
 
 int default_group()
 {
-  return IOP_GROUP_BASIC;
+  return IOP_GROUP_TECHNICAL;
 }
 
-int default_colorspace(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
+int default_colorspace(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece)
 {
-  return iop_cs_RAW;
+  if(piece && piece->dsc_in.cst != IOP_CS_RAW)
+    return IOP_CS_RGB;
+  return IOP_CS_RAW;
+}
+
+int legacy_params(dt_iop_module_t *self, const void *const old_params, const int old_version,
+                  void *new_params, const int new_version)
+{
+  typedef struct dt_iop_rawprepare_params_t dt_iop_rawprepare_params_v2_t;
+  typedef struct dt_iop_rawprepare_params_v1_t
+  {
+    int32_t x;
+    int32_t y;
+    int32_t width;
+    int32_t height;
+    uint16_t raw_black_level_separate[4];
+    uint16_t raw_white_point;
+  } dt_iop_rawprepare_params_v1_t;
+
+  if(old_version == 1 && new_version == 2)
+  {
+    dt_iop_rawprepare_params_v1_t *o = (dt_iop_rawprepare_params_v1_t *)old_params;
+    dt_iop_rawprepare_params_v2_t *n = (dt_iop_rawprepare_params_v2_t *)new_params;
+    memcpy(n, o, sizeof *o);
+    n->flat_field = FLAT_FIELD_OFF;
+    return 0;
+  }
+
+  return 1;
+}
+
+const char **description(struct dt_iop_module_t *self)
+{
+  return dt_iop_set_description(self, _("sets technical specificities of the raw sensor.\n"
+                                        "touch with great care!"),
+                                      _("mandatory"),
+                                      _("linear, raw, scene-referred"),
+                                      _("linear, raw"),
+                                      _("linear, raw, scene-referred"));
 }
 
 void init_presets(dt_iop_module_so_t *self)
 {
-  DT_DEBUG_SQLITE3_EXEC(dt_database_get(darktable.db), "BEGIN", NULL, NULL, NULL);
+  dt_database_start_transaction(darktable.db);
 
   dt_gui_presets_add_generic(_("passthrough"), self->op, self->version(),
-                             &(dt_iop_rawprepare_params_t){.crop.array = { 0, 0, 0, 0 },
+                             &(dt_iop_rawprepare_params_t){.x = 0,
+                                                           .y = 0,
+                                                           .width = 0,
+                                                           .height = 0,
                                                            .raw_black_level_separate[0] = 0,
                                                            .raw_black_level_separate[1] = 0,
                                                            .raw_black_level_separate[2] = 0,
                                                            .raw_black_level_separate[3] = 0,
                                                            .raw_white_point = UINT16_MAX },
-                             sizeof(dt_iop_rawprepare_params_t), 1);
+                             sizeof(dt_iop_rawprepare_params_t), 1, DEVELOP_BLEND_CS_NONE);
 
-  DT_DEBUG_SQLITE3_EXEC(dt_database_get(darktable.db), "COMMIT", NULL, NULL, NULL);
+  dt_database_release_transaction(darktable.db);
 }
 
-void init_key_accels(dt_iop_module_so_t *self)
+static inline __attribute__((always_inline)) int compute_proper_crop(const dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *const roi_in, int value)
 {
-  for(int i = 0; i < 4; i++)
-  {
-    gchar *label = g_strdup_printf(_("black level %i"), i);
-    dt_accel_register_slider_iop(self, FALSE, NC_("accel", label));
-    g_free(label);
-  }
+  const double scale = roi_in->scale;
+  return (int)roundf((double)value * scale);
+}
 
-  if(dt_conf_get_bool("plugins/darkroom/rawprepare/allow_editing_crop"))
+static void _update_output_cfa_descriptor(const dt_dev_pixelpipe_t *pipe,
+                                          const dt_dev_pixelpipe_iop_t *piece,
+                                          const dt_iop_roi_t *const roi_in,
+                                          dt_iop_buffer_dsc_t *dsc)
+{
+  if(IS_NULL_PTR(pipe) || IS_NULL_PTR(piece) || IS_NULL_PTR(roi_in) || IS_NULL_PTR(dsc)) return;
+
+  dsc->filters = pipe->image.dsc.filters;
+  memcpy(dsc->xtrans, pipe->image.dsc.xtrans, sizeof(dsc->xtrans));
+
+  if(!pipe->image.dsc.filters) return;
+
+  /* Rawprepare is the stage that converts the immutable sensor-aligned RAW descriptor
+   * attached to the input image into the runtime descriptor seen by downstream RAW
+   * modules. Rebuild that contract from the pipe image each time instead of chaining
+   * shifts from `piece->dsc_in`, otherwise repeated ROI planning can compound the
+   * Bayer/X-Trans phase offset. */
+
+  const dt_iop_rawprepare_data_t *d = (dt_iop_rawprepare_data_t *)piece->data;
+  const uint32_t crop_x = compute_proper_crop(piece, roi_in, d->x);
+  const uint32_t crop_y = compute_proper_crop(piece, roi_in, d->y);
+
+  dsc->filters = dt_rawspeed_crop_dcraw_filters(pipe->image.dsc.filters, crop_x, crop_y);
+
+  if(pipe->image.dsc.filters != 9u) return;
+
+  for(int i = 0; i < 6; ++i)
   {
-    for(int i = 0; i < 4; i++)
+    for(int j = 0; j < 6; ++j)
     {
-      dt_accel_register_slider_iop(self, FALSE, NC_("accel", gettext(crop_labels[i].label)));
+      dsc->xtrans[j][i] = pipe->image.dsc.xtrans[(j + crop_y) % 6][(i + crop_x) % 6];
     }
   }
-
-  dt_accel_register_slider_iop(self, FALSE, NC_("accel", "white point"));
 }
 
-void connect_key_accels(dt_iop_module_t *self)
+int distort_transform(dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece,
+                      float *const restrict points, size_t points_count)
 {
-  dt_iop_rawprepare_gui_data_t *g = (dt_iop_rawprepare_gui_data_t *)self->gui_data;
-
-  for(int i = 0; i < 4; i++)
-  {
-    gchar *label = g_strdup_printf(_("black level %i"), i);
-    dt_accel_connect_slider_iop(self, label, g->black_level_separate[i]);
-    g_free(label);
-  }
-
-  dt_accel_connect_slider_iop(self, _("white point"), GTK_WIDGET(g->white_point));
-
-  if(dt_conf_get_bool("plugins/darkroom/rawprepare/allow_editing_crop"))
-  {
-    for(int i = 0; i < 4; i++)
-    {
-      dt_accel_connect_slider_iop(self, gettext(crop_labels[i].label), g->crop[i]);
-    }
-  }
-}
-
-// value to round,   reference on how to round:
-//  if ref was even, returned value will be even
-//  if ref was odd,  returned value will be odd
-static int round_smart(float val, int ref)
-{
-  // first, just round it
-  int round = (int)roundf(val);
-
-  if((ref & 1) ^ (round & 1)) round++;
-
-  return round;
-}
-
-static int compute_proper_crop(dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *const roi_in, int value)
-{
-  const float scale = roi_in->scale / piece->iscale;
-
-  return round_smart((float)value * scale, value);
-}
-
-int distort_transform(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, float *points, size_t points_count)
-{
+  (void)self;
+  (void)pipe;
   dt_iop_rawprepare_data_t *d = (dt_iop_rawprepare_data_t *)piece->data;
 
-  const float scale = piece->buf_in.scale / piece->iscale;
+  // nothing to be done if parameters are set to neutral values (no top/left crop)
+  if (d->x == 0 && d->y == 0) return 1;
 
-  const float x = (float)d->x * scale, y = (float)d->y * scale;
-
+  const double scale = piece->buf_in.scale;
+  const double x = (double)d->x * scale;
+  const double y = (double)d->y * scale;
+  __OMP_PARALLEL_FOR_SIMD__(aligned(points:64) if(points_count > 100))
   for(size_t i = 0; i < points_count * 2; i += 2)
   {
     points[i] -= x;
     points[i + 1] -= y;
   }
+  
 
   return 1;
 }
 
-int distort_backtransform(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, float *points,
-                          size_t points_count)
+int distort_backtransform(dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece,
+                          float *const restrict points, size_t points_count)
 {
+  (void)self;
+  (void)pipe;
   dt_iop_rawprepare_data_t *d = (dt_iop_rawprepare_data_t *)piece->data;
 
-  const float scale = piece->buf_in.scale / piece->iscale;
+  // nothing to be done if parameters are set to neutral values (no top/left crop)
+  if (d->x == 0 && d->y == 0) return 1;
 
-  const float x = (float)d->x * scale, y = (float)d->y * scale;
-
+  const double scale = piece->buf_in.scale;
+  const double x = (double)d->x * scale;
+  const double y = (double)d->y * scale;
+  __OMP_PARALLEL_FOR_SIMD__(aligned(points:64) if(points_count > 100))
   for(size_t i = 0; i < points_count * 2; i += 2)
   {
     points[i] += x;
     points[i + 1] += y;
   }
+  
 
   return 1;
 }
 
-void distort_mask(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece, const float *const in,
-                  float *const out, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+void distort_mask(struct dt_iop_module_t *self, const struct dt_dev_pixelpipe_t *pipe,
+                  struct dt_dev_pixelpipe_iop_t *piece, const float *const in, float *const out,
+                  const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
 {
-  // TODO
-  memset(out, 0, sizeof(float) * roi_out->width * roi_out->height);
-  fprintf(stderr, "TODO: implement %s() in %s\n", __FUNCTION__, __FILE__);
+  (void)self;
+  (void)pipe;
+  (void)piece;
+  dt_iop_copy_image_roi(out, in, 1, roi_in, roi_out, TRUE);
 }
 
 // we're not scaling here (bayer input), so just crop borders
-void modify_roi_out(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, dt_iop_roi_t *roi_out,
+// see ../../doc/resizing-scaling.md for details
+void modify_roi_out(dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece,
+                    dt_iop_roi_t *roi_out,
                     const dt_iop_roi_t *const roi_in)
 {
   *roi_out = *roi_in;
@@ -247,118 +306,153 @@ void modify_roi_out(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, dt_iop
 
   roi_out->x = roi_out->y = 0;
 
-  int32_t x = d->x + d->width, y = d->y + d->height;
+  const double x = d->x + d->width;
+  const double y = d->y + d->height;
+  const double scale = roi_in->scale;
+  roi_out->width = (int)round((double)roi_out->width - x * scale);
+  roi_out->height = (int)round((double)roi_out->height - y * scale);
 
-  const float scale = roi_in->scale / piece->iscale;
-  roi_out->width -= round_smart((float)x * scale, x);
-  roi_out->height -= round_smart((float)y * scale, y);
+  /* Rawprepare changes the CFA phase according to the effective crop on the current ROI scale.
+   * That contract cannot be authored at history resync time because `piece->roi_in` is not known yet.
+   * Bind the crop-dependent descriptor fields here, when ROI planning has provided the real input ROI. */
+  _update_output_cfa_descriptor(pipe, piece, roi_in, &piece->dsc_out);
 }
 
-void modify_roi_in(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *const roi_out,
+// see ../../doc/resizing-scaling.md for details
+void modify_roi_in(dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece,
+                   const dt_iop_roi_t *const roi_out,
                    dt_iop_roi_t *roi_in)
 {
   *roi_in = *roi_out;
   dt_iop_rawprepare_data_t *d = (dt_iop_rawprepare_data_t *)piece->data;
 
-  int32_t x = d->x + d->width, y = d->y + d->height;
+  const double x = d->x + d->width;
+  const double y = d->y + d->height;
+  const double scale = roi_in->scale;
+  roi_in->width = (int)round((double)roi_in->width + x * scale);
+  roi_in->height = (int)round((double)roi_in->height + y * scale);
 
-  const float scale = roi_in->scale / piece->iscale;
-  roi_in->width += round_smart((float)x * scale, x);
-  roi_in->height += round_smart((float)y * scale, y);
+  /* Same reasoning as in modify_roi_out(): the CFA/X-Trans descriptor depends on the input ROI scale,
+   * so finalize it here once the upstream ROI has been computed. */
+  _update_output_cfa_descriptor(pipe, piece, roi_in, &piece->dsc_out);
 }
 
 void output_format(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece,
                    dt_iop_buffer_dsc_t *dsc)
 {
   default_output_format(self, pipe, piece, dsc);
-
-  dt_iop_rawprepare_data_t *d = (dt_iop_rawprepare_data_t *)piece->data;
-
-  dsc->rawprepare.raw_black_level = d->rawprepare.raw_black_level;
-  dsc->rawprepare.raw_white_point = d->rawprepare.raw_white_point;
+  dsc->filters = piece->dsc_in.filters;
+  memcpy(dsc->xtrans, piece->dsc_in.xtrans, sizeof(dsc->xtrans));
 }
 
-static void adjust_xtrans_filters(dt_dev_pixelpipe_t *pipe,
-                                  uint32_t crop_x, uint32_t crop_y)
-{
-  for(int i = 0; i < 6; ++i)
-  {
-    for(int j = 0; j < 6; ++j)
-    {
-      pipe->dsc.xtrans[j][i] = pipe->image.buf_dsc.xtrans[(j + crop_y) % 6][(i + crop_x) % 6];
-    }
-  }
-}
-
-static int BL(const dt_iop_roi_t *const roi_out, const dt_iop_rawprepare_data_t *const d, const int row,
-              const int col)
+static inline __attribute__((always_inline)) int BL(const dt_iop_roi_t *const roi_out,
+                                                    const dt_iop_rawprepare_data_t *const d, const int row,
+                                                    const int col)
 {
   return ((((row + roi_out->y + d->y) & 1) << 1) + ((col + roi_out->x + d->x) & 1));
 }
 
-void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
-             void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+/* Some comments about the cpu code path; tests with gcc 10.x show a clear performance gain for the
+   compile generated code vs SSE specific code. This depends slightly on the cpu but it's 1.2 to 3-fold
+   better for all tested cases.
+*/
+__DT_CLONE_TARGETS__
+int process(struct dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece,
+            const void *const ivoid, void *const ovoid)
 {
+  const dt_iop_roi_t *const roi_in = &piece->roi_in;
+  const dt_iop_roi_t *const roi_out = &piece->roi_out;
   const dt_iop_rawprepare_data_t *const d = (dt_iop_rawprepare_data_t *)piece->data;
-
+  const int width = roi_out->width;
+  const int height = roi_out->height;
+  const int input_width = roi_in->width;
+  const int roi_x = roi_out->x;
+  const int roi_y = roi_out->y;
+  const int cfa_x = roi_x + d->x;
+  const int cfa_y = roi_y + d->y;
   // fprintf(stderr, "roi in %d %d %d %d\n", roi_in->x, roi_in->y, roi_in->width, roi_in->height);
   // fprintf(stderr, "roi out %d %d %d %d\n", roi_out->x, roi_out->y, roi_out->width, roi_out->height);
 
-  const int csx = compute_proper_crop(piece, roi_in, d->x), csy = compute_proper_crop(piece, roi_in, d->y);
+  const int csx = compute_proper_crop(piece, roi_in, d->x);
+  const int csy = compute_proper_crop(piece, roi_in, d->y);
 
-  if(piece->pipe->dsc.filters && piece->dsc_in.channels == 1 && piece->dsc_in.datatype == TYPE_UINT16)
+  if(piece->dsc_in.filters && piece->dsc_in.channels == 1
+     && piece->dsc_in.datatype == TYPE_UINT16)
   { // raw mosaic
 
     const uint16_t *const in = (const uint16_t *const)ivoid;
     float *const out = (float *const)ovoid;
-
-#ifdef _OPENMP
-#pragma omp parallel for SIMD() default(none) \
-    dt_omp_firstprivate(csx, csy, d, in, out, roi_in, roi_out) \
-    schedule(static) \
-    collapse(2)
-#endif
-    for(int j = 0; j < roi_out->height; j++)
+    const int x_phase = cfa_x & 1;
+    float inv_div[4];
+    for(int k = 0; k < 4; k++) inv_div[k] = 1.0f / d->div[k];
+    __OMP_PARALLEL_FOR__()
+    for(int j = 0; j < height; j++)
     {
-      for(int i = 0; i < roi_out->width; i++)
-      {
-        const size_t pin = (size_t)(roi_in->width * (j + csy) + csx) + i;
-        const size_t pout = (size_t)j * roi_out->width + i;
+      /* Keep the 2-sensel Bayer period explicit per row, but use scalar
+         normalization so the compiler can choose its own vectorization. */
+      const size_t pin = (size_t)input_width * (j + csy) + csx;
+      const size_t pout = (size_t)j * width;
+      const int row_phase = ((j + cfa_y) & 1) << 1;
+      const int id0 = row_phase + x_phase;
+      const int id1 = row_phase + (x_phase ^ 1);
+      const float sub0 = d->sub[id0];
+      const float sub1 = d->sub[id1];
+      const float inv0 = inv_div[id0];
+      const float inv1 = inv_div[id1];
+      int i = 0;
 
-        const int id = BL(roi_out, d, j, i);
-        out[pout] = (in[pin] - d->sub[id]) / d->div[id];
+      for(; i + 1 < width; i += 2)
+      {
+        out[pout + i + 0] = ((float)in[pin + i + 0] - sub0) * inv0;
+        out[pout + i + 1] = ((float)in[pin + i + 1] - sub1) * inv1;
+      }
+
+      for(; i < width; i++)
+      {
+        const int id = row_phase + ((x_phase + i) & 1);
+        out[pout + i] = ((float)in[pin + i] - d->sub[id]) * inv_div[id];
       }
     }
-
-    piece->pipe->dsc.filters = dt_rawspeed_crop_dcraw_filters(self->dev->image_storage.buf_dsc.filters, csx, csy);
-    adjust_xtrans_filters(piece->pipe, csx, csy);
+    
   }
-  else if(piece->pipe->dsc.filters && piece->dsc_in.channels == 1 && piece->dsc_in.datatype == TYPE_FLOAT)
+  else if(piece->dsc_in.filters && piece->dsc_in.channels == 1
+          && piece->dsc_in.datatype == TYPE_FLOAT)
   { // raw mosaic, fp, unnormalized
 
     const float *const in = (const float *const)ivoid;
     float *const out = (float *const)ovoid;
-
-#ifdef _OPENMP
-#pragma omp parallel for SIMD() default(none) \
-    dt_omp_firstprivate(csx, csy, d, in, out, roi_in, roi_out) \
-    schedule(static) \
-    collapse(2)
-#endif
-    for(int j = 0; j < roi_out->height; j++)
+    const int x_phase = cfa_x & 1;
+    float inv_div[4];
+    for(int k = 0; k < 4; k++) inv_div[k] = 1.0f / d->div[k];
+    __OMP_PARALLEL_FOR__()
+    for(int j = 0; j < height; j++)
     {
-      for(int i = 0; i < roi_out->width; i++)
-      {
-        const size_t pin = (size_t)(roi_in->width * (j + csy) + csx) + i;
-        const size_t pout = (size_t)j * roi_out->width + i;
+      /* Keep the 2-sensel Bayer period explicit per row, but use scalar
+         normalization so the compiler can choose its own vectorization. */
+      const size_t pin = (size_t)input_width * (j + csy) + csx;
+      const size_t pout = (size_t)j * width;
+      const int row_phase = ((j + cfa_y) & 1) << 1;
+      const int id0 = row_phase + x_phase;
+      const int id1 = row_phase + (x_phase ^ 1);
+      const float sub0 = d->sub[id0];
+      const float sub1 = d->sub[id1];
+      const float inv0 = inv_div[id0];
+      const float inv1 = inv_div[id1];
+      int i = 0;
 
-        const int id = BL(roi_out, d, j, i);
-        out[pout] = (in[pin] - d->sub[id]) / d->div[id];
+      for(; i + 1 < width; i += 2)
+      {
+        out[pout + i + 0] = (in[pin + i + 0] - sub0) * inv0;
+        out[pout + i + 1] = (in[pin + i + 1] - sub1) * inv1;
+      }
+
+      for(; i < width; i++)
+      {
+        const int id = row_phase + ((x_phase + i) & 1);
+        out[pout + i] = (in[pin + i] - d->sub[id]) * inv_div[id];
       }
     }
-
-    piece->pipe->dsc.filters = dt_rawspeed_crop_dcraw_filters(self->dev->image_storage.buf_dsc.filters, csx, csy);
-    adjust_xtrans_filters(piece->pipe, csx, csy);
+    
   }
   else
   { // pre-downsampled buffer that needs black/white scaling
@@ -368,208 +462,112 @@ void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const 
 
     const float sub = d->sub[0], div = d->div[0];
 
-    const int ch = piece->colors;
-
-#ifdef _OPENMP
-#pragma omp parallel for SIMD() default(none) \
-    dt_omp_firstprivate(ch, csx, csy, div, in, out, roi_in, roi_out, sub) \
-    schedule(static) collapse(3)
-#endif
-    for(int j = 0; j < roi_out->height; j++)
+    const int ch = piece->dsc_in.channels;
+    __OMP_PARALLEL_FOR__(collapse(3))
+    for(int j = 0; j < height; j++)
     {
-      for(int i = 0; i < roi_out->width; i++)
+      for(int i = 0; i < width; i++)
       {
         for(int c = 0; c < ch; c++)
         {
-          const size_t pin = (size_t)ch * (roi_in->width * (j + csy) + csx + i) + c;
-          const size_t pout = (size_t)ch * (j * roi_out->width + i) + c;
+          const size_t pin = (size_t)ch * (input_width * (j + csy) + csx + i) + c;
+          const size_t pout = (size_t)ch * (j * width + i) + c;
 
           out[pout] = (in[pin] - sub) / div;
         }
       }
     }
+    
   }
 
-  for(int k = 0; k < 4; k++) piece->pipe->dsc.processed_maximum[k] = 1.0f;
+  if(piece->dsc_in.filters && piece->dsc_in.channels == 1 && d->apply_gainmaps)
+  {
+    const uint32_t map_w = d->gainmaps[0]->map_points_h;
+    const uint32_t map_h = d->gainmaps[0]->map_points_v;
+    const float im_to_rel_x = 1.0f / piece->buf_in.width;
+    const float im_to_rel_y = 1.0f / piece->buf_in.height;
+    const float rel_to_map_x = 1.0f / d->gainmaps[0]->map_spacing_h;
+    const float rel_to_map_y = 1.0f / d->gainmaps[0]->map_spacing_v;
+    const float map_origin_h = d->gainmaps[0]->map_origin_h;
+    const float map_origin_v = d->gainmaps[0]->map_origin_v;
+    float *const out = (float *const)ovoid;
+    __OMP_PARALLEL_FOR__()
+    for(int j = 0; j < height; j++)
+    {
+      const float y_map = CLAMP(((roi_y + csy + j) * im_to_rel_y - map_origin_v) * rel_to_map_y, 0, map_h);
+      const uint32_t y_i0 = MIN(y_map, map_h - 1);
+      const uint32_t y_i1 = MIN(y_i0 + 1, map_h - 1);
+      const float y_frac = y_map - y_i0;
+      const float * restrict map_row0[4];
+      const float * restrict map_row1[4];
+      for(int f = 0; f < 4; f++)
+      {
+        map_row0[f] = &d->gainmaps[f]->map_gain[y_i0 * map_w];
+        map_row1[f] = &d->gainmaps[f]->map_gain[y_i1 * map_w];
+      }
+      for(int i = 0; i < width; i++)
+      {
+        const int id = BL(roi_out, d, j, i);
+        const float x_map = CLAMP(((roi_x + csx + i) * im_to_rel_x - map_origin_h) * rel_to_map_x, 0, map_w);
+        const uint32_t x_i0 = MIN(x_map, map_w - 1);
+        const uint32_t x_i1 = MIN(x_i0 + 1, map_w - 1);
+        const float x_frac = x_map - x_i0;
+        const float gain_top = (1.0f - x_frac) * map_row0[id][x_i0] + x_frac * map_row0[id][x_i1];
+        const float gain_bottom = (1.0f - x_frac) * map_row1[id][x_i0] + x_frac * map_row1[id][x_i1];
+        out[j * width + i] *= (1.0f - y_frac) * gain_top + y_frac * gain_bottom;
+      }
+    }
+    
+  }
+
+  return 0;
 }
-
-#if defined(__SSE2__)
-void process_sse2(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
-                  void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_rawprepare_data_t *const d = (dt_iop_rawprepare_data_t *)piece->data;
-
-  // fprintf(stderr, "roi in %d %d %d %d\n", roi_in->x, roi_in->y, roi_in->width, roi_in->height);
-  // fprintf(stderr, "roi out %d %d %d %d\n", roi_out->x, roi_out->y, roi_out->width, roi_out->height);
-
-  const int csx = compute_proper_crop(piece, roi_in, d->x), csy = compute_proper_crop(piece, roi_in, d->y);
-
-  if(piece->pipe->dsc.filters && piece->dsc_in.channels == 1 && piece->dsc_in.datatype == TYPE_UINT16)
-  { // raw mosaic
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-    dt_omp_firstprivate(csx, csy, d, ivoid, ovoid, roi_in, roi_out) \
-    schedule(static)
-#endif
-    for(int j = 0; j < roi_out->height; j++)
-    {
-      const uint16_t *in = ((uint16_t *)ivoid) + ((size_t)roi_in->width * (j + csy) + csx);
-      float *out = ((float *)ovoid) + (size_t)roi_out->width * j;
-
-      int i = 0;
-
-      // FIXME: figure alignment!  !!! replace with for !!!
-      while((!dt_is_aligned(in, 16) || !dt_is_aligned(out, 16)) && (i < roi_out->width))
-      {
-        const int id = BL(roi_out, d, j, i);
-        *out = (((float)(*in)) - d->sub[id]) / d->div[id];
-        i++;
-        in++;
-        out++;
-      }
-
-      const __m128 sub = _mm_set_ps(d->sub[BL(roi_out, d, j, i + 3)], d->sub[BL(roi_out, d, j, i + 2)],
-                                    d->sub[BL(roi_out, d, j, i + 1)], d->sub[BL(roi_out, d, j, i)]);
-
-      const __m128 div = _mm_set_ps(d->div[BL(roi_out, d, j, i + 3)], d->div[BL(roi_out, d, j, i + 2)],
-                                    d->div[BL(roi_out, d, j, i + 1)], d->div[BL(roi_out, d, j, i)]);
-
-      // process aligned pixels with SSE
-      for(; i < roi_out->width - (8 - 1); i += 8, in += 8)
-      {
-        const __m128i input = _mm_load_si128((__m128i *)in);
-
-        __m128i ilo = _mm_unpacklo_epi16(input, _mm_set1_epi16(0));
-        __m128i ihi = _mm_unpackhi_epi16(input, _mm_set1_epi16(0));
-
-        __m128 flo = _mm_cvtepi32_ps(ilo);
-        __m128 fhi = _mm_cvtepi32_ps(ihi);
-
-        flo = _mm_div_ps(_mm_sub_ps(flo, sub), div);
-        fhi = _mm_div_ps(_mm_sub_ps(fhi, sub), div);
-
-        _mm_stream_ps(out, flo);
-        out += 4;
-        _mm_stream_ps(out, fhi);
-        out += 4;
-      }
-
-      // process the rest
-      for(; i < roi_out->width; i++, in++, out++)
-      {
-        const int id = BL(roi_out, d, j, i);
-        *out = (((float)(*in)) - d->sub[id]) / d->div[id];
-      }
-    }
-
-    piece->pipe->dsc.filters = dt_rawspeed_crop_dcraw_filters(self->dev->image_storage.buf_dsc.filters, csx, csy);
-    adjust_xtrans_filters(piece->pipe, csx, csy);
-  }
-  else if(piece->pipe->dsc.filters && piece->dsc_in.channels == 1 && piece->dsc_in.datatype == TYPE_FLOAT)
-  { // raw mosaic, fp, unnormalized
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-    dt_omp_firstprivate(d, csx, csy, ivoid, ovoid, roi_in, roi_out) \
-    schedule(static)
-#endif
-    for(int j = 0; j < roi_out->height; j++)
-    {
-      const float *in = ((float *)ivoid) + ((size_t)roi_in->width * (j + csy) + csx);
-      float *out = ((float *)ovoid) + (size_t)roi_out->width * j;
-
-      int i = 0;
-
-      // FIXME: figure alignment!  !!! replace with for !!!
-      while((!dt_is_aligned(in, 16) || !dt_is_aligned(out, 16)) && (i < roi_out->width))
-      {
-        const int id = BL(roi_out, d, j, i);
-        *out = (*in - d->sub[id]) / d->div[id];
-        i++;
-        in++;
-        out++;
-      }
-
-      const __m128 sub = _mm_set_ps(d->sub[BL(roi_out, d, j, i + 3)], d->sub[BL(roi_out, d, j, i + 2)],
-                                    d->sub[BL(roi_out, d, j, i + 1)], d->sub[BL(roi_out, d, j, i)]);
-
-      const __m128 div = _mm_set_ps(d->div[BL(roi_out, d, j, i + 3)], d->div[BL(roi_out, d, j, i + 2)],
-                                    d->div[BL(roi_out, d, j, i + 1)], d->div[BL(roi_out, d, j, i)]);
-
-      // process aligned pixels with SSE
-      for(; i < roi_out->width - (4 - 1); i += 4, in += 4, out += 4)
-      {
-        const __m128 input = _mm_load_ps(in);
-
-        const __m128 scaled = _mm_div_ps(_mm_sub_ps(input, sub), div);
-
-        _mm_stream_ps(out, scaled);
-      }
-
-      // process the rest
-      for(; i < roi_out->width; i++, in++, out++)
-      {
-        const int id = BL(roi_out, d, j, i);
-        *out = (*in - d->sub[id]) / d->div[id];
-      }
-    }
-
-    piece->pipe->dsc.filters = dt_rawspeed_crop_dcraw_filters(self->dev->image_storage.buf_dsc.filters, csx, csy);
-    adjust_xtrans_filters(piece->pipe, csx, csy);
-  }
-  else
-  { // pre-downsampled buffer that needs black/white scaling
-
-    const __m128 sub = _mm_load_ps(d->sub), div = _mm_load_ps(d->div);
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-    dt_omp_firstprivate(csx, csy, div, ivoid, ovoid, roi_in, roi_out, sub) \
-    schedule(static)
-#endif
-    for(int j = 0; j < roi_out->height; j++)
-    {
-      const float *in = ((float *)ivoid) + (size_t)4 * (roi_in->width * (j + csy) + csx);
-      float *out = ((float *)ovoid) + (size_t)4 * roi_out->width * j;
-
-      // process aligned pixels with SSE
-      for(int i = 0; i < roi_out->width; i++, in += 4, out += 4)
-      {
-        const __m128 input = _mm_load_ps(in);
-
-        const __m128 scaled = _mm_div_ps(_mm_sub_ps(input, sub), div);
-
-        _mm_stream_ps(out, scaled);
-      }
-    }
-  }
-
-  for(int k = 0; k < 4; k++) piece->pipe->dsc.processed_maximum[k] = 1.0f;
-
-  _mm_sfence();
-}
-#endif
 
 #ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+int process_cl(dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece,
+               cl_mem dev_in, cl_mem dev_out)
 {
+  const dt_iop_roi_t *const roi_in = &piece->roi_in;
+  const dt_iop_roi_t *const roi_out = &piece->roi_out;
   dt_iop_rawprepare_data_t *d = (dt_iop_rawprepare_data_t *)piece->data;
   dt_iop_rawprepare_global_data_t *gd = (dt_iop_rawprepare_global_data_t *)self->global_data;
 
-  const int devid = piece->pipe->devid;
+  // Scanner DNGs and already-demosaiced files have no CFA; OpenCL path assumes CFA.
+  if(piece->dsc_in.filters == 0) return FALSE;
+
+  const int devid = pipe->devid;
   cl_mem dev_sub = NULL;
   cl_mem dev_div = NULL;
+  cl_mem dev_gainmap[4] = {0};
   cl_int err = -999;
 
   int kernel = -1;
+  gboolean gainmap_args = FALSE;
 
-  if(piece->pipe->dsc.filters && piece->dsc_in.channels == 1 && piece->dsc_in.datatype == TYPE_UINT16)
+  // Monochrome raws (no CFA) also come in as 1 channel; use the 1f kernels regardless of filters.
+  if(piece->dsc_in.channels == 1 && piece->dsc_in.datatype == TYPE_UINT16)
   {
-    kernel = gd->kernel_rawprepare_1f;
+    if(d->apply_gainmaps)
+    {
+      kernel = gd->kernel_rawprepare_1f_gainmap;
+      gainmap_args = TRUE;
+    }
+    else
+    {
+      kernel = gd->kernel_rawprepare_1f;
+    }
   }
-  else if(piece->pipe->dsc.filters && piece->dsc_in.channels == 1 && piece->dsc_in.datatype == TYPE_FLOAT)
+  else if(piece->dsc_in.channels == 1 && piece->dsc_in.datatype == TYPE_FLOAT)
   {
-    kernel = gd->kernel_rawprepare_1f_unnormalized;
+    if(d->apply_gainmaps)
+    {
+      kernel = gd->kernel_rawprepare_1f_unnormalized_gainmap;
+      gainmap_args = TRUE;
+    }
+    else
+    {
+      kernel = gd->kernel_rawprepare_1f_unnormalized;
+    }
   }
   else
   {
@@ -579,15 +577,15 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
   const int csx = compute_proper_crop(piece, roi_in, d->x), csy = compute_proper_crop(piece, roi_in, d->y);
 
   dev_sub = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 4, d->sub);
-  if(dev_sub == NULL) goto error;
+  if(IS_NULL_PTR(dev_sub)) goto error;
 
   dev_div = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 4, d->div);
-  if(dev_div == NULL) goto error;
+  if(IS_NULL_PTR(dev_div)) goto error;
 
   const int width = roi_out->width;
   const int height = roi_out->height;
 
-  size_t sizes[] = { ROUNDUPWD(roi_in->width), ROUNDUPHT(roi_in->height), 1 };
+  size_t sizes[] = { ROUNDUPDWD(width, devid), ROUNDUPDHT(height, devid), 1 };
   dt_opencl_set_kernel_arg(devid, kernel, 0, sizeof(cl_mem), (void *)&dev_in);
   dt_opencl_set_kernel_arg(devid, kernel, 1, sizeof(cl_mem), (void *)&dev_out);
   dt_opencl_set_kernel_arg(devid, kernel, 2, sizeof(int), (void *)&(width));
@@ -598,25 +596,44 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
   dt_opencl_set_kernel_arg(devid, kernel, 7, sizeof(cl_mem), (void *)&dev_div);
   dt_opencl_set_kernel_arg(devid, kernel, 8, sizeof(uint32_t), (void *)&roi_out->x);
   dt_opencl_set_kernel_arg(devid, kernel, 9, sizeof(uint32_t), (void *)&roi_out->y);
+  if(gainmap_args)
+  {
+    const int map_size[2] = { d->gainmaps[0]->map_points_h, d->gainmaps[0]->map_points_v };
+    const float im_to_rel[2] = { 1.0 / piece->buf_in.width, 1.0 / piece->buf_in.height };
+    const float rel_to_map[2] = { 1.0 / d->gainmaps[0]->map_spacing_h, 1.0 / d->gainmaps[0]->map_spacing_v };
+    const float map_origin[2] = { d->gainmaps[0]->map_origin_h, d->gainmaps[0]->map_origin_v };
+
+    for(int i = 0; i < 4; i++)
+    {
+      dev_gainmap[i] = dt_opencl_alloc_device(devid, map_size[0], map_size[1], sizeof(float));
+      if(dev_gainmap[i] == NULL) goto error;
+      err = dt_opencl_write_host_to_device(devid, d->gainmaps[i]->map_gain, dev_gainmap[i],
+                                           map_size[0], map_size[1], sizeof(float));
+      if(err != CL_SUCCESS) goto error;
+    }
+
+    dt_opencl_set_kernel_arg(devid, kernel, 10, sizeof(cl_mem), &dev_gainmap[0]);
+    dt_opencl_set_kernel_arg(devid, kernel, 11, sizeof(cl_mem), &dev_gainmap[1]);
+    dt_opencl_set_kernel_arg(devid, kernel, 12, sizeof(cl_mem), &dev_gainmap[2]);
+    dt_opencl_set_kernel_arg(devid, kernel, 13, sizeof(cl_mem), &dev_gainmap[3]);
+    dt_opencl_set_kernel_arg(devid, kernel, 14, 2 * sizeof(int), &map_size);
+    dt_opencl_set_kernel_arg(devid, kernel, 15, 2 * sizeof(float), &im_to_rel);
+    dt_opencl_set_kernel_arg(devid, kernel, 16, 2 * sizeof(float), &rel_to_map);
+    dt_opencl_set_kernel_arg(devid, kernel, 17, 2 * sizeof(float), &map_origin);
+  }
   err = dt_opencl_enqueue_kernel_2d(devid, kernel, sizes);
   if(err != CL_SUCCESS) goto error;
 
   dt_opencl_release_mem_object(dev_sub);
   dt_opencl_release_mem_object(dev_div);
-
-  if(piece->pipe->dsc.filters)
-  {
-    piece->pipe->dsc.filters = dt_rawspeed_crop_dcraw_filters(self->dev->image_storage.buf_dsc.filters, csx, csy);
-    adjust_xtrans_filters(piece->pipe, csx, csy);
-  }
-
-  for(int k = 0; k < 4; k++) piece->pipe->dsc.processed_maximum[k] = 1.0f;
+  for(int i = 0; i < 4; i++) dt_opencl_release_mem_object(dev_gainmap[i]);
 
   return TRUE;
 
 error:
   dt_opencl_release_mem_object(dev_sub);
   dt_opencl_release_mem_object(dev_div);
+  for(int i = 0; i < 4; i++) dt_opencl_release_mem_object(dev_gainmap[i]);
   dt_print(DT_DEBUG_OPENCL, "[opencl_rawprepare] couldn't enqueue kernel! %d\n", err);
   return FALSE;
 }
@@ -638,7 +655,76 @@ static int image_is_normalized(const dt_image_t *const image)
   }
 
   // else, assume normalized
-  return image->buf_dsc.channels == 1 && image->buf_dsc.datatype == TYPE_FLOAT;
+  return image->dsc.channels == 1 && image->dsc.datatype == TYPE_FLOAT;
+}
+
+static gboolean image_set_rawcrops(const int32_t imgid, int dx, int dy)
+{
+  if(imgid <= 0) return FALSE;
+
+  dt_image_t *img = NULL;
+  img = dt_image_cache_get(darktable.image_cache, imgid, 'r');
+  if(IS_NULL_PTR(img)) return FALSE;
+  const gboolean test = (img->p_width == img->width - dx)
+                     && (img->p_height == img->height - dy);
+
+  dt_image_cache_read_release(darktable.image_cache, img);
+  if(test) return FALSE;
+
+  img = dt_image_cache_get(darktable.image_cache, imgid, 'w');
+  if(IS_NULL_PTR(img)) return FALSE;
+  img->p_width = img->width - dx;
+  img->p_height = img->height - dy;
+  dt_image_cache_write_release(darktable.image_cache, img, DT_IMAGE_CACHE_RELAXED);
+  return TRUE;
+}
+
+// check if image contains GainMaps of the exact type that we can apply here
+// we may reject some GainMaps that are valid according to Adobe DNG spec but we do not support
+gboolean check_gain_maps(dt_iop_module_t *self, dt_dng_gain_map_t **gainmaps_out)
+{
+  const dt_image_t *const image = &(self->dev->image_storage);
+  dt_dng_gain_map_t *gainmaps[4] = {0};
+
+  if(g_list_length(image->dng_gain_maps) != 4)
+    return FALSE;
+
+  for(int i = 0; i < 4; i++)
+  {
+    // check that each GainMap applies to one filter of a Bayer image,
+    // covers the entire image, and is not a 1x1 no-op
+    dt_dng_gain_map_t *g = (dt_dng_gain_map_t *)g_list_nth_data(image->dng_gain_maps, i);
+    if(IS_NULL_PTR(g) ||
+      g->plane != 0 || g->planes != 1 || g->map_planes != 1 ||
+      g->row_pitch != 2 || g->col_pitch != 2 ||
+      g->map_points_v < 2 || g->map_points_h < 2 ||
+      g->top > 1 || g->left > 1 ||
+      g->bottom != image->height || g->right != image->width)
+      return FALSE;
+    uint32_t filter = ((g->top & 1) << 1) + (g->left & 1);
+    gainmaps[filter] = g;
+  }
+
+  // check that there is a GainMap for each filter of the Bayer pattern
+  if(gainmaps[0] == NULL || gainmaps[1] == NULL || gainmaps[2] == NULL || gainmaps[3] == NULL)
+    return FALSE;
+
+  // check that each GainMap has the same shape
+  for(int i = 1; i < 4; i++)
+  {
+    if(gainmaps[i]->map_points_h != gainmaps[0]->map_points_h ||
+      gainmaps[i]->map_points_v != gainmaps[0]->map_points_v ||
+      gainmaps[i]->map_spacing_h != gainmaps[0]->map_spacing_h ||
+      gainmaps[i]->map_spacing_v != gainmaps[0]->map_spacing_v ||
+      gainmaps[i]->map_origin_h != gainmaps[0]->map_origin_h ||
+      gainmaps[i]->map_origin_v != gainmaps[0]->map_origin_v)
+      return FALSE;
+  }
+
+  if(gainmaps_out)
+    memcpy(gainmaps_out, gainmaps, sizeof(gainmaps));
+
+  return TRUE;
 }
 
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *params, dt_dev_pixelpipe_t *pipe,
@@ -646,13 +732,14 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *params, dt_dev_pixelp
 {
   const dt_iop_rawprepare_params_t *const p = (dt_iop_rawprepare_params_t *)params;
   dt_iop_rawprepare_data_t *d = (dt_iop_rawprepare_data_t *)piece->data;
+  const dt_image_t *const img = &pipe->image;
 
-  d->x = p->crop.named.x;
-  d->y = p->crop.named.y;
-  d->width = p->crop.named.width;
-  d->height = p->crop.named.height;
+  d->x = p->x;
+  d->y = p->y;
+  d->width = p->width;
+  d->height = p->height;
 
-  if(piece->pipe->dsc.filters)
+  if(img->dsc.filters)
   {
     const float white = (float)p->raw_white_point;
 
@@ -664,11 +751,13 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *params, dt_dev_pixelp
   }
   else
   {
-    const float white = (float)p->raw_white_point / (float)UINT16_MAX;
+    const float normalizer
+        = ((pipe->image.flags & DT_IMAGE_HDR) == DT_IMAGE_HDR) ? 1.0f : (float)UINT16_MAX;
+    const float white = (float)p->raw_white_point / normalizer;
     float black = 0;
     for(int i = 0; i < 4; i++)
     {
-      black += p->raw_black_level_separate[i] / (float)UINT16_MAX;
+      black += p->raw_black_level_separate[i] / normalizer;
     }
     black /= 4.0f;
 
@@ -686,46 +775,78 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *params, dt_dev_pixelp
   }
   d->rawprepare.raw_black_level = (uint16_t)(black / 4.0f);
   d->rawprepare.raw_white_point = p->raw_white_point;
+  piece->dsc_out.rawprepare.raw_black_level = d->rawprepare.raw_black_level;
+  piece->dsc_out.rawprepare.raw_white_point = d->rawprepare.raw_white_point;
+  for(int k = 0; k < 4; k++) piece->dsc_out.processed_maximum[k] = 1.0f;
 
-  if(!dt_image_is_raw(&piece->pipe->image) || image_is_normalized(&piece->pipe->image)) piece->enabled = 0;
+  if(p->flat_field == FLAT_FIELD_EMBEDDED)
+    d->apply_gainmaps = check_gain_maps(self, d->gainmaps);
+  else
+    d->apply_gainmaps = FALSE;
+
+  if(image_set_rawcrops(pipe->image.id, d->x + d->width, d->y + d->height))
+    DT_DEBUG_CONTROL_SIGNAL_RAISE(darktable.signals, DT_SIGNAL_METADATA_UPDATE);
+
+  if(!(dt_image_is_rawprepare_supported(&pipe->image))
+     || image_is_normalized(&pipe->image))
+    piece->enabled = 0;
+
+  // OpenCL path only for RAW, single-channel, CFA images.
+  const gboolean cl_ok = (img->dsc.cst == IOP_CS_RAW && img->dsc.channels == 1 && img->dsc.filters);
+  if(!cl_ok) piece->process_cl_ready = FALSE;
+
 }
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = calloc(1, sizeof(dt_iop_rawprepare_data_t));
-  self->commit_params(self, self->default_params, pipe, piece);
+  piece->data = dt_calloc_align(sizeof(dt_iop_rawprepare_data_t));
+  piece->data_size = sizeof(dt_iop_rawprepare_data_t);
 }
 
 void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  free(piece->data);
+  dt_free_align(piece->data);
   piece->data = NULL;
+}
+
+
+static gboolean enable(const dt_image_t *image)
+{
+  return dt_image_is_rawprepare_supported(image) 
+          && !image_is_normalized(image);
+}
+
+gboolean force_enable(struct dt_iop_module_t *self, const gboolean current_state)
+{
+  return enable(&self->dev->image_storage) && current_state;
 }
 
 void reload_defaults(dt_iop_module_t *self)
 {
-  dt_iop_rawprepare_params_t tmp = { { { 0 } } };
-
-  // we might be called from presets update infrastructure => there is no image
-  if(!self->dev) goto end;
-
+  dt_iop_rawprepare_params_t *d = self->default_params;
   const dt_image_t *const image = &(self->dev->image_storage);
 
-  tmp = (dt_iop_rawprepare_params_t){.crop.named.x = image->crop_x,
-                                     .crop.named.y = image->crop_y,
-                                     .crop.named.width = image->crop_width,
-                                     .crop.named.height = image->crop_height,
-                                     .raw_black_level_separate[0] = image->raw_black_level_separate[0],
-                                     .raw_black_level_separate[1] = image->raw_black_level_separate[1],
-                                     .raw_black_level_separate[2] = image->raw_black_level_separate[2],
-                                     .raw_black_level_separate[3] = image->raw_black_level_separate[3],
-                                     .raw_white_point = image->raw_white_point };
+  // if there are embedded GainMaps, they should be applied by default to avoid uneven color cast
+  gboolean has_gainmaps = check_gain_maps(self, NULL);
 
-  self->default_enabled = dt_image_is_raw(image) && !image_is_normalized(image);
+  *d = (dt_iop_rawprepare_params_t){.x = image->crop_x,
+                                    .y = image->crop_y,
+                                    .width = image->crop_width,
+                                    .height = image->crop_height,
+                                    .raw_black_level_separate[0] = image->raw_black_level_separate[0],
+                                    .raw_black_level_separate[1] = image->raw_black_level_separate[1],
+                                    .raw_black_level_separate[2] = image->raw_black_level_separate[2],
+                                    .raw_black_level_separate[3] = image->raw_black_level_separate[3],
+                                    .raw_white_point = image->raw_white_point,
+                                    .flat_field = has_gainmaps ? FLAT_FIELD_EMBEDDED : FLAT_FIELD_OFF };
 
-end:
-  memcpy(self->params, &tmp, sizeof(dt_iop_rawprepare_params_t));
-  memcpy(self->default_params, &tmp, sizeof(dt_iop_rawprepare_params_t));
+  self->hide_enable_button = 1;
+  self->default_enabled = enable(image);
+
+  dt_image_print_debug_info(image, "rawprepare.reload_defaults");
+
+  if(self->widget)
+    gtk_stack_set_visible_child_name(GTK_STACK(self->widget), self->default_enabled ? "raw" : "non_raw");
 }
 
 void init_global(dt_iop_module_so_t *self)
@@ -735,32 +856,10 @@ void init_global(dt_iop_module_so_t *self)
 
   dt_iop_rawprepare_global_data_t *gd = self->data;
   gd->kernel_rawprepare_1f = dt_opencl_create_kernel(program, "rawprepare_1f");
+  gd->kernel_rawprepare_1f_gainmap = dt_opencl_create_kernel(program, "rawprepare_1f_gainmap");
   gd->kernel_rawprepare_1f_unnormalized = dt_opencl_create_kernel(program, "rawprepare_1f_unnormalized");
+  gd->kernel_rawprepare_1f_unnormalized_gainmap = dt_opencl_create_kernel(program, "rawprepare_1f_unnormalized_gainmap");
   gd->kernel_rawprepare_4f = dt_opencl_create_kernel(program, "rawprepare_4f");
-}
-
-void init(dt_iop_module_t *self)
-{
-
-  self->params = calloc(1, sizeof(dt_iop_rawprepare_params_t));
-  self->default_params = calloc(1, sizeof(dt_iop_rawprepare_params_t));
-  self->hide_enable_button = 1;
-  self->default_enabled = 0;
-  if(self->dev)
-  { // just being extra careful here, because there is a case when old presets
-    // are upgraded and temporary modules are constructed for this, with a 0x0 dev
-    // pointer. i suppose the can be solved more elegantly on the other side.
-    const dt_image_t *const image = &(self->dev->image_storage);
-    self->default_enabled = dt_image_is_raw(image) && !image_is_normalized(image);
-  }
-  self->params_size = sizeof(dt_iop_rawprepare_params_t);
-  self->gui_data = NULL;
-}
-
-void cleanup(dt_iop_module_t *self)
-{
-  free(self->params);
-  self->params = NULL;
 }
 
 void cleanup_global(dt_iop_module_so_t *self)
@@ -769,8 +868,7 @@ void cleanup_global(dt_iop_module_so_t *self)
   dt_opencl_free_kernel(gd->kernel_rawprepare_4f);
   dt_opencl_free_kernel(gd->kernel_rawprepare_1f_unnormalized);
   dt_opencl_free_kernel(gd->kernel_rawprepare_1f);
-  free(self->data);
-  self->data = NULL;
+  dt_free(self->data);
 }
 
 void gui_update(dt_iop_module_t *self)
@@ -778,120 +876,105 @@ void gui_update(dt_iop_module_t *self)
   dt_iop_rawprepare_gui_data_t *g = (dt_iop_rawprepare_gui_data_t *)self->gui_data;
   dt_iop_rawprepare_params_t *p = (dt_iop_rawprepare_params_t *)self->params;
 
-  for(int i = 0; i < 4; i++)
+  const gboolean is_monochrome = (self->dev->image_storage.flags & (DT_IMAGE_MONOCHROME | DT_IMAGE_MONOCHROME_BAYER)) != 0;
+  if(is_monochrome)
   {
-    dt_bauhaus_slider_set_soft(g->black_level_separate[i], p->raw_black_level_separate[i]);
-    dt_bauhaus_slider_set_default(g->black_level_separate[i], p->raw_black_level_separate[i]);
-  }
-
-  dt_bauhaus_slider_set_soft(g->white_point, p->raw_white_point);
-  dt_bauhaus_slider_set_default(g->white_point, p->raw_white_point);
-
-  if(dt_conf_get_bool("plugins/darkroom/rawprepare/allow_editing_crop"))
-  {
+    // we might have to deal with old edits, so get average first
+    int av = 2; // for rounding
     for(int i = 0; i < 4; i++)
-    {
-      dt_bauhaus_slider_set_soft(g->crop[i], p->crop.array[i]);
-      dt_bauhaus_slider_set_default(g->crop[i], p->crop.array[i]);
-    }
+      av += p->raw_black_level_separate[i];
+
+    for(int i = 0; i < 4; i++)
+      dt_bauhaus_slider_set(g->black_level_separate[i], av / 4);
   }
 
-  if(self->default_enabled)
-  {
-    gtk_widget_show(g->box_raw);
-    gtk_widget_hide(g->label_non_raw);
-  }
-  else
-  {
-    gtk_widget_hide(g->box_raw);
-    gtk_widget_show(g->label_non_raw);
-  }
+  // don't show upper three black levels for monochromes
+  for(int i = 1; i < 4; i++)
+    gtk_widget_set_visible(g->black_level_separate[i], !is_monochrome);
+
+  gtk_widget_set_visible(g->flat_field, check_gain_maps(self, NULL));
+  dt_bauhaus_combobox_set(g->flat_field, p->flat_field);
 }
 
-static void callback(GtkWidget *widget, gpointer *user_data)
+void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
 {
-  dt_iop_module_t *self = (dt_iop_module_t *)user_data;
-  if(self->dt->gui->reset) return;
-
   dt_iop_rawprepare_gui_data_t *g = (dt_iop_rawprepare_gui_data_t *)self->gui_data;
   dt_iop_rawprepare_params_t *p = (dt_iop_rawprepare_params_t *)self->params;
 
-  for(int i = 0; i < 4; i++)
-    p->raw_black_level_separate[i] = dt_bauhaus_slider_get(g->black_level_separate[i]);
-  p->raw_white_point = dt_bauhaus_slider_get(g->white_point);
-
-  if(dt_conf_get_bool("plugins/darkroom/rawprepare/allow_editing_crop"))
+  const gboolean is_monochrome = (self->dev->image_storage.flags & (DT_IMAGE_MONOCHROME | DT_IMAGE_MONOCHROME_BAYER)) != 0;
+  if(is_monochrome)
   {
-    for(int i = 0; i < 4; i++)
+    if(w == g->black_level_separate[0])
     {
-      p->crop.array[i] = dt_bauhaus_slider_get(g->crop[i]);
+      const int val = p->raw_black_level_separate[0];
+      for(int i = 1; i < 4; i++)
+        dt_bauhaus_slider_set(g->black_level_separate[i], val);
     }
   }
-
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
 }
+
+const gchar *black_label[]
+  =  { N_("black level 0"),
+       N_("black level 1"),
+       N_("black level 2"),
+       N_("black level 3") };
 
 void gui_init(dt_iop_module_t *self)
 {
-  self->gui_data = malloc(sizeof(dt_iop_rawprepare_gui_data_t));
+  dt_iop_rawprepare_gui_data_t *g = IOP_GUI_ALLOC(rawprepare);
 
-  dt_iop_rawprepare_gui_data_t *g = (dt_iop_rawprepare_gui_data_t *)self->gui_data;
-  dt_iop_rawprepare_params_t *p = (dt_iop_rawprepare_params_t *)self->params;
-
-  self->widget = gtk_box_new(GTK_ORIENTATION_VERTICAL, DT_BAUHAUS_SPACE);
-  dt_gui_add_help_link(self->widget, dt_get_help_url(self->op));
-
-  g->box_raw = gtk_box_new(GTK_ORIENTATION_VERTICAL, DT_BAUHAUS_SPACE);
+  GtkWidget *box_raw = self->widget = gtk_box_new(GTK_ORIENTATION_VERTICAL, DT_BAUHAUS_SPACE);
 
   for(int i = 0; i < 4; i++)
   {
-    gchar *label = g_strdup_printf(_("black level %i"), i);
+    gchar *par = g_strdup_printf("raw_black_level_separate[%i]", i);
 
-    g->black_level_separate[i]
-        = dt_bauhaus_slider_new_with_range(self, 0, 16384, 1, p->raw_black_level_separate[i], 0);
-    dt_bauhaus_widget_set_label(g->black_level_separate[i], NULL, label);
-    gtk_widget_set_tooltip_text(g->black_level_separate[i], label);
-    gtk_box_pack_start(GTK_BOX(g->box_raw), g->black_level_separate[i], FALSE, FALSE, 0);
-    dt_bauhaus_slider_enable_soft_boundaries(g->black_level_separate[i], 0, UINT16_MAX);
-    g_signal_connect(G_OBJECT(g->black_level_separate[i]), "value-changed", G_CALLBACK(callback), self);
+    g->black_level_separate[i] = dt_bauhaus_slider_from_params(self, par);
+    dt_bauhaus_widget_set_label(g->black_level_separate[i], black_label[i]);
+    gtk_widget_set_tooltip_text(g->black_level_separate[i], _(black_label[i]));
+    dt_bauhaus_slider_set_soft_max(g->black_level_separate[i], 16384);
 
-    g_free(label);
+    dt_free(par);
   }
 
-  g->white_point = dt_bauhaus_slider_new_with_range(self, 0, 16384, 1, p->raw_white_point, 0);
-  dt_bauhaus_widget_set_label(g->white_point, NULL, _("white point"));
+  g->white_point = dt_bauhaus_slider_from_params(self, "raw_white_point");
   gtk_widget_set_tooltip_text(g->white_point, _("white point"));
-  gtk_box_pack_start(GTK_BOX(g->box_raw), g->white_point, FALSE, FALSE, 0);
-  dt_bauhaus_slider_enable_soft_boundaries(g->white_point, 0, UINT16_MAX);
-  g_signal_connect(G_OBJECT(g->white_point), "value-changed", G_CALLBACK(callback), self);
+  dt_bauhaus_slider_set_soft_max(g->white_point, 16384);
 
-  if(dt_conf_get_bool("plugins/darkroom/rawprepare/allow_editing_crop"))
-  {
-    for(int i = 0; i < 4; i++)
-    {
-      g->crop[i] = dt_bauhaus_slider_new_with_range(self, 0, 256, 1, p->crop.array[i], 0);
-      dt_bauhaus_widget_set_label(g->crop[i], NULL, gettext(crop_labels[i].label));
-      gtk_widget_set_tooltip_text(g->crop[i], gettext(crop_labels[i].tooltip));
-      gtk_box_pack_start(GTK_BOX(g->box_raw), g->crop[i], FALSE, FALSE, 0);
-      dt_bauhaus_slider_enable_soft_boundaries(g->crop[i], 0, UINT16_MAX);
-      g_signal_connect(G_OBJECT(g->crop[i]), "value-changed", G_CALLBACK(callback), self);
-    }
-  }
+  g->flat_field = dt_bauhaus_combobox_from_params(self, "flat_field");
+  gtk_widget_set_tooltip_text(g->flat_field, _("flat field correction to compensate for lens shading"));
 
-  gtk_box_pack_start(GTK_BOX(self->widget), g->box_raw, FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(self->widget),
+                      dt_ui_section_label_new(_("In-camera crop")), FALSE, FALSE, 0);
 
-  g->label_non_raw
-      = gtk_label_new(_("raw black/white point correction\nonly works for the sensors that need it."));
-  gtk_widget_set_halign(g->label_non_raw, GTK_ALIGN_START);
-  gtk_box_pack_start(GTK_BOX(self->widget), g->label_non_raw, FALSE, FALSE, 0);
+  g->x = dt_bauhaus_slider_from_params(self, "x");
+  gtk_widget_set_tooltip_text(g->x, _("crop from left border"));
+  dt_bauhaus_slider_set_soft_max(g->x, 256);
+
+  g->y = dt_bauhaus_slider_from_params(self, "y");
+  gtk_widget_set_tooltip_text(g->y, _("crop from top"));
+  dt_bauhaus_slider_set_soft_max(g->y, 256);
+
+  g->width = dt_bauhaus_slider_from_params(self, "width");
+  gtk_widget_set_tooltip_text(g->width, _("crop from right border"));
+  dt_bauhaus_slider_set_soft_max(g->width, 256);
+
+  g->height = dt_bauhaus_slider_from_params(self, "height");
+  gtk_widget_set_tooltip_text(g->height, _("crop from bottom"));
+  dt_bauhaus_slider_set_soft_max(g->height, 256);
+
+  // start building top level widget
+  self->widget = gtk_stack_new();
+  gtk_stack_set_homogeneous(GTK_STACK(self->widget), FALSE);
+
+  GtkWidget *label_non_raw = dt_ui_label_new(_("raw black/white point correction\nonly works for the sensors that need it."));
+
+  gtk_stack_add_named(GTK_STACK(self->widget), label_non_raw, "non_raw");
+  gtk_stack_add_named(GTK_STACK(self->widget), box_raw, "raw");
 }
 
-void gui_cleanup(dt_iop_module_t *self)
-{
-  free(self->gui_data);
-  self->gui_data = NULL;
-}
-
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

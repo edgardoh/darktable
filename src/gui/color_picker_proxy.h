@@ -1,127 +1,158 @@
 /*
     This file is part of darktable,
-    copyright (c) 2018 Pascal Obry.
-
+    Copyright (C) 2018-2020 Pascal Obry.
+    Copyright (C) 2019 Edgardo Hoszowski.
+    Copyright (C) 2019 Ulrich Pegelow.
+    Copyright (C) 2020 Diederik Ter Rahe.
+    Copyright (C) 2020 Harold le Clément de Saint-Marcq.
+    Copyright (C) 2021 Dan Torop.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 Philipp Lutz.
+    Copyright (C) 2026 Aurélien PIERRE.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU Lesser General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU Lesser General Public License for more details.
-
+    
     You should have received a copy of the GNU Lesser General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
-
 #pragma once
 
 /*
-  This API encapsulate the color picker behavior for IOP module. Providing
-  4 routines (get_set, apply, reset and update, it will handle multiple
-  color pickers in a module.
+  This API encapsulates color-picker state ownership, cache sampling, and
+  `DT_SIGNAL_CONTROL_PICKERDATA_READY` publication for darkroom.
 
-  A simpler version require only apply to be passed and the pciker widget when
-  a single color picker is available in a module.
+  Module GUIs instantiate picker widgets here, then consume ready samples from
+  the data-ready signal by querying the current picker state with
+  `dt_iop_color_picker_get_ready_data()`.
 */
-
-#define DT_COLOR_PICKER_ALREADY_SELECTED -1
 
 #include <gtk/gtk.h>
 #include "develop/imageop.h"
+#include "develop/develop.h"
 
 typedef enum _iop_color_picker_kind_t
 {
   DT_COLOR_PICKER_POINT = 0,
+  // FIXME: s/AREA/BOX/
   DT_COLOR_PICKER_AREA,
   DT_COLOR_PICKER_POINT_AREA // allow the user to select between point and area
 } dt_iop_color_picker_kind_t;
 
 typedef struct dt_iop_color_picker_t
 {
+  // iop which contains this picker, or NULL if primary colorpicker
   dt_iop_module_t *module;
   dt_iop_color_picker_kind_t kind;
-  int requested_by;
   /** requested colorspace for the color picker, valid options are:
-   * iop_cs_NONE: module colorspace
-   * iop_cs_LCh: for Lab modules
-   * iop_cs_HSL: for RGB modules
+   * IOP_CS_NONE: module colorspace
+   * IOP_CS_LCH: for Lab modules
+   * IOP_CS_HSL: for RGB modules
    */
   dt_iop_colorspace_type_t picker_cst;
-  unsigned short current_picker;
   /** used to avoid recursion when a parameter is modified in the apply() */
-  gboolean skip_apply;
   GtkWidget *colorpick;
-  float pick_pos[9][2]; // last picker positions (max 9 picker per module)
-  float pick_box[9][4]; // last picker areas (max 9 picker per module)
-  /* get and set the selected picker corresponding to button, the module must record the previous
-     selected picker and return DT_COLOR_PICKER_ALREADY_SELECTED if the same picker has been selected. The return
-     value corresponds to the module internal picker id. */
-  int (*get_set)(dt_iop_module_t *self, GtkWidget *button);
-  /* apply the picked color to the selected picker (internal picker id, if multiple are available
-     on the module */
-  void (*apply)(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece);
-  /* update the picker icon to correspond to the current selected picker if any */
-  void (*update)(dt_iop_module_t *self);
+  // positions are associated with the current picker widget: will set
+  // the picker request for the primary picker when this picker is
+  // activated, and will remember the most recent picker position
+  float pick_pos[2];
+  dt_boundingbox_t pick_box;
+  /** One-shot request for the next signal emission after activation or colorspace change. */
+  gboolean update_pending;
 } dt_iop_color_picker_t;
 
-/* init color picker, this must be called when all picker widgets are created */
-void dt_iop_init_picker(dt_iop_color_picker_t *picker, dt_iop_module_t *module, dt_iop_color_picker_kind_t kind,
-                        int (*get_set)(dt_iop_module_t *self, GtkWidget *button),
-                        void (*apply)(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece),
-                        void (*update)(dt_iop_module_t *self));
 
-/* init for a single color picker in iop, this must be called when all picker widget are created */
-void dt_iop_init_single_picker(dt_iop_color_picker_t *picker, dt_iop_module_t *module, GtkWidget *colorpick,
-                               dt_iop_color_picker_kind_t kind,
-                               void (*apply)(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece));
+gboolean dt_iop_color_picker_is_visible(const dt_develop_t *dev);
 
-/* same as previous but for the blend module */
-void dt_iop_init_blend_picker(dt_iop_color_picker_t *picker, dt_iop_module_t *module,
-                              dt_iop_color_picker_kind_t kind,
-                              int (*get_set)(dt_iop_module_t *self, GtkWidget *button),
-                              void (*apply)(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece),
-                              void (*update)(dt_iop_module_t *self));
+/**
+ * @brief Tell whether one module currently owns the active darkroom picker.
+ *
+ * @details
+ * Module code often needs to know whether a GUI callback is running for the module that currently
+ * captures picker updates. That ownership lives under `dt_develop_t::color_picker`, so callers
+ * should query it through this API instead of open-coding the develop-state test at each call site.
+ *
+ * @param module Candidate module.
+ *
+ * @return TRUE when the picker manager is enabled and the active picker belongs to @p module.
+ */
+gboolean dt_iop_color_picker_is_active_module(const dt_iop_module_t *module);
 
-/* the color picker callback which must be used for every picker, as an example:
-
-      g_signal_connect(G_OBJECT(g->button), "quad-pressed",
-                       G_CALLBACK(dt_iop_color_picker_callback), &g->color_picker);
-
-or for a simple togglebutton:
-
-      g_signal_connect(G_OBJECT(g->color_picker_button), "toggled",
-                       G_CALLBACK(dt_iop_color_picker_callback), &g->color_picker);
-*/
-void dt_iop_color_picker_callback(GtkWidget *button, dt_iop_color_picker_t *self);
-
-/* same as before but when DT_COLOR_PICKER_POINT_AREA is used, works only with togglebutton
-
-      g_signal_connect(G_OBJECT(g->color_picker_button), "button-press-event",
-                       G_CALLBACK(dt_iop_color_picker_callback_button_press), &g->color_picker);
-*/
-gboolean dt_iop_color_picker_callback_button_press(GtkWidget *button, GdkEventButton *e, dt_iop_color_picker_t *self);
-
-/* called by pixelpipe when color has been updated */
-void dt_iop_color_picker_apply_module(dt_iop_module_t *module, dt_dev_pixelpipe_iop_t *piece);
-
-/* call proxy get_set */
-int dt_iop_color_picker_get_set(dt_iop_color_picker_t *picker, GtkWidget *button);
-/* call proxy apply */
-void dt_iop_color_picker_apply(dt_iop_color_picker_t *picker, dt_dev_pixelpipe_iop_t *piece);
-/* call proxy update */
-void dt_iop_color_picker_update(dt_iop_color_picker_t *picker);
-/* reset current color picker and/or blend color picker, and if update is TRUE also call update proxy */
-void dt_iop_color_picker_reset(dt_iop_module_t *module, gboolean update);
+/* reset current color picker unless keep is TRUE */
+void dt_iop_color_picker_reset(dt_iop_module_t *module, gboolean keep);
 
 /* sets the picker colorspace */
-void dt_iop_color_picker_set_cst(dt_iop_color_picker_t *picker, const dt_iop_colorspace_type_t picker_cst);
+void dt_iop_color_picker_set_cst(dt_iop_module_t *module, const dt_iop_colorspace_type_t picker_cst);
 
 /* returns the active picker colorspace (if any) */
 dt_iop_colorspace_type_t dt_iop_color_picker_get_active_cst(dt_iop_module_t *module);
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+/* mark that the active picker geometry or selection changed and resample from cache if possible */
+void dt_iop_color_picker_request_update(void);
+
+/**
+ * @brief Resolve the current ready picker payload for one module.
+ *
+ * @details
+ * `DT_SIGNAL_CONTROL_PICKERDATA_READY` does not carry the sampled module, pipe,
+ * picker widget, or piece as signal parameters anymore. The picker manager stores
+ * that ready state under `dt_develop_t` until signal subscribers consume it on
+ * the GUI thread. This accessor lets any subscriber check whether the ready sample
+ * belongs to @p module and, if so, recover the current live piece from the current
+ * preview pipe graph through its immutable `global_hash`.
+ *
+ * @param module Signal subscriber asking whether the current ready sample is for it.
+ * @param picker Optional output pointer receiving the active picker widget.
+ * @param pipe Optional output pointer receiving the preview pipe used for sampling.
+ * @param piece Optional output pointer receiving the current live piece matching the
+ *        sampled `global_hash`.
+ *
+ * @return `0` when the ready sample belongs to @p module and all requested outputs
+ *         were resolved, `1` otherwise.
+ */
+int dt_iop_color_picker_get_ready_data(const dt_iop_module_t *module, GtkWidget **picker,
+                                       struct dt_dev_pixelpipe_t **pipe,
+                                       const struct dt_dev_pixelpipe_iop_t **piece);
+
+/**
+ * @brief Tell whether the active picker requires host-cache retention on one module output.
+ *
+ * @details
+ * Picker sampling reopens the active module cacheline directly from the preview cache on the GUI thread.
+ * To make that possible when OpenCL is active, the producing module must keep a host-visible cacheline.
+ * The pixelpipe asks that question during `_set_opencl_cache()`, while the picker code asks it again
+ * when deciding whether a cache miss should trigger a preview recompute.
+ *
+ * @param dev Current develop instance.
+ * @param module Candidate module in the preview pipe.
+ *
+ * @return TRUE if the active picker captures @p module and therefore needs its output cached on host.
+ */
+gboolean dt_iop_color_picker_force_cache(const dt_develop_t *dev, const struct dt_dev_pixelpipe_t *pipe,
+                                         const dt_iop_module_t *module);
+
+/* global init: link signal */
+void dt_iop_color_picker_init();
+
+/* global cleanup */
+void dt_iop_color_picker_cleanup();
+
+/* link color picker to widget */
+GtkWidget *dt_color_picker_new(dt_iop_module_t *module, dt_iop_color_picker_kind_t kind, GtkWidget *w);
+
+/* link color picker to widget and initialize color picker color space with given value */
+GtkWidget *dt_color_picker_new_with_cst(dt_iop_module_t *module, dt_iop_color_picker_kind_t kind, GtkWidget *w,
+                                        const dt_iop_colorspace_type_t cst);
+
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

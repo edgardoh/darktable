@@ -1,21 +1,33 @@
 /*
     This file is part of darktable,
-    copyright (c) 2014 johannes hanika.
-    copyright (c) 2015 LebedevRI
-
+    Copyright (C) 2011-2015 johannes hanika.
+    Copyright (C) 2012 Raphael Manfredi.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2012-2014, 2016 Tobias Ellinghaus.
+    Copyright (C) 2013-2016 Roman Lebedev.
+    Copyright (C) 2019 Andreas Schneider.
+    Copyright (C) 2019, 2023, 2025 Aurélien PIERRE.
+    Copyright (C) 2020 Heiko Bauke.
+    Copyright (C) 2020-2021 Pascal Obry.
+    Copyright (C) 2021 Ralf Brown.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2024 Alynx Zhou.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
+
+#include "config.h"
 
 #include "common/cache.h"
 #include "common/darktable.h"
@@ -25,6 +37,7 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 // this implements a concurrent LRU cache
 
@@ -48,8 +61,7 @@ void dt_cache_init(
 void dt_cache_cleanup(dt_cache_t *cache)
 {
   g_hash_table_destroy(cache->hashtable);
-  GList *l = cache->lru;
-  while(l)
+  for(GList *l = cache->lru; l; l = g_list_next(l))
   {
     dt_cache_entry_t *entry = (dt_cache_entry_t *)l->data;
 
@@ -61,13 +73,16 @@ void dt_cache_cleanup(dt_cache_t *cache)
       cache->cleanup(cache->cleanup_data, entry);
     }
     else
+    {
       dt_free_align(entry->data);
+      entry->data = NULL;
+    }
 
     dt_pthread_rwlock_destroy(&entry->lock);
     g_slice_free1(sizeof(*entry), entry);
-    l = g_list_next(l);
   }
   g_list_free(cache->lru);
+  cache->lru = NULL;
   dt_pthread_mutex_destroy(&cache->lock);
 }
 
@@ -109,8 +124,6 @@ dt_cache_entry_t *dt_cache_testget(dt_cache_t *cache, const uint32_t key, char m
 {
   gpointer orig_key, value;
   gboolean res;
-  int result;
-  double start = dt_get_wtime();
   dt_pthread_mutex_lock(&cache->lock);
   res = g_hash_table_lookup_extended(
       cache->hashtable, GINT_TO_POINTER(key), &orig_key, &value);
@@ -118,8 +131,8 @@ dt_cache_entry_t *dt_cache_testget(dt_cache_t *cache, const uint32_t key, char m
   {
     dt_cache_entry_t *entry = (dt_cache_entry_t *)value;
     // lock the cache entry
-    if(mode == 'w') result = dt_pthread_rwlock_trywrlock(&entry->lock);
-    else            result = dt_pthread_rwlock_tryrdlock(&entry->lock);
+    const int result
+        = (mode == 'w') ? dt_pthread_rwlock_trywrlock(&entry->lock) : dt_pthread_rwlock_tryrdlock(&entry->lock);
     if(result)
     { // need to give up mutex so other threads have a chance to get in between and
       // free the lock we're trying to acquire:
@@ -130,9 +143,6 @@ dt_cache_entry_t *dt_cache_testget(dt_cache_t *cache, const uint32_t key, char m
     cache->lru = g_list_remove_link(cache->lru, entry->link);
     cache->lru = g_list_concat(cache->lru, entry->link);
     dt_pthread_mutex_unlock(&cache->lock);
-    double end = dt_get_wtime();
-    if(end - start > 0.1)
-      fprintf(stderr, "try+ wait time %.06fs mode %c \n", end - start, mode);
 
     if(mode == 'w')
     {
@@ -145,9 +155,6 @@ dt_cache_entry_t *dt_cache_testget(dt_cache_t *cache, const uint32_t key, char m
     return entry;
   }
   dt_pthread_mutex_unlock(&cache->lock);
-  double end = dt_get_wtime();
-  if(end - start > 0.1)
-    fprintf(stderr, "try- wait time %.06fs\n", end - start);
   return 0;
 }
 
@@ -159,7 +166,6 @@ dt_cache_entry_t *dt_cache_get_with_caller(dt_cache_t *cache, const uint32_t key
   gpointer orig_key, value;
   gboolean res;
   int result;
-  double start = dt_get_wtime();
 restart:
   dt_pthread_mutex_lock(&cache->lock);
   res = g_hash_table_lookup_extended(
@@ -216,8 +222,6 @@ restart:
 
   // here dies your 32-bit system:
   dt_cache_entry_t *entry = (dt_cache_entry_t *)g_slice_alloc(sizeof(dt_cache_entry_t));
-  int ret = dt_pthread_rwlock_init(&entry->lock, 0);
-  if(ret) fprintf(stderr, "rwlock init: %d\n", ret);
   entry->data = 0;
   entry->data_size = cache->entry_size;
   entry->cost = 1;
@@ -225,14 +229,23 @@ restart:
   entry->key = key;
   entry->_lock_demoting = 0;
 
-  g_hash_table_insert(cache->hashtable, GINT_TO_POINTER(key), entry);
-
-  assert(cache->allocate || entry->data_size);
-
   if(cache->allocate)
     cache->allocate(cache->allocate_data, entry);
   else
-    entry->data = dt_alloc_align(64, entry->data_size);
+    entry->data = dt_alloc_align(entry->data_size);
+
+  if(IS_NULL_PTR(entry->data))
+  {
+    dt_free(entry);
+    dt_pthread_mutex_unlock(&cache->lock);
+    return NULL;
+  }
+
+  int ret = dt_pthread_rwlock_init(&entry->lock, 0);
+  if(ret) fprintf(stderr, "rwlock init: %d\n", ret);
+
+  g_hash_table_insert(cache->hashtable, GINT_TO_POINTER(key), entry);
+  assert(cache->allocate || entry->data_size);
 
   assert(entry->data_size);
   ASAN_POISON_MEMORY_REGION(entry->data, entry->data_size);
@@ -250,10 +263,6 @@ restart:
   cache->lru = g_list_concat(cache->lru, entry->link);
 
   dt_pthread_mutex_unlock(&cache->lock);
-  double end = dt_get_wtime();
-  if(end - start > 0.1)
-    fprintf(stderr, "wait time %.06fs\n", end - start);
-
   // WARNING: do *NOT* unpoison here. it must be done by the caller!
 
   return entry;
@@ -307,7 +316,10 @@ restart:
     cache->cleanup(cache->cleanup_data, entry);
   }
   else
+  {
     dt_free_align(entry->data);
+    entry->data = NULL;
+  }
 
   dt_pthread_rwlock_unlock(&entry->lock);
   dt_pthread_rwlock_destroy(&entry->lock);
@@ -322,10 +334,8 @@ restart:
 void dt_cache_gc(dt_cache_t *cache, const float fill_ratio)
 {
   GList *l = cache->lru;
-  int cnt = 0;
   while(l)
   {
-    cnt++;
     dt_cache_entry_t *entry = (dt_cache_entry_t *)l->data;
     assert(entry->link->data == entry);
     l = g_list_next(l); // we might remove this element, so walk to the next one while we still have the pointer..
@@ -354,7 +364,10 @@ void dt_cache_gc(dt_cache_t *cache, const float fill_ratio)
       cache->cleanup(cache->cleanup_data, entry);
     }
     else
+    {
       dt_free_align(entry->data);
+      entry->data = NULL;
+    }
 
     dt_pthread_rwlock_unlock(&entry->lock);
     dt_pthread_rwlock_destroy(&entry->lock);
@@ -367,10 +380,26 @@ void dt_cache_release_with_caller(dt_cache_t *cache, dt_cache_entry_t *entry, co
 #if((__has_feature(address_sanitizer) || defined(__SANITIZE_ADDRESS__)) && 1)
   // yes, this is *HIGHLY* unportable and is accessing implementation details.
 #ifdef _DEBUG
-  if(entry->lock.lock.__data.__nr_readers <= 1)
-#else
+
+# if defined(HAVE_THREAD_RWLOCK_ARCH_T_READERS)
+  if (entry->lock.lock.__data.__readers <= 1)
+# elif defined(HAVE_THREAD_RWLOCK_ARCH_T_NR_READERS)
+  if (entry->lock.lock.__data.__nr_readers <= 1)
+# else /* HAVE_THREAD_RWLOCK_ARCH_T_(NR_)READERS */
+#  error "No valid reader member"
+# endif /* HAVE_THREAD_RWLOCK_ARCH_T_(NR_)READERS */
+
+#else /* _DEBUG */
+
+# if defined(HAVE_THREAD_RWLOCK_ARCH_T_READERS)
+  if (entry->lock.__data.__readers <= 1)
+# elif defined(HAVE_THREAD_RWLOCK_ARCH_T_NR_READERS)
   if(entry->lock.__data.__nr_readers <= 1)
-#endif
+# else /* HAVE_THREAD_RWLOCK_ARCH_T_(NR_)READERS */
+#  error "No valid reader member"
+# endif /* HAVE_THREAD_RWLOCK_ARCH_T_(NR_)READERS */
+
+#endif /* _DEBUG */
   {
     // only if there are no other reades we may poison.
     assert(entry->data_size);
@@ -381,6 +410,55 @@ void dt_cache_release_with_caller(dt_cache_t *cache, dt_cache_entry_t *entry, co
   dt_pthread_rwlock_unlock(&entry->lock);
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+int dt_cache_seed(dt_cache_t *cache, const uint32_t key, const void *data, size_t data_size, size_t cost,
+                  gboolean aligned_alloc)
+{
+  if(IS_NULL_PTR(cache) || IS_NULL_PTR(data) || data_size == 0) return -1;
+
+  dt_pthread_mutex_lock(&cache->lock);
+  if(g_hash_table_contains(cache->hashtable, GINT_TO_POINTER(key)))
+  {
+    dt_pthread_mutex_unlock(&cache->lock);
+    return 1;
+  }
+
+  if(cache->cost > 0.8f * cache->cost_quota)
+    dt_cache_gc(cache, 0.8f);
+
+  dt_cache_entry_t *entry = (dt_cache_entry_t *)g_slice_alloc(sizeof(dt_cache_entry_t));
+  entry->data = 0;
+  entry->data_size = data_size;
+  entry->cost = cost ? cost : data_size;
+  entry->link = g_list_append(0, entry);
+  entry->key = key;
+  entry->_lock_demoting = 0;
+
+  entry->data = aligned_alloc ? dt_alloc_align(entry->data_size) : g_malloc(entry->data_size);
+  if(IS_NULL_PTR(entry->data))
+  {
+    g_slice_free1(sizeof(*entry), entry);
+    dt_pthread_mutex_unlock(&cache->lock);
+    return -1;
+  }
+
+  memcpy(entry->data, data, entry->data_size);
+
+  int ret = dt_pthread_rwlock_init(&entry->lock, 0);
+  if(ret) fprintf(stderr, "rwlock init: %d\n", ret);
+
+  g_hash_table_insert(cache->hashtable, GINT_TO_POINTER(key), entry);
+  cache->lru = g_list_concat(cache->lru, entry->link);
+  cache->cost += entry->cost;
+
+  assert(entry->data_size);
+  ASAN_POISON_MEMORY_REGION(entry->data, entry->data_size);
+
+  dt_pthread_mutex_unlock(&cache->lock);
+  return 0;
+}
+
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

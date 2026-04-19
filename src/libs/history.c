@@ -1,17 +1,51 @@
 /*
     This file is part of darktable,
-    copyright (c) 2011 Henrik Andersson.
-
+    Copyright (C) 2010-2011 Henrik Andersson.
+    Copyright (C) 2010-2011, 2013-2014 johannes hanika.
+    Copyright (C) 2010 Stuart Henderson.
+    Copyright (C) 2011 Alexandre Prokoudine.
+    Copyright (C) 2011 Antony Dovgal.
+    Copyright (C) 2011 Jérémy Rosen.
+    Copyright (C) 2011 Robert Bieber.
+    Copyright (C) 2011 Rostyslav Pidgornyi.
+    Copyright (C) 2011-2019 Tobias Ellinghaus.
+    Copyright (C) 2012 Frédéric Grollier.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2013-2014, 2020-2022 Aldric Renaudin.
+    Copyright (C) 2013 Pascal de Bruijn.
+    Copyright (C) 2013-2017 Roman Lebedev.
+    Copyright (C) 2014-2017, 2019-2022 Pascal Obry.
+    Copyright (C) 2018-2019 Edgardo Hoszowski.
+    Copyright (C) 2018 Maurizio Paglia.
+    Copyright (C) 2018 Peter Budai.
+    Copyright (C) 2018 rawfiner.
+    Copyright (C) 2019-2020, 2023, 2025-2026 Aurélien PIERRE.
+    Copyright (C) 2019 Hanno Schwalm.
+    Copyright (C) 2019-2020 Heiko Bauke.
+    Copyright (C) 2019, 2021 luzpaz.
+    Copyright (C) 2019 Philippe Weyland.
+    Copyright (C) 2020 Chris Elston.
+    Copyright (C) 2020-2022 Diederik Ter Rahe.
+    Copyright (C) 2020 Harold le Clément de Saint-Marcq.
+    Copyright (C) 2020 Hubert Kowalski.
+    Copyright (C) 2020-2021 Marco.
+    Copyright (C) 2021 Marco Carrarini.
+    Copyright (C) 2021 Ralf Brown.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 Miloš Komarčević.
+    Copyright (C) 2022 Nicolas Auffray.
+    Copyright (C) 2023 Alynx Zhou.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -24,42 +58,54 @@
 #include "control/control.h"
 #include "develop/develop.h"
 #include "develop/masks.h"
-#include "gui/accelerators.h"
+
 #include "gui/gtk.h"
 #include "gui/styles.h"
 #include "libs/lib.h"
 #include "libs/lib_api.h"
+#include "common/history.h"
+#include <complex.h>
+
+#ifdef GDK_WINDOWING_QUARTZ
+#include "osx/osx.h"
+#endif
 
 DT_MODULE(1)
 
-
-typedef struct dt_undo_history_t
-{
-  GList *snapshot;
-  int end;
-} dt_undo_history_t;
-
 typedef struct dt_lib_history_t
 {
-  /* vbox with managed history items */
-  GtkWidget *history_box;
-  GtkWidget *create_button;
-//   GtkWidget *apply_button;
-  GtkWidget *compress_button;
-  gboolean record_undo;
+  GtkWidget *history_view;
+  GtkListStore *history_store;
+  gboolean selection_reset;
 } dt_lib_history_t;
 
+typedef enum dt_history_view_column_t
+{
+  // This stores the "history end" cursor, i.e.:
+  // - 0 means "original" (raw input, no history item applied),
+  // - N (1..len) means apply the first N history items (dev->history is 0..N-1).
+  DT_HISTORY_VIEW_COL_HISTORY_END = 0,
+  DT_HISTORY_VIEW_COL_NUMBER,
+  DT_HISTORY_VIEW_COL_LABEL,
+  DT_HISTORY_VIEW_COL_ICON_NAME,
+  DT_HISTORY_VIEW_COL_ENABLED,
+  DT_HISTORY_VIEW_COL_TOOLTIP,
+  DT_HISTORY_VIEW_COL_COUNT
+} dt_history_view_column_t;
+
 /* compress history stack */
-static void _lib_history_compress_clicked_callback(GtkWidget *widget, gpointer user_data);
-static void _lib_history_button_clicked_callback(GtkWidget *widget, gpointer user_data);
-static void _lib_history_create_style_button_clicked_callback(GtkWidget *widget, gpointer user_data);
+static gboolean _lib_history_view_button_press_callback(GtkWidget *widget, GdkEventButton *e, gpointer user_data);
 /* signal callback for history change */
 static void _lib_history_change_callback(gpointer instance, gpointer user_data);
-static void _lib_history_module_remove_callback(gpointer instance, dt_iop_module_t *module, gpointer user_data);
+static void _lib_history_view_selection_changed(GtkTreeSelection *selection, gpointer user_data);
+static gboolean _lib_history_view_query_tooltip(GtkWidget *widget, gint x, gint y, gboolean keyboard_mode,
+                                                GtkTooltip *tooltip, gpointer user_data);
+static void _lib_history_view_cell_set_foreground(GtkTreeViewColumn *column, GtkCellRenderer *renderer,
+                                                  GtkTreeModel *model, GtkTreeIter *iter, gpointer data);
 
-const char *name(dt_lib_module_t *self)
+const char *name(struct dt_lib_module_t *self)
 {
-  return _("history");
+  return _("History of changes");
 }
 
 const char **views(dt_lib_module_t *self)
@@ -78,563 +124,671 @@ int position()
   return 900;
 }
 
-void init_key_accels(dt_lib_module_t *self)
-{
-  dt_accel_register_lib(self, NC_("accel", "create style from history"), 0, 0);
-//   dt_accel_register_lib(self, NC_("accel", "apply style from popup menu"), 0, 0);
-  dt_accel_register_lib(self, NC_("accel", "compress history stack"), 0, 0);
-}
-
-void connect_key_accels(dt_lib_module_t *self)
-{
-  dt_lib_history_t *d = (dt_lib_history_t *)self->data;
-
-  dt_accel_connect_button_lib(self, "create style from history", d->create_button);
-//   dt_accel_connect_button_lib(self, "apply style from popup menu", d->apply_button);
-  dt_accel_connect_button_lib(self, "compress history stack", d->compress_button);
-}
-
 void gui_init(dt_lib_module_t *self)
 {
   /* initialize ui widgets */
   dt_lib_history_t *d = (dt_lib_history_t *)g_malloc0(sizeof(dt_lib_history_t));
   self->data = (void *)d;
 
-  d->record_undo = TRUE;
+  d->selection_reset = FALSE;
 
   self->widget = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-  dt_gui_add_help_link(self->widget, dt_get_help_url(self->plugin_name));
   gtk_widget_set_name(self->widget, "history-ui");
-  d->history_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
 
-  GtkWidget *hhbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+  d->history_store = gtk_list_store_new(DT_HISTORY_VIEW_COL_COUNT,
+                                        G_TYPE_INT,     // history_end
+                                        G_TYPE_STRING,  // number
+                                        G_TYPE_STRING,  // label
+                                        G_TYPE_STRING,  // icon-name
+                                        G_TYPE_BOOLEAN, // enabled
+                                        G_TYPE_STRING); // tooltip text
 
-  d->compress_button = gtk_button_new_with_label(_("compress history stack"));
-  gtk_label_set_xalign (GTK_LABEL(gtk_bin_get_child(GTK_BIN(d->compress_button))), 0.0f);
-  gtk_widget_set_tooltip_text(d->compress_button, _("create a minimal history stack which produces the same image"));
-  g_signal_connect(G_OBJECT(d->compress_button), "clicked", G_CALLBACK(_lib_history_compress_clicked_callback), NULL);
+  d->history_view = gtk_tree_view_new_with_model(GTK_TREE_MODEL(d->history_store));
+  gtk_tree_view_set_headers_visible(GTK_TREE_VIEW(d->history_view), FALSE);
+  gtk_tree_view_set_enable_search(GTK_TREE_VIEW(d->history_view), FALSE);
 
-  /* add toolbar button for creating style */
-  d->create_button = dtgtk_button_new(dtgtk_cairo_paint_styles, CPF_DO_NOT_USE_BORDER, NULL);
-  g_signal_connect(G_OBJECT(d->create_button), "clicked",
-                   G_CALLBACK(_lib_history_create_style_button_clicked_callback), NULL);
-  gtk_widget_set_tooltip_text(d->create_button, _("create a style from the current history stack"));
+  GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(d->history_view));
+  gtk_tree_selection_set_mode(selection, GTK_SELECTION_BROWSE);
+  g_signal_connect(G_OBJECT(selection), "changed", G_CALLBACK(_lib_history_view_selection_changed), self);
+  g_signal_connect(G_OBJECT(d->history_view), "button-press-event", G_CALLBACK(_lib_history_view_button_press_callback), self);
 
-  /* add buttons to buttonbox */
-  gtk_box_pack_start(GTK_BOX(hhbox), d->compress_button, TRUE, TRUE, 0);
-  gtk_box_pack_start(GTK_BOX(hhbox), d->create_button, FALSE, FALSE, 0);
+  gtk_widget_set_has_tooltip(d->history_view, TRUE);
+  g_signal_connect(G_OBJECT(d->history_view), "query-tooltip", G_CALLBACK(_lib_history_view_query_tooltip), self);
+
+  GtkCellRenderer *renderer_num = gtk_cell_renderer_text_new();
+  g_object_set(G_OBJECT(renderer_num), "xalign", 1.0, "family", "monospace", NULL);
+  GtkTreeViewColumn *col_num = gtk_tree_view_column_new_with_attributes("n", renderer_num,
+                                                                        "text", DT_HISTORY_VIEW_COL_NUMBER,
+                                                                        NULL);
+  gtk_tree_view_column_set_cell_data_func(col_num, renderer_num, _lib_history_view_cell_set_foreground, NULL, NULL);
+  gtk_tree_view_column_set_sizing(col_num, GTK_TREE_VIEW_COLUMN_AUTOSIZE);
+  gtk_tree_view_append_column(GTK_TREE_VIEW(d->history_view), col_num);
+
+  GtkCellRenderer *renderer_label = gtk_cell_renderer_text_new();
+  g_object_set(G_OBJECT(renderer_label), "ellipsize", PANGO_ELLIPSIZE_END, NULL);
+  GtkTreeViewColumn *col_label = gtk_tree_view_column_new_with_attributes("label", renderer_label,
+                                                                          "text", DT_HISTORY_VIEW_COL_LABEL,
+                                                                          NULL);
+  gtk_tree_view_column_set_cell_data_func(col_label, renderer_label, _lib_history_view_cell_set_foreground, NULL, NULL);
+  gtk_tree_view_column_set_expand(col_label, TRUE);
+  gtk_tree_view_append_column(GTK_TREE_VIEW(d->history_view), col_label);
+
+  GtkCellRenderer *renderer_icon = gtk_cell_renderer_pixbuf_new();
+  GtkTreeViewColumn *col_icon = gtk_tree_view_column_new_with_attributes("status", renderer_icon,
+                                                                         "icon-name", DT_HISTORY_VIEW_COL_ICON_NAME,
+                                                                         NULL);
+  gtk_tree_view_column_set_sizing(col_icon, GTK_TREE_VIEW_COLUMN_AUTOSIZE);
+  gtk_tree_view_append_column(GTK_TREE_VIEW(d->history_view), col_icon);
 
   /* add history list and buttonbox to widget */
-  gtk_box_pack_start(GTK_BOX(self->widget), d->history_box, FALSE, FALSE, 0);
-  gtk_box_pack_start(GTK_BOX(self->widget), hhbox, FALSE, FALSE, 0);
-
+  gtk_box_pack_start(GTK_BOX(self->widget),
+                     dt_ui_scroll_wrap(d->history_view, 1, "plugins/darkroom/history/windowheight"), FALSE, FALSE, 0);
 
   gtk_widget_show_all(self->widget);
 
   /* connect to history change signal for updating the history view */
-  dt_control_signal_connect(darktable.signals, DT_SIGNAL_DEVELOP_HISTORY_CHANGE,
+  DT_DEBUG_CONTROL_SIGNAL_CONNECT(darktable.signals, DT_SIGNAL_DEVELOP_HISTORY_CHANGE,
                             G_CALLBACK(_lib_history_change_callback), self);
-  dt_control_signal_connect(darktable.signals, DT_SIGNAL_DEVELOP_MODULE_REMOVE,
-                            G_CALLBACK(_lib_history_module_remove_callback), self);
 }
 
 void gui_cleanup(dt_lib_module_t *self)
 {
-  dt_control_signal_disconnect(darktable.signals, G_CALLBACK(_lib_history_change_callback), self);
-  dt_control_signal_disconnect(darktable.signals, G_CALLBACK(_lib_history_module_remove_callback), self);
-  g_free(self->data);
-  self->data = NULL;
+  DT_DEBUG_CONTROL_SIGNAL_DISCONNECT(darktable.signals, G_CALLBACK(_lib_history_change_callback), self);
+  dt_lib_history_t *d = (dt_lib_history_t *)self->data;
+  if(d && d->history_store) g_object_unref(d->history_store);
+  dt_free(self->data);
 }
 
-static GtkWidget *_lib_history_create_button(dt_lib_module_t *self, int num, const char *label,
-                                             gboolean enabled, gboolean selected)
+static const char *_history_icon_name(const gboolean enabled, const gboolean default_enabled, const gboolean always_on,
+                                      const gboolean deprecated)
 {
-  /* create label */
-  GtkWidget *widget = NULL;
-  gchar numlabel[256];
-  if(num == -1)
-    g_snprintf(numlabel, sizeof(numlabel), "%d - %s", num + 1, label);
+  if(always_on) return "emblem-readonly";
+  if(deprecated) return "dialog-warning";
+  if(default_enabled) return enabled ? "emblem-ok" : "process-stop";
+  return enabled ? "emblem-ok" : "process-stop";
+}
+
+static gchar *_lib_history_change_text(dt_introspection_field_t *field, const char *d, gpointer params, gpointer oldpar)
+{
+  dt_iop_params_t *p = (dt_iop_params_t *)((uint8_t *)params + field->header.offset);
+  dt_iop_params_t *o = (dt_iop_params_t *)((uint8_t *)oldpar + field->header.offset);
+
+  switch(field->header.type)
+  {
+  case DT_INTROSPECTION_TYPE_STRUCT:
+  case DT_INTROSPECTION_TYPE_UNION:
+    {
+      gchar **change_parts = g_malloc0_n(field->Struct.entries + 1, sizeof(char*));
+      int num_parts = 0;
+
+      for(int i = 0; i < field->Struct.entries; i++)
+      {
+        dt_introspection_field_t *entry = field->Struct.fields[i];
+
+        gchar *description = _(*entry->header.description ?
+                                entry->header.description :
+                                entry->header.field_name);
+
+        if(d) description = g_strdup_printf("%s.%s", d, description);
+
+        if((change_parts[num_parts] = _lib_history_change_text(entry, description, params, oldpar)))
+          num_parts++;
+
+        if(d)
+        {
+          dt_free(description);
+        }
+      }
+
+      gchar *struct_text = num_parts ? g_strjoinv("\n", change_parts) : NULL;
+      g_strfreev(change_parts);
+
+      return struct_text;
+    }
+    break;
+  case DT_INTROSPECTION_TYPE_ARRAY:
+    if(field->Array.type == DT_INTROSPECTION_TYPE_CHAR)
+    {
+      const gboolean is_valid =
+        g_utf8_validate((char *)o, -1, NULL)
+        && g_utf8_validate((char *)p, -1, NULL);
+
+      if(is_valid && strncmp((char*)o, (char*)p, field->Array.count))
+        return g_strdup_printf("%s\t\"%s\"\t\u2192\t\"%s\"", d, (char*)o, (char*)p);
+    }
+    else
+    {
+      const int max_elements = 4;
+      gchar **change_parts = g_malloc0_n(max_elements + 1, sizeof(char*));
+      int num_parts = 0;
+
+      for(int i = 0, item_offset = 0; i < field->Array.count; i++, item_offset += field->Array.field->header.size)
+      {
+        char *description = g_strdup_printf("%s[%d]", d, i);
+        char *element_text = _lib_history_change_text(field->Array.field, description, (uint8_t *)params + item_offset, (uint8_t *)oldpar + item_offset);
+        dt_free(description);
+
+        if(element_text && ++num_parts <= max_elements)
+          change_parts[num_parts - 1] = element_text;
+        else
+          dt_free(element_text);
+      }
+
+      gchar *array_text = NULL;
+      if(num_parts > max_elements)
+        array_text = g_strdup_printf("%s\t%d changes", d, num_parts);
+      else if(num_parts > 0)
+        array_text = g_strjoinv("\n", change_parts);
+
+      g_strfreev(change_parts);
+
+      return array_text;
+    }
+    break;
+  case DT_INTROSPECTION_TYPE_FLOAT:
+    if(*(float*)o != *(float*)p && (isfinite(*(float*)o) || isfinite(*(float*)p)))
+      return g_strdup_printf("%s\t%.4f\t\u2192\t%.4f", d, *(float*)o, *(float*)p);
+    break;
+  case DT_INTROSPECTION_TYPE_INT:
+    if(*(int*)o != *(int*)p)
+      return g_strdup_printf("%s\t%d\t\u2192\t%d", d, *(int*)o, *(int*)p);
+    break;
+  case DT_INTROSPECTION_TYPE_UINT:
+    if(*(unsigned int*)o != *(unsigned int*)p)
+      return g_strdup_printf("%s\t%u\t\u2192\t%u", d, *(unsigned int*)o, *(unsigned int*)p);
+    break;
+  case DT_INTROSPECTION_TYPE_USHORT:
+    if(*(unsigned short int*)o != *(unsigned short int*)p)
+      return g_strdup_printf("%s\t%hu\t\u2192\t%hu", d, *(unsigned short int*)o, *(unsigned short int*)p);
+    break;
+  case DT_INTROSPECTION_TYPE_INT8:
+    if(*(uint8_t*)o != *(uint8_t*)p)
+      return g_strdup_printf("%s\t%d\t\u2192\t%d", d, *(uint8_t*)o, *(uint8_t*)p);
+    break;
+  case DT_INTROSPECTION_TYPE_CHAR:
+    if(*(char*)o != *(char*)p)
+      return g_strdup_printf("%s\t'%c'\t\u2192\t'%c'", d, *(char *)o, *(char *)p);
+    break;
+  case DT_INTROSPECTION_TYPE_FLOATCOMPLEX:
+    if(*(float complex*)o != *(float complex*)p)
+      return g_strdup_printf("%s\t%.4f + %.4fi\t\u2192\t%.4f + %.4fi", d,
+                             creal(*(float complex*)o), cimag(*(float complex*)o),
+                             creal(*(float complex*)p), cimag(*(float complex*)p));
+    break;
+  case DT_INTROSPECTION_TYPE_ENUM:
+    if(*(int*)o != *(int*)p)
+    {
+      const char *old_str = N_("unknown"), *new_str = N_("unknown");
+      for(dt_introspection_type_enum_tuple_t *i = field->Enum.values; i && i->name; i++)
+      {
+        if(i->value == *(int*)o)
+        {
+          old_str = i->description;
+          if(!*old_str) old_str = i->name;
+        }
+        if(i->value == *(int*)p)
+        {
+          new_str = i->description;
+          if(!*new_str) new_str = i->name;
+        }
+      }
+
+      return g_strdup_printf("%s\t%s\t\u2192\t%s", d, _(old_str), _(new_str));
+    }
+    break;
+  case DT_INTROSPECTION_TYPE_BOOL:
+    if(*(gboolean*)o != *(gboolean*)p)
+    {
+      char *old_str = *(gboolean*)o ? "on" : "off";
+      char *new_str = *(gboolean*)p ? "on" : "off";
+      return g_strdup_printf("%s\t%s\t\u2192\t%s", d, _(old_str), _(new_str));
+    }
+    break;
+  case DT_INTROSPECTION_TYPE_OPAQUE:
+    {
+      // TODO: special case float2
+    }
+    break;
+  default:
+    fprintf(stderr, "unsupported introspection type \"%s\" encountered in _lib_history_change_text (field %s)\n", field->header.type_name, field->header.field_name);
+    break;
+  }
+
+  return NULL;
+}
+
+static const dt_dev_history_item_t * _find_previous_history_step(const dt_dev_history_item_t *hitem)
+{
+  // Find the immediate previous history instance matching the current module
+  for(const GList *find_old = g_list_find(darktable.develop->history, hitem);
+      find_old;
+      find_old = g_list_previous(find_old))
+  {
+    dt_dev_history_item_t *hprev = (dt_dev_history_item_t *)(find_old->data);
+    if(hprev == hitem) continue; // first loop run, we start from current hitem
+    if(hprev->module == hitem->module) return hprev;
+  }
+
+  // This is the first history element for this module
+  return hitem;
+}
+
+#define add_blend_history_change(field, format, label)                                                            \
+  if((hitem->blend_params->field) != (old_blend->field))                                                          \
+  {                                                                                                               \
+    gchar *full_format = g_strconcat("%s\t", format, "\t\u2192\t", format, NULL);                                 \
+    change_parts[num_parts++]                                                                                     \
+        = g_strdup_printf(full_format, label, (old_blend->field), (hitem->blend_params->field));                  \
+    dt_free(full_format);                                                                                          \
+    full_format = NULL;                                                                                           \
+  }
+
+#define add_blend_history_change_enum(field, label, list)                                                         \
+  if((hitem->blend_params->field) != (old_blend->field))                                                          \
+  {                                                                                                               \
+    const char *old_str = NULL, *new_str = NULL;                                                                  \
+    for(const dt_develop_name_value_t *i = list; *i->name; i++)                                                   \
+    {                                                                                                             \
+      if(i->value == (old_blend->field)) old_str = i->name;                                                       \
+      if(i->value == (hitem->blend_params->field)) new_str = i->name;                                             \
+    }                                                                                                             \
+                                                                                                                  \
+    change_parts[num_parts++]                                                                                     \
+        = (!old_str || !new_str)                                                                                  \
+              ? g_strdup_printf("%s\t%d\t\u2192\t%d", label, old_blend->field, hitem->blend_params->field)        \
+              : g_strdup_printf("%s\t%s\t\u2192\t%s", label, _(g_dpgettext2(NULL, "blendmode", old_str)),         \
+                                _(g_dpgettext2(NULL, "blendmode", new_str)));                                     \
+  }
+
+#define add_history_change(field, format, label)                                                                  \
+  if((hitem->field) != (hprev->field))                                                                            \
+  {                                                                                                               \
+    gchar *full_format = g_strconcat("%s\t", format, "\t\u2192\t", format, NULL);                                 \
+    change_parts[num_parts++] = g_strdup_printf(full_format, label, (hprev->field), (hitem->field));              \
+    dt_free(full_format);                                                                                          \
+    full_format = NULL;                                                                                           \
+  }
+
+#define add_history_change_string(field, label)                                                                   \
+  if(strcmp(hitem->field, hprev->field))                                                                          \
+  {                                                                                                               \
+    change_parts[num_parts++]                                                                                     \
+        = g_strdup_printf("%s\t\"%s\"\t\u2192\t\"%s\"", label, (hprev->field), (hitem->field));                   \
+  }
+
+#define add_history_change_boolean(field, label)                                                                  \
+  if((hitem->field) != (hprev->field))                                                                            \
+  {                                                                                                               \
+    change_parts[num_parts++] = g_strdup_printf("%s\t%s\t\u2192\t%s", label, (hprev->field) ? _("on") : _("off"), \
+                                                (hitem->field) ? _("on") : _("off"));                             \
+  }
+
+
+static gchar *_create_tooltip_text(const dt_dev_history_item_t *hitem)
+{
+  if(IS_NULL_PTR(hitem) || !hitem->module) return NULL;
+
+  const dt_dev_history_item_t *hprev = _find_previous_history_step(hitem);
+  dt_iop_params_t *old_params
+      = (hprev == hitem || IS_NULL_PTR(hprev)) ? hitem->module->default_params : hprev->module->params;
+  dt_develop_blend_params_t *old_blend
+      = (hprev == hitem || IS_NULL_PTR(hprev)) ? hitem->module->default_blendop_params : hprev->module->blend_params;
+
+  gchar **change_parts = g_malloc0_n(sizeof(dt_develop_blend_params_t) / (sizeof(float)) + 24, sizeof(char*));
+  int num_parts = 0;
+
+  const gboolean enabled_by_default = (hitem->module->force_enable && hitem->module->force_enable(hitem->module, hitem->enabled))
+                                      || hitem->module->default_enabled;
+  if(hprev == hitem)
+  {
+    // This is the first history entry for this module.
+    // That means the module was necessarily enabled in this step.
+    if(enabled_by_default)
+      change_parts[num_parts++] = g_strdup_printf(_("mandatory module created automatically"));
+    else
+      change_parts[num_parts++] = g_strdup_printf(_("module created per user request"));
+  }
   else
   {
-    if(enabled)
-      g_snprintf(numlabel, sizeof(numlabel), "%d - %s", num + 1, label);
-    else
-      g_snprintf(numlabel, sizeof(numlabel), "%d - %s (%s)", num + 1, label, _("off"));
+    // This is not the first history entry for this module.
+    // It can have been disabled.
+    add_history_change_boolean(enabled, _("enabled"));
   }
 
-  /* create toggle button */
-  widget = gtk_toggle_button_new_with_label(numlabel);
-  gtk_widget_set_halign(gtk_bin_get_child(GTK_BIN(widget)), GTK_ALIGN_START);
-  gtk_widget_set_name(GTK_WIDGET(widget), "history-button");
-  g_object_set_data(G_OBJECT(widget), "history_number", GINT_TO_POINTER(num + 1));
-  g_object_set_data(G_OBJECT(widget), "label", (gpointer)label);
-  if(selected) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(widget), TRUE);
+  add_history_change(iop_order, "%i", _("pipeline order"));
+  add_history_change_string(multi_name, _("instance name"));
 
-  /* set callback when clicked */
-  g_signal_connect(G_OBJECT(widget), "clicked", G_CALLBACK(_lib_history_button_clicked_callback), self);
+  if(hitem->module->have_introspection)
+    change_parts[num_parts++] = _lib_history_change_text(hitem->module->get_introspection()->field, NULL,
+                                                hitem->params, old_params);
 
-  /* associate the history number */
-  g_object_set_data(G_OBJECT(widget), "history-number", GINT_TO_POINTER(num + 1));
-
-  return widget;
-}
-
-static dt_iop_module_t *get_base_module(GList *iop_list, const char *op)
-{
-  dt_iop_module_t *result = NULL;
-
-  GList *modules = g_list_first(iop_list);
-  while(modules)
+  if(hitem->module->flags() & IOP_FLAGS_SUPPORTS_BLENDING)
   {
-    dt_iop_module_t *mod = (dt_iop_module_t *)modules->data;
-    if(strcmp(mod->op, op) == 0)
+    add_blend_history_change_enum(blend_cst, _("colorspace"), dt_develop_blend_colorspace_names);
+    add_blend_history_change_enum(mask_mode, _("mask mode"), dt_develop_mask_mode_names);
+    add_blend_history_change_enum(blend_mode & DEVELOP_BLEND_MODE_MASK, _("blend mode"), dt_develop_blend_mode_names);
+    add_blend_history_change_enum(blend_mode & DEVELOP_BLEND_REVERSE, _("blend operation"), dt_develop_blend_mode_flag_names);
+    add_blend_history_change(blend_parameter, _("%.2f EV"), _("blend fulcrum"));
+    add_blend_history_change(opacity, "%.4f", _("mask opacity"));
+    add_blend_history_change_enum(mask_combine & (DEVELOP_COMBINE_INV | DEVELOP_COMBINE_INCL), _("combine masks"), dt_develop_combine_masks_names);
+    add_blend_history_change(feathering_radius, "%.4f", _("feathering radius"));
+    add_blend_history_change_enum(feathering_guide, _("feathering guide"), dt_develop_feathering_guide_names);
+    add_blend_history_change(blur_radius, "%.4f", _("mask blur"));
+    add_blend_history_change(contrast, "%.4f", _("mask contrast"));
+    add_blend_history_change(brightness, "%.4f", _("brightness"));
+    add_blend_history_change(raster_mask_instance, "%d", _("raster mask instance"));
+    add_blend_history_change(raster_mask_id, "%d", _("raster mask id"));
+    add_blend_history_change_enum(raster_mask_invert, _("invert mask"), dt_develop_invert_mask_names);
+
+    add_blend_history_change(mask_combine & DEVELOP_COMBINE_MASKS_POS ? '-' : '+', "%c", _("drawn mask polarity"));
+
+    if(hitem->blend_params->mask_id != old_blend->mask_id)
+      change_parts[num_parts++] = old_blend->mask_id == 0
+                                ? g_strdup_printf(_("a drawn mask was added"))
+                                : hitem->blend_params->mask_id == 0
+                                ? g_strdup_printf(_("the drawn mask was removed"))
+                                : g_strdup_printf(_("the drawn mask was changed"));
+
+    dt_iop_gui_blend_data_t *bd = hitem->module->blend_data;
+
+    for(int in_out = 1; in_out >= 0; in_out--)
     {
-      result = mod;
-      break;
-    }
-    modules = g_list_next(modules);
-  }
+      gboolean first = TRUE;
 
-  return result;
-}
-
-static GList *_duplicate_history(GList *hist)
-{
-  GList *result = NULL;
-
-  GList *h = g_list_first(hist);
-  while(h)
-  {
-    const dt_dev_history_item_t *old = (dt_dev_history_item_t *)(h->data);
-
-    dt_dev_history_item_t *new = (dt_dev_history_item_t *)malloc(sizeof(dt_dev_history_item_t));
-
-    memcpy(new, old, sizeof(dt_dev_history_item_t));
-
-    int32_t params_size = 0;
-    if(old->module)
-    {
-      params_size = old->module->params_size;
-    }
-    else
-    {
-      dt_iop_module_t *base = get_base_module(darktable.develop->iop, old->op_name);
-      if(base)
+      for(const dt_iop_gui_blendif_channel_t *b = bd ? bd->channel : NULL;
+          b && !IS_NULL_PTR(b->label);
+          b++)
       {
-        params_size = base->params_size;
-      }
-      else
-      {
-        // nothing else to do
-        fprintf(stderr, "[_duplicate_history] can't find base module for %s\n", old->op_name);
-      }
-    }
+        const dt_develop_blendif_channels_t ch = b->param_channels[in_out];
 
-    new->params = malloc(params_size);
-    new->blend_params = malloc(sizeof(dt_develop_blend_params_t));
+        const int oactive = old_blend->blendif & (1 << ch);
+        const int nactive = hitem->blend_params->blendif & (1 << ch);
 
-    memcpy(new->params, old->params, params_size);
-    memcpy(new->blend_params, old->blend_params, sizeof(dt_develop_blend_params_t));
+        const int opolarity = old_blend->blendif & (1 << (ch + 16));
+        const int npolarity = hitem->blend_params->blendif & (1 << (ch + 16));
 
-    if(old->forms) new->forms = dt_masks_dup_forms_deep(old->forms, NULL);
+        float *of = &old_blend->blendif_parameters[4 * ch];
+        float *nf = &hitem->blend_params->blendif_parameters[4 * ch];
 
-    result = g_list_append(result, new);
+        const float oboost = exp2f(old_blend->blendif_boost_factors[ch]);
+        const float nboost = exp2f(hitem->blend_params->blendif_boost_factors[ch]);
 
-    h = g_list_next(h);
-  }
-  return result;
-}
-
-static void _reset_module_instance(GList *hist, dt_iop_module_t *module, int multi_priority)
-{
-  while (hist)
-  {
-    dt_dev_history_item_t *hit = (dt_dev_history_item_t *)hist->data;
-
-    if(!hit->module && strcmp(hit->op_name, module->op) == 0 && hit->multi_priority == multi_priority)
-    {
-      hit->module = module;
-    }
-    hist = hist->next;
-  }
-}
-
-struct _cb_data
-{
-  dt_iop_module_t *module;
-  int multi_priority;
-};
-
-static void _undo_items_cb(gpointer user_data, dt_undo_type_t type, dt_undo_data_t data)
-{
-  struct _cb_data *udata = (struct _cb_data *)user_data;
-  dt_undo_history_t *hdata = (dt_undo_history_t *)data;
-  _reset_module_instance(hdata->snapshot, udata->module, udata->multi_priority);
-}
-
-static void _history_invalidate_cb(gpointer user_data, dt_undo_type_t type, dt_undo_data_t item)
-{
-  dt_iop_module_t *module = (dt_iop_module_t *)user_data;
-  dt_undo_history_t *hist = (dt_undo_history_t *)item;
-  dt_dev_invalidate_history_module(hist->snapshot, module);
-}
-
-static void _add_module_expander(GList *iop_list, dt_iop_module_t *module)
-{
-  // dt_dev_reload_history_items won't do this for base instances
-  // and it will call gui_init() for the rest
-  // so we do it here
-  if(!dt_iop_is_hidden(module) && !module->expander)
-  {
-      /* add module to right panel */
-      GtkWidget *expander = dt_iop_gui_get_expander(module);
-      dt_ui_container_add_widget(darktable.gui->ui, DT_UI_CONTAINER_PANEL_RIGHT_CENTER, expander);
-      dt_iop_gui_set_expanded(module, TRUE, FALSE);
-      dt_iop_gui_update_blending(module);
-  }
-}
-
-// return the 1st history entry that matches module
-static dt_dev_history_item_t *_search_history_by_module(GList *history_list, dt_iop_module_t *module)
-{
-  dt_dev_history_item_t *hist_ret = NULL;
-
-  GList *history = g_list_first(history_list);
-  while(history)
-  {
-    dt_dev_history_item_t *hist_item = (dt_dev_history_item_t *)history->data;
-
-    if(hist_item->module == module)
-    {
-      hist_ret = hist_item;
-      break;
-    }
-
-    history = g_list_next(history);
-  }
-  return hist_ret;
-}
-
-static int _check_deleted_instances(dt_develop_t *dev, GList **_iop_list, GList *history_list)
-{
-  GList *iop_list = *_iop_list;
-  int deleted_module_found = 0;
-
-  // we will check on dev->iop if there's a module that is not in history
-  GList *modules = g_list_first(iop_list);
-  while(modules)
-  {
-    dt_iop_module_t *mod = (dt_iop_module_t *)modules->data;
-
-    int delete_module = 0;
-
-    // base modules are a special case
-    // most base modules won't be in history and must not be deleted
-    // but the user may have deleted a base instance of a multi-instance module
-    // and then undo and redo, so we will end up with two entries in dev->iop
-    // with multi_priority == 0, this can't happen and the extra one must be deleted
-    // dev->iop is sorted by (priority, multi_priority DESC), so if the next one is
-    // a base instance too, one must be deleted
-    if(mod->multi_priority == 0)
-    {
-      GList *modules_next = g_list_next(modules);
-      if(modules_next)
-      {
-        dt_iop_module_t *mod_next = (dt_iop_module_t *)modules_next->data;
-        if(strcmp(mod_next->op, mod->op) == 0 && mod_next->multi_priority == 0)
+        if((oactive || nactive) && (memcmp(of, nf, sizeof(float) * 4) || opolarity != npolarity))
         {
-          // is the same one, check which one must be deleted
-          const int mod_in_history = (_search_history_by_module(history_list, mod) != NULL);
-          const int mod_next_in_history = (_search_history_by_module(history_list, mod_next) != NULL);
+          if(first)
+          {
+            change_parts[num_parts++] = g_strdup(in_out ? _("parametric output mask:") : _("parametric input mask:"));
+            first = FALSE;
+          }
+          char s[4][2][25];
+          for(int k = 0; k < 4; k++)
+          {
+            b->scale_print(of[k], oboost, s[k][0], sizeof(s[k][0]));
+            b->scale_print(nf[k], nboost, s[k][1], sizeof(s[k][1]));
+          }
 
-          // current is in history and next is not, delete next
-          if(mod_in_history && !mod_next_in_history)
-          {
-            mod = mod_next;
-            modules = modules_next;
-            delete_module = 1;
-          }
-          // current is not in history and next is, delete current
-          else if(!mod_in_history && mod_next_in_history)
-          {
-            delete_module = 1;
-          }
-          else
-          {
-            if(mod_in_history && mod_next_in_history)
-              fprintf(
-                  stderr,
-                  "[_check_deleted_instances] found duplicate module %s %s (%i) and %s %s (%i) both in history\n",
-                  mod->op, mod->multi_name, mod->multi_priority, mod_next->op, mod_next->multi_name,
-                  mod_next->multi_priority);
-            else
-              fprintf(
-                  stderr,
-                  "[_check_deleted_instances] found duplicate module %s %s (%i) and %s %s (%i) none in history\n",
-                  mod->op, mod->multi_name, mod->multi_priority, mod_next->op, mod_next->multi_name,
-                  mod_next->multi_priority);
-          }
+          char *opol = !oactive ? "" : (opolarity ? "(-)" : "(+)");
+          char *npol = !nactive ? "" : (npolarity ? "(-)" : "(+)");
+
+          change_parts[num_parts++] = g_strdup_printf("%s\t%s| %s- %s| %s%s\t\u2192\t%s| %s- %s| %s%s", _(b->name),
+                                                      s[0][0], s[1][0], s[2][0], s[3][0], opol,
+                                                      s[0][1], s[1][1], s[2][1], s[3][1], npol);
         }
       }
     }
-    // this is a regular multi-instance and must be in history
-    else
-    {
-      delete_module = (_search_history_by_module(history_list, mod) == NULL);
-    }
-
-    // if module is not in history we delete it
-    if(delete_module)
-    {
-      deleted_module_found = 1;
-
-      if(darktable.develop->gui_module == mod) dt_iop_request_focus(NULL);
-
-      const int reset = darktable.gui->reset;
-      darktable.gui->reset = 1;
-
-      // we remove the plugin effectively
-      if(!dt_iop_is_hidden(mod))
-      {
-        // we just hide the module to avoid lots of gtk critical warnings
-        gtk_widget_hide(mod->expander);
-
-        // this is copied from dt_iop_gui_delete_callback(), not sure why the above sentence...
-        gtk_widget_destroy(mod->widget);
-        dt_iop_gui_cleanup_module(mod);
-      }
-
-      iop_list = g_list_remove_link(iop_list, modules);
-
-      // remove it from all snapshots
-      dt_undo_iterate_internal(darktable.undo, DT_UNDO_HISTORY, mod, &_history_invalidate_cb);
-
-      // we cleanup the module
-      dt_accel_disconnect_list(mod->accel_closures);
-      dt_accel_cleanup_locals_iop(mod);
-      mod->accel_closures = NULL;
-      // don't delete the module, a pipe may still need it
-      dev->alliop = g_list_append(dev->alliop, mod);
-
-      darktable.gui->reset = reset;
-
-      // and reset the list
-      modules = g_list_first(iop_list);
-      continue;
-    }
-
-    modules = g_list_next(modules);
   }
-  if(deleted_module_found) iop_list = g_list_sort(iop_list, dt_sort_iop_by_order);
 
-  *_iop_list = iop_list;
+  gchar *tooltip_text = g_strjoinv("\n", change_parts);
+  g_strfreev(change_parts);
 
-  return deleted_module_found;
+  return tooltip_text;
 }
 
-static void _reorder_gui_module_list(dt_develop_t *dev)
+static gboolean _changes_tooltip_callback(GtkWidget *widget, gint x, gint y, gboolean keyboard_mode,
+                                          GtkTooltip *tooltip)
 {
-  int pos_module = 0;
-  GList *modules = g_list_last(dev->iop);
-  while(modules)
+  const gchar *tooltip_text = g_object_get_data(G_OBJECT(widget), "tooltip-text");
+  if(IS_NULL_PTR(tooltip_text) || !tooltip_text[0]) return FALSE;
+
+  static GtkWidget *view = NULL;
+  if(IS_NULL_PTR(view))
   {
-    dt_iop_module_t *module = (dt_iop_module_t *)(modules->data);
-
-    GtkWidget *expander = module->expander;
-    if(expander)
-    {
-      gtk_box_reorder_child(dt_ui_get_container(darktable.gui->ui, DT_UI_CONTAINER_PANEL_RIGHT_CENTER), expander,
-                            pos_module++);
-    }
-
-    modules = g_list_previous(modules);
-  }
-}
-
-static int _rebuild_multi_priority(GList *history_list)
-{
-  int changed = 0;
-  GList *history = g_list_first(history_list);
-  while(history)
-  {
-    dt_dev_history_item_t *hitem = (dt_dev_history_item_t *)history->data;
-
-    // if multi_priority is different in history and dev->iop
-    // we keep the history version
-    if(hitem->module && hitem->module->multi_priority != hitem->multi_priority)
-    {
-      dt_iop_update_multi_priority(hitem->module, hitem->multi_priority);
-      changed = 1;
-    }
-
-    history = g_list_next(history);
-  }
-  return changed;
-}
-
-static int _create_deleted_modules(GList **_iop_list, GList *history_list)
-{
-  GList *iop_list = *_iop_list;
-  int changed = 0;
-  gboolean done = FALSE;
-
-  GList *l = g_list_first(history_list);
-  while(l)
-  {
-    GList *next = g_list_next(l);
-    dt_dev_history_item_t *hitem = (dt_dev_history_item_t *)l->data;
-
-    // this fixes the duplicate module when undo: hitem->multi_priority = 0;
-    if(hitem->module == NULL)
-    {
-      changed = 1;
-
-      const dt_iop_module_t *base_module = get_base_module(iop_list, hitem->op_name);
-      if(base_module == NULL)
-      {
-        fprintf(stderr, "[_create_deleted_modules] can't find base module for %s\n", hitem->op_name);
-        return changed;
-      }
-
-      // from there we create a new module for this base instance. The goal is to do a very minimal setup of the
-      // new module to be able to write the history items. From there we reload the whole history back and this
-      // will recreate the proper module instances.
-      dt_iop_module_t *module = (dt_iop_module_t *)calloc(1, sizeof(dt_iop_module_t));
-      if(dt_iop_load_module(module, base_module->so, base_module->dev))
-      {
-        return changed;
-      }
-      module->instance = base_module->instance;
-
-      if(!dt_iop_is_hidden(module))
-      {
-        module->gui_init(module);
-      }
-
-      // adjust the multi_name of the new module
-      g_strlcpy(module->multi_name, hitem->multi_name, sizeof(module->multi_name));
-      dt_iop_update_multi_priority(module, hitem->multi_priority);
-      module->iop_order = hitem->iop_order;
-
-      // we insert this module into dev->iop
-      iop_list = g_list_insert_sorted(iop_list, module, dt_sort_iop_by_order);
-
-      // add the expander, dt_dev_reload_history_items() don't work well without one
-      _add_module_expander(iop_list, module);
-
-      // if not already done, set the module to all others same instance
-      if(!done)
-      {
-        _reset_module_instance(history_list, module, hitem->multi_priority);
-
-        // and do that also in the undo/redo lists
-        struct _cb_data udata = { module, hitem->multi_priority };
-        dt_undo_iterate_internal(darktable.undo, DT_UNDO_HISTORY, &udata, &_undo_items_cb);
-        done = TRUE;
-      }
-
-      hitem->module = module;
-    }
-    l = next;
+    view = gtk_text_view_new();
+    dt_gui_add_class(view, "dt_transparent_background");
+    dt_gui_add_class(view, "dt_monospace");
+    g_signal_connect(G_OBJECT(view), "destroy", G_CALLBACK(gtk_widget_destroyed), &view);
   }
 
-  *_iop_list = iop_list;
+  GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(view));
+  gtk_text_buffer_set_text(buffer, tooltip_text, -1);
+  gtk_tooltip_set_custom(tooltip, view);
+  gtk_widget_map(view); // FIXME: workaround added in order to fix #9908, probably a Gtk issue, remove when fixed upstream
 
-  return changed;
+  int count_column1 = 0, count_column2 = 0;
+  for(gchar *line = (gchar *)tooltip_text; *line;)
+  {
+    gchar *endline = g_strstr_len(line, -1, "\n");
+    if(IS_NULL_PTR(endline)) endline = line + strlen(line);
+
+    gchar *found_tab1 = g_strstr_len(line, endline - line, "\t");
+    if(found_tab1)
+    {
+      if(found_tab1 - line >= count_column1) count_column1 = found_tab1 - line + 1;
+
+      gchar *found_tab2 = g_strstr_len(found_tab1 + 1, endline - found_tab1 - 1, "\t");
+      if(found_tab2 - found_tab1 > count_column2) count_column2 = found_tab2 - found_tab1;
+    }
+
+    line = endline;
+    if(*line) line++;
+  }
+
+  PangoLayout *layout = gtk_widget_create_pango_layout(view, " ");
+  int char_width;
+  pango_layout_get_size(layout, &char_width, NULL);
+  g_object_unref(layout);
+  PangoTabArray *tabs = pango_tab_array_new_with_positions(3, FALSE, PANGO_TAB_LEFT, (count_column1) * char_width,
+                                                                      PANGO_TAB_LEFT, (count_column1 + count_column2) * char_width,
+                                                                      PANGO_TAB_LEFT, (count_column1 + count_column2 + 2) * char_width);
+  gtk_text_view_set_tabs(GTK_TEXT_VIEW(view), tabs);
+  pango_tab_array_free(tabs);
+
+  return TRUE;
 }
 
-static void _pop_undo(gpointer user_data, dt_undo_type_t type, dt_undo_data_t data, dt_undo_action_t action)
+static gboolean _lib_history_view_query_tooltip(GtkWidget *widget, gint x, gint y, gboolean keyboard_mode,
+                                                GtkTooltip *tooltip, gpointer user_data)
 {
   dt_lib_module_t *self = (dt_lib_module_t *)user_data;
+  dt_lib_history_t *d = (dt_lib_history_t *)self->data;
+  GtkTreeModel *model = GTK_TREE_MODEL(d->history_store);
+  GtkTreeIter iter;
+  GtkTreePath *path = NULL;
 
-  if(type == DT_UNDO_HISTORY)
+  if(keyboard_mode)
   {
-    dt_lib_history_t *d = (dt_lib_history_t *)self->data;
-    dt_undo_history_t *hist = (dt_undo_history_t *)data;
-    dt_develop_t *dev = darktable.develop;
-
-    // we will work on a copy of history and modules
-    // when we're done we'll replace dev->history and dev->iop
-    GList *history_temp = _duplicate_history(hist->snapshot);
-    const int hist_end = hist->end;
-    GList *iop_temp = g_list_copy(dev->iop);
-
-    // topology has changed?
-    int pipe_remove = 0;
-
-    // we have to check if multi_priority has changed since history was saved
-    // we will adjust it here
-    if(_rebuild_multi_priority(history_temp))
+    GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(widget));
+    if(!gtk_tree_selection_get_selected(selection, &model, &iter)) return FALSE;
+  }
+  else
+  {
+    if(!gtk_tree_view_get_path_at_pos(GTK_TREE_VIEW(widget), x, y, &path, NULL, NULL, NULL)) return FALSE;
+    if(!gtk_tree_model_get_iter(model, &iter, path))
     {
-      pipe_remove = 1;
-      iop_temp = g_list_sort(iop_temp, dt_sort_iop_by_order);
+      gtk_tree_path_free(path);
+      return FALSE;
     }
+  }
 
-    // check if this undo a delete module and re-create it
-    if(_create_deleted_modules(&iop_temp, history_temp))
-    {
-      pipe_remove = 1;
-    }
+  gchar *tooltip_text = NULL;
+  gtk_tree_model_get(model, &iter, DT_HISTORY_VIEW_COL_TOOLTIP, &tooltip_text, -1);
+  g_object_set_data_full(G_OBJECT(widget), "tooltip-text", tooltip_text, g_free);
 
-    // check if this is a redo of a delete module or an undo of an add module
-    if(_check_deleted_instances(dev, &iop_temp, history_temp))
-    {
-      pipe_remove = 1;
-    }
+  const gboolean ret = _changes_tooltip_callback(widget, x, y, keyboard_mode, tooltip);
+  if(path) gtk_tree_path_free(path);
+  return ret;
+}
 
-    // disable recording undo as the _lib_history_change_callback will be triggered by the calls below
-    d->record_undo = FALSE;
+static void _lib_history_view_cell_set_foreground(GtkTreeViewColumn *column, GtkCellRenderer *renderer,
+                                                  GtkTreeModel *model, GtkTreeIter *iter, gpointer data)
+{
+  gboolean enabled = TRUE;
+  gtk_tree_model_get(model, iter, DT_HISTORY_VIEW_COL_ENABLED, &enabled, -1);
+  if(enabled)
+    g_object_set(G_OBJECT(renderer), "foreground-set", FALSE, NULL);
+  else
+    g_object_set(G_OBJECT(renderer), "foreground-set", TRUE, "foreground", "#888", NULL);
+}
 
-    dt_pthread_mutex_lock(&dev->history_mutex);
+static void _history_apply_history_end(const int history_end)
+{
+  dt_develop_t *dev = darktable.develop;
 
-    // set history and modules to dev
-    GList *history_temp2 = dev->history;
-    dev->history = history_temp;
-    dev->history_end = hist_end;
-    g_list_free_full(history_temp2, dt_dev_free_history_item);
-    GList *iop_temp2 = dev->iop;
-    dev->iop = iop_temp;
-    g_list_free(iop_temp2);
+  dt_dev_undo_start_record(dev);
 
-    // topology has changed
-    if(pipe_remove)
-    {
-      // we refresh the pipe
-      dev->pipe->changed |= DT_DEV_PIPE_REMOVE;
-      dev->preview_pipe->changed |= DT_DEV_PIPE_REMOVE;
-      dev->preview2_pipe->changed |= DT_DEV_PIPE_REMOVE;
-      dev->pipe->cache_obsolete = 1;
-      dev->preview_pipe->cache_obsolete = 1;
-      dev->preview2_pipe->cache_obsolete = 1;
+  if(darktable.gui && dev->gui_attached) ++darktable.gui->reset;
+  dt_pthread_rwlock_wrlock(&dev->history_mutex);
+  dt_dev_set_history_end_ext(dev, history_end);
+  dt_dev_pop_history_items_ext(dev);
+  dt_pthread_rwlock_unlock(&dev->history_mutex);
+  // Apply the same post-history sync as dt_dev_pop_history_items():
+  // darkroom geometry and the virtual preview pipe must be refreshed only
+  // after releasing history_mutex to avoid lock inversions with GUI users.
+  if(dev->gui_attached) dt_dev_get_thumbnail_size(dev);
+  if(darktable.gui && dev->gui_attached) --darktable.gui->reset;
 
-      // invalidate buffers and force redraw of darkroom
-      dt_dev_invalidate_all(dev);
-    }
+  dt_dev_undo_end_record(dev);
 
-    dt_pthread_mutex_unlock(&dev->history_mutex);
+  dt_dev_write_history(dev, FALSE);
 
-    // if dev->iop has changed reflect that on module list
-    if(pipe_remove) _reorder_gui_module_list(dev);
+  // We have no way of knowing if moving the history end conceptually added
+  // or removed new pipeline nodes ("modules"), so we need to nuke the pipe all the time
+  // and rebuild from scratch
+  dt_dev_history_pixelpipe_update(dev, TRUE);
 
-    // write new history and reload
-    dt_dev_write_history(dev);
-    dt_dev_reload_history_items(dev);
+  dt_dev_history_gui_update(dev);
+}
 
-    dt_dev_modulegroups_set(darktable.develop, dt_dev_modulegroups_get(darktable.develop));
+static void _history_show_module_for_end(const int history_end)
+{
+  if(history_end <= 0) return;
+
+  dt_pthread_rwlock_rdlock(&darktable.develop->history_mutex);
+  dt_dev_history_item_t *hist
+      = (dt_dev_history_item_t *)g_list_nth_data(darktable.develop->history, history_end - 1);
+  dt_iop_module_t *module = hist ? hist->module : NULL;
+  dt_pthread_rwlock_unlock(&darktable.develop->history_mutex);
+  if(module)
+  {
+    dt_iop_request_focus(module);
+    dt_iop_gui_set_expanded(module, TRUE, TRUE);
   }
 }
 
-static void _history_undo_data_free(gpointer data)
+static void _history_store_add_original(dt_lib_history_t *d)
 {
-  dt_undo_history_t *hist = (dt_undo_history_t *)data;
-  GList *snapshot = hist->snapshot;
-  g_list_free_full(snapshot, dt_dev_free_history_item);
-  free(data);
+  GtkTreeIter iter;
+  gtk_list_store_append(d->history_store, &iter);
+  gtk_list_store_set(d->history_store, &iter, DT_HISTORY_VIEW_COL_HISTORY_END, 0, DT_HISTORY_VIEW_COL_NUMBER, " 0",
+                     DT_HISTORY_VIEW_COL_LABEL, _("original"), DT_HISTORY_VIEW_COL_ICON_NAME,
+                     _history_icon_name(TRUE, FALSE, TRUE, FALSE), DT_HISTORY_VIEW_COL_ENABLED, TRUE,
+                     DT_HISTORY_VIEW_COL_TOOLTIP, "", -1);
 }
 
-static void _lib_history_module_remove_callback(gpointer instance, dt_iop_module_t *module, gpointer user_data)
+static gchar *_history_tooltip_with_hint(const dt_dev_history_item_t *hitem)
 {
-  dt_undo_iterate(darktable.undo, DT_UNDO_HISTORY, module, &_history_invalidate_cb);
+  const gchar *hint = _("Shift+click: show module without changing history");
+
+  gchar *tooltip_text = _create_tooltip_text(hitem);
+  if(tooltip_text && tooltip_text[0])
+  {
+    gchar *tooltip_with_hint = g_strconcat(tooltip_text, "\n\n", hint, NULL);
+    dt_free(tooltip_text);
+    return tooltip_with_hint;
+  }
+
+  dt_free(tooltip_text);
+  return g_strdup(hint);
+}
+
+static void _history_store_prepend_item(dt_lib_history_t *d, const dt_dev_history_item_t *hitem, const int history_end)
+{
+  const gboolean enabled = (hitem->enabled || (strcmp(hitem->op_name, "mask_manager") == 0));
+  if(!hitem->module)
+  {
+    gchar *label = NULL;
+    if(!hitem->multi_name[0] || strcmp(hitem->multi_name, "0") == 0)
+      label = g_strdup(hitem->op_name);
+    else
+      label = g_strdup_printf("%s %s", hitem->op_name, hitem->multi_name);
+
+    gchar number[10];
+    g_snprintf(number, sizeof(number), "%2d", history_end);
+
+    gchar *tooltip_text = _history_tooltip_with_hint(hitem);
+
+    GtkTreeIter iter;
+    gtk_list_store_insert(d->history_store, &iter, 0);
+    gtk_list_store_set(d->history_store, &iter, DT_HISTORY_VIEW_COL_HISTORY_END, history_end,
+                       DT_HISTORY_VIEW_COL_NUMBER, number, DT_HISTORY_VIEW_COL_LABEL, label,
+                       DT_HISTORY_VIEW_COL_ICON_NAME, _history_icon_name(enabled, FALSE, FALSE, FALSE),
+                       DT_HISTORY_VIEW_COL_ENABLED, enabled, DT_HISTORY_VIEW_COL_TOOLTIP,
+                       tooltip_text ? tooltip_text : "", -1);
+
+    dt_free(tooltip_text);
+    dt_free(label);
+    return;
+  }
+
+  const gboolean deprecated = (hitem->module->flags() & IOP_FLAGS_DEPRECATED);
+  const char *icon_name = _history_icon_name(enabled, hitem->module->default_enabled, hitem->module->hide_enable_button,
+                                             deprecated);
+
+  const gboolean enabled_by_default
+      = ((hitem->module->force_enable && hitem->module->force_enable(hitem->module, hitem->enabled))
+         || hitem->module->default_enabled);
+  const gchar *star = (hitem == _find_previous_history_step(hitem) && enabled_by_default) ? " *" : "";
+
+  gchar *clean_name = delete_underscore(hitem->module->name());
+  gchar *label = NULL;
+  if(!hitem->multi_name[0] || strcmp(hitem->multi_name, "0") == 0)
+    label = g_strdup_printf("%s%s", clean_name, star);
+  else
+    label = g_strdup_printf("%s %s%s", clean_name, hitem->multi_name, star);
+  dt_free(clean_name);
+
+  gchar number[10];
+  g_snprintf(number, sizeof(number), "%2d", history_end);
+
+  gchar *tooltip_text = _history_tooltip_with_hint(hitem);
+
+  GtkTreeIter iter;
+  gtk_list_store_insert(d->history_store, &iter, 0);
+  gtk_list_store_set(d->history_store, &iter, DT_HISTORY_VIEW_COL_HISTORY_END, history_end,
+                     DT_HISTORY_VIEW_COL_NUMBER, number, DT_HISTORY_VIEW_COL_LABEL, label,
+                     DT_HISTORY_VIEW_COL_ICON_NAME, icon_name, DT_HISTORY_VIEW_COL_ENABLED, enabled,
+                     DT_HISTORY_VIEW_COL_TOOLTIP, tooltip_text ? tooltip_text : "", -1);
+
+  dt_free(tooltip_text);
+  dt_free(label);
+}
+
+static void _history_select_row_for_end(dt_lib_history_t *d, const int history_end)
+{
+  GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(d->history_view));
+  GtkTreeModel *model = GTK_TREE_MODEL(d->history_store);
+  GtkTreeIter iter;
+
+  for(gboolean valid = gtk_tree_model_get_iter_first(model, &iter); valid; valid = gtk_tree_model_iter_next(model, &iter))
+  {
+    int row_history_end = 0;
+    gtk_tree_model_get(model, &iter, DT_HISTORY_VIEW_COL_HISTORY_END, &row_history_end, -1);
+    if(row_history_end == history_end)
+    {
+      gtk_tree_selection_select_iter(selection, &iter);
+      return;
+    }
+  }
 }
 
 static void _lib_history_change_callback(gpointer instance, gpointer user_data)
@@ -642,213 +796,107 @@ static void _lib_history_change_callback(gpointer instance, gpointer user_data)
   dt_lib_module_t *self = (dt_lib_module_t *)user_data;
   dt_lib_history_t *d = (dt_lib_history_t *)self->data;
 
-  /* first destroy all buttons in list */
-  gtk_container_foreach(GTK_CONTAINER(d->history_box), (GtkCallback)gtk_widget_destroy, 0);
+  d->selection_reset = TRUE;
+  gtk_list_store_clear(d->history_store);
 
-  /* add default which always should be */
-  int num = -1;
-  gtk_box_pack_start(GTK_BOX(d->history_box),
-                     _lib_history_create_button(self, num, _("original"), FALSE, darktable.develop->history_end == 0),
-                     TRUE, TRUE, 0);
-  num++;
+  // Read-only access: don't take a write lock here. This callback can run
+  // while the pixelpipe holds a read lock, and a write lock would deadlock
+  // the UI thread when history change signals are emitted.
+  dt_pthread_rwlock_rdlock(&darktable.develop->history_mutex);
 
-  if (d->record_undo == TRUE)
-  {
-    /* record undo/redo history snapshot */
-    dt_undo_history_t *hist = malloc(sizeof(dt_undo_history_t));
-    hist->snapshot = _duplicate_history(darktable.develop->history);
-    hist->end = darktable.develop->history_end;
+  _history_store_add_original(d);
 
-    dt_undo_record(darktable.undo, self, DT_UNDO_HISTORY, (dt_undo_data_t)hist,
-                   _pop_undo, _history_undo_data_free);
-  }
-  else
-    d->record_undo = TRUE;
+  int history_pos = 0;
+  for(const GList *history = darktable.develop->history; history; history = g_list_next(history), history_pos++)
+    _history_store_prepend_item(d, (const dt_dev_history_item_t *)history->data, history_pos + 1);
 
-  /* lock history mutex */
-  dt_pthread_mutex_lock(&darktable.develop->history_mutex);
+  const int history_end = dt_dev_get_history_end_ext(darktable.develop);
+  dt_pthread_rwlock_unlock(&darktable.develop->history_mutex);
 
-  /* iterate over history items and add them to list*/
-  GList *history = g_list_first(darktable.develop->history);
-  while(history)
-  {
-    dt_dev_history_item_t *hitem = (dt_dev_history_item_t *)(history->data);
-
-    gchar *label;
-    if(!hitem->multi_name[0] || strcmp(hitem->multi_name, "0") == 0)
-      label = g_strdup_printf("%s", hitem->module->name());
-    else
-      label = g_strdup_printf("%s %s", hitem->module->name(), hitem->multi_name);
-
-    gboolean selected = (num == darktable.develop->history_end - 1);
-    GtkWidget *widget = _lib_history_create_button(self, num, label, (hitem->enabled || (strcmp(hitem->op_name, "mask_manager") == 0)), selected);
-    g_free(label);
-
-    gtk_box_pack_start(GTK_BOX(d->history_box), widget, TRUE, TRUE, 0);
-    gtk_box_reorder_child(GTK_BOX(d->history_box), widget, 0);
-    num++;
-
-    history = g_list_next(history);
-  }
-
-  /* show all widgets */
-  gtk_widget_show_all(d->history_box);
-
-  dt_pthread_mutex_unlock(&darktable.develop->history_mutex);
+  _history_select_row_for_end(d, history_end);
+  d->selection_reset = FALSE;
 }
 
-static void _lib_history_compress_clicked_callback(GtkWidget *widget, gpointer user_data)
+static void _lib_history_view_selection_changed(GtkTreeSelection *selection, gpointer user_data)
 {
-  const int imgid = darktable.develop->image_storage.id;
-  if(!imgid) return;
-  // make sure the right history is in there:
-  dt_dev_write_history(darktable.develop);
-  sqlite3_stmt *stmt;
-
-  // compress history
-  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), "DELETE FROM main.history WHERE imgid = ?1 AND num "
-                                                             "NOT IN (SELECT MAX(num) FROM main.history WHERE "
-                                                             "imgid = ?1 AND num < ?2 GROUP BY operation, "
-                                                             "multi_priority)", -1, &stmt, NULL);
-  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
-  DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, darktable.develop->history_end);
-  sqlite3_step(stmt);
-  sqlite3_finalize(stmt);
-
-  // delete all mask_manager entries
-  int masks_count = 0;
-  char op_mask_manager[20] = {0};
-  g_strlcpy(op_mask_manager, "mask_manager", sizeof(op_mask_manager));
-
-  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), "DELETE FROM main.history WHERE imgid = ?1 AND operation = ?2", -1, &stmt, NULL);
-  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
-  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 2, op_mask_manager, -1, SQLITE_TRANSIENT);
-  sqlite3_step(stmt);
-  sqlite3_finalize(stmt);
-
-  // compress masks history
-  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), "DELETE FROM main.masks_history WHERE imgid = ?1 AND num "
-                                                             "NOT IN (SELECT MAX(num) FROM main.masks_history WHERE "
-                                                             "imgid = ?1 AND num < ?2)", -1, &stmt, NULL);
-  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
-  DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, darktable.develop->history_end);
-  sqlite3_step(stmt);
-  sqlite3_finalize(stmt);
-
-  // if there's masks create a mask manage entry
-  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
-                              "SELECT COUNT(*) FROM main.masks_history WHERE imgid = ?1",
-                              -1, &stmt, NULL);
-  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
-  if(sqlite3_step(stmt) == SQLITE_ROW) masks_count = sqlite3_column_int(stmt, 0);
-  sqlite3_finalize(stmt);
-
-  if(masks_count > 0)
-  {
-    // set the masks history as first entry
-    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), "UPDATE main.masks_history SET num = 0 WHERE imgid = ?1", -1, &stmt, NULL);
-    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
-    sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-
-    // make room for mask manager history entry
-    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), "UPDATE main.history SET num=num+1 WHERE imgid = ?1",
-        -1, &stmt, NULL);
-    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
-    sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-
-    // update history end
-    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), "UPDATE main.images SET history_end = history_end+1 WHERE id = ?1",
-        -1, &stmt, NULL);
-    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
-    sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-
-    const double iop_order = dt_ioppr_get_iop_order(darktable.develop->iop_order_list, op_mask_manager);
-
-    // create a mask manager entry in history as first entry
-    DT_DEBUG_SQLITE3_PREPARE_V2(
-        dt_database_get(darktable.db),
-        "INSERT INTO main.history (imgid, num, operation, op_params, module, enabled, "
-             "blendop_params, blendop_version, multi_priority, multi_name, iop_order) "
-        "VALUES(?1, 0, ?2, NULL, 1, 0, NULL, 0, 0, '', ?3)",
-        -1, &stmt, NULL);
-    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
-    DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 2, op_mask_manager, -1, SQLITE_TRANSIENT);
-    DT_DEBUG_SQLITE3_BIND_DOUBLE(stmt, 3, iop_order);
-    sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-
-  }
-
-  // load new history and write it back to ensure that all history are properly numbered without a gap
-  dt_dev_reload_history_items(darktable.develop);
-  dt_dev_write_history(darktable.develop);
-
-  // then we can get the item to select in the new clean-up history retrieve the position of the module
-  // corresponding to the history end.
-  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), "SELECT IFNULL(MAX(num)+1, 0) FROM main.history "
-                                                             "WHERE imgid=?1", -1, &stmt, NULL);
-  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
-
-  if (sqlite3_step(stmt) == SQLITE_ROW)
-    darktable.develop->history_end = sqlite3_column_int(stmt, 0);
-  sqlite3_finalize(stmt);
-
-  // select the new history end corresponding to the one before the history compression
-  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), "UPDATE main.images SET history_end=?2 WHERE id=?1",
-                              -1, &stmt, NULL);
-  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
-  DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, darktable.develop->history_end);
-  sqlite3_step(stmt);
-  sqlite3_finalize(stmt);
-
-  dt_dev_reload_history_items(darktable.develop);
-  dt_dev_modulegroups_set(darktable.develop, dt_dev_modulegroups_get(darktable.develop));
-}
-
-static void _lib_history_button_clicked_callback(GtkWidget *widget, gpointer user_data)
-{
-  static int reset = 0;
-  if(reset) return;
-  if(!gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(widget))) return;
-
   dt_lib_module_t *self = (dt_lib_module_t *)user_data;
   dt_lib_history_t *d = (dt_lib_history_t *)self->data;
-  reset = 1;
+  if(IS_NULL_PTR(d) || d->selection_reset || darktable.gui->reset) return;
 
-  /* deactivate all toggle buttons */
-  GList *children = gtk_container_get_children(GTK_CONTAINER(d->history_box));
-  for(GList *l = children; l != NULL; l = g_list_next(l))
-  {
-    GtkToggleButton *b = GTK_TOGGLE_BUTTON(l->data);
-    if(b != GTK_TOGGLE_BUTTON(widget)) g_object_set(G_OBJECT(b), "active", FALSE, (gchar *)0);
-  }
-  g_list_free(children);
+  GtkTreeModel *model = NULL;
+  GtkTreeIter iter;
+  if(!gtk_tree_selection_get_selected(selection, &model, &iter)) return;
 
-  reset = 0;
-  if(darktable.gui->reset) return;
+  int history_end = 0;
+  gtk_tree_model_get(model, &iter, DT_HISTORY_VIEW_COL_HISTORY_END, &history_end, -1);
+  if(history_end == dt_dev_get_history_end_ext(darktable.develop)) return;
 
-  /* revert to given history item. */
-  int num = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "history-number"));
-  dt_dev_pop_history_items(darktable.develop, num);
-  // set the module list order
-  dt_dev_reorder_gui_module_list(darktable.develop);
-  /* signal history changed */
-  dt_control_signal_raise(darktable.signals, DT_SIGNAL_DEVELOP_HISTORY_CHANGE);
-  dt_dev_modulegroups_set(darktable.develop, dt_dev_modulegroups_get(darktable.develop));
+  _history_apply_history_end(history_end);
 }
 
-static void _lib_history_create_style_button_clicked_callback(GtkWidget *widget, gpointer user_data)
+static gboolean _lib_history_view_button_press_callback(GtkWidget *widget, GdkEventButton *e, gpointer user_data)
 {
-  if(darktable.develop->image_storage.id)
+  // Ctrl-click just shows the corresponding module in modulegroups
+  if(e->button == 1 && dt_modifier_is(e->state, GDK_CONTROL_MASK))
   {
-    dt_dev_write_history(darktable.develop);
-    dt_gui_styles_dialog_new(darktable.develop->image_storage.id);
+    GtkTreePath *path = NULL;
+    if(gtk_tree_view_get_path_at_pos(GTK_TREE_VIEW(widget), (gint)e->x, (gint)e->y, &path, NULL, NULL, NULL))
+    {
+      dt_lib_module_t *self = (dt_lib_module_t *)user_data;
+      dt_lib_history_t *d = (dt_lib_history_t *)self->data;
+      GtkTreeModel *model = GTK_TREE_MODEL(d->history_store);
+      GtkTreeIter iter;
+      if(gtk_tree_model_get_iter(model, &iter, path))
+      {
+        int history_end = 0;
+        gtk_tree_model_get(model, &iter, DT_HISTORY_VIEW_COL_HISTORY_END, &history_end, -1);
+        _history_show_module_for_end(history_end);
+      }
+      gtk_tree_path_free(path);
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
+void gui_reset(dt_lib_module_t *self)
+{
+  const int32_t imgid = darktable.develop->image_storage.id;
+  if(!imgid) return;
+
+  gint res = GTK_RESPONSE_YES;
+
+  if(dt_conf_get_bool("ask_before_discard"))
+  {
+    const GtkWidget *win = dt_ui_main_window(darktable.gui->ui);
+
+    GtkWidget *dialog = gtk_message_dialog_new(
+        GTK_WINDOW(win), GTK_DIALOG_DESTROY_WITH_PARENT, GTK_MESSAGE_QUESTION, GTK_BUTTONS_YES_NO,
+        _("do you really want to clear history of current image?"));
+#ifdef GDK_WINDOWING_QUARTZ
+    dt_osx_disallow_fullscreen(dialog);
+#endif
+
+    gtk_window_set_title(GTK_WINDOW(dialog), _("delete image's history?"));
+    res = gtk_dialog_run(GTK_DIALOG(dialog));
+    gtk_widget_destroy(dialog);
+  }
+
+  if(res == GTK_RESPONSE_YES)
+  {
+    dt_dev_undo_start_record(darktable.develop);
+
+    dt_history_delete_on_image_ext(imgid, FALSE);
+
+    dt_dev_undo_end_record(darktable.develop);
+
+    dt_dev_pixelpipe_resync_history_all(darktable.develop);
   }
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

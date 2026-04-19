@@ -1,19 +1,53 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2011 johannes hanika.
-    copyright (c) 2010--2013 henrik andersson.
-    Copyright (c) 2012 James C. McPherson
-
+    Copyright (C) 2009-2016 johannes hanika.
+    Copyright (C) 2010 Brian Teague.
+    Copyright (C) 2010, 2015 Bruce Guenter.
+    Copyright (C) 2010-2013 Henrik Andersson.
+    Copyright (C) 2010 Pascal de Bruijn.
+    Copyright (C) 2010 Stuart Henderson.
+    Copyright (C) 2010-2019 Tobias Ellinghaus.
+    Copyright (C) 2010 Wyatt Olson.
+    Copyright (C) 2011 Antony Dovgal.
+    Copyright (C) 2011 Robert Bieber.
+    Copyright (C) 2011 Rostyslav Pidgornyi.
+    Copyright (C) 2011-2013, 2016 Ulrich Pegelow.
+    Copyright (C) 2012-2014, 2019-2020 Aldric Renaudin.
+    Copyright (C) 2012 James C. McPherson.
+    Copyright (C) 2012-2013 José Carlos García Sogo.
+    Copyright (C) 2012 Michal Babej.
+    Copyright (C) 2012 Michal Fabik.
+    Copyright (C) 2012-2015 parafin.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2012-2013 Simon Spannagel.
+    Copyright (C) 2013-2014 Jérémy Rosen.
+    Copyright (C) 2013, 2018-2022 Pascal Obry.
+    Copyright (C) 2013 Pierre Le Magourou.
+    Copyright (C) 2013-2016 Roman Lebedev.
+    Copyright (C) 2016 Asma.
+    Copyright (C) 2016-2017 Peter Budai.
+    Copyright (C) 2018 Andreas Schneider.
+    Copyright (C) 2018-2019 Edgardo Hoszowski.
+    Copyright (C) 2018 rawfiner.
+    Copyright (C) 2018 Rikard Öxler.
+    Copyright (C) 2019, 2022-2023, 2025-2026 Aurélien PIERRE.
+    Copyright (C) 2020 Chris Elston.
+    Copyright (C) 2020-2022 Diederik Ter Rahe.
+    Copyright (C) 2020 Hanno Schwalm.
+    Copyright (C) 2020 Hubert Kowalski.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2024-2026 Guillaume Stutin.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -29,7 +63,8 @@
 #include "control/conf.h"
 #include "control/control.h"
 #include "develop/develop.h"
-#include "gui/accelerators.h"
+#include "develop/imageop.h"
+
 #include "gui/draw.h"
 #include "gui/gtk.h"
 #include "views/view.h"
@@ -43,20 +78,35 @@
 #include <string.h>
 #include <strings.h>
 
+static dt_control_pointer_input_t _pointer_input = { 0 };
+
+void dt_control_set_pointer_input(const dt_control_pointer_input_t *input)
+{
+  if(IS_NULL_PTR(input)) return;
+  _pointer_input = *input;
+}
+
+void dt_control_get_pointer_input(dt_control_pointer_input_t *input)
+{
+  if(IS_NULL_PTR(input)) return;
+  *input = _pointer_input;
+}
+
 void dt_control_init(dt_control_t *s)
 {
-  memset(s->vimkey, 0, sizeof(s->vimkey));
-  s->vimkey_cnt = 0;
-
   // same thread as init
   s->gui_thread = pthread_self();
-
+  s->cursor = GDK_LEFT_PTR;
   // s->last_expose_time = dt_get_wtime();
-  s->key_accelerators_on = 1;
   s->log_pos = s->log_ack = 0;
   s->log_busy = 0;
   s->log_message_timeout_id = 0;
   dt_pthread_mutex_init(&(s->log_mutex), NULL);
+
+  s->toast_pos = s->toast_ack = 0;
+  s->toast_busy = 0;
+  s->toast_message_timeout_id = 0;
+  dt_pthread_mutex_init(&(s->toast_mutex), NULL);
 
   pthread_cond_init(&s->cond, NULL);
   dt_pthread_mutex_init(&s->cond_mutex, NULL);
@@ -72,31 +122,8 @@ void dt_control_init(dt_control_t *s)
   s->button_down = 0;
   s->button_down_which = 0;
   s->mouse_over_id = -1;
-  s->dev_closeup = 0;
-  s->dev_zoom_x = 0;
-  s->dev_zoom_y = 0;
-  s->dev_zoom = DT_ZOOM_FIT;
+  s->keyboard_over_id = -1;
   s->lock_cursor_shape = FALSE;
-}
-
-void dt_control_key_accelerators_on(struct dt_control_t *s)
-{
-  gtk_window_add_accel_group(GTK_WINDOW(dt_ui_main_window(darktable.gui->ui)),
-                             darktable.control->accelerators);
-  if(!s->key_accelerators_on) s->key_accelerators_on = 1;
-}
-
-void dt_control_key_accelerators_off(struct dt_control_t *s)
-{
-  gtk_window_remove_accel_group(GTK_WINDOW(dt_ui_main_window(darktable.gui->ui)),
-                                darktable.control->accelerators);
-  s->key_accelerators_on = 0;
-}
-
-
-int dt_control_is_key_accelerators_on(struct dt_control_t *s)
-{
-  return s->key_accelerators_on;
 }
 
 void dt_control_forbid_change_cursor()
@@ -109,15 +136,59 @@ void dt_control_allow_change_cursor()
   darktable.control->lock_cursor_shape = FALSE;
 }
 
+static void _control_set_cursor_on_widget(GtkWidget *widget, GdkCursor *cursor)
+{
+  if(IS_NULL_PTR(widget)) return;
+
+  GdkWindow *window = gtk_widget_get_window(widget);
+  if(window) gdk_window_set_cursor(window, cursor);
+}
+
+static void _control_apply_cursor(GdkCursor *cursor)
+{
+  GtkWidget *main_window = dt_ui_main_window(darktable.gui->ui);
+  GtkWidget *center_base = dt_ui_center_base(darktable.gui->ui);
+  GtkWidget *center = dt_ui_center(darktable.gui->ui);
+
+  _control_set_cursor_on_widget(main_window, cursor);
+
+  if(gtk_widget_get_window(center_base) != gtk_widget_get_window(main_window))
+    _control_set_cursor_on_widget(center_base, cursor);
+
+  if(gtk_widget_get_window(center) != gtk_widget_get_window(center_base)
+     && gtk_widget_get_window(center) != gtk_widget_get_window(main_window))
+    _control_set_cursor_on_widget(center, cursor);
+}
+
 void dt_control_change_cursor(dt_cursor_t curs)
 {
   if (!darktable.control->lock_cursor_shape)
   {
-    GtkWidget *widget = dt_ui_main_window(darktable.gui->ui);
     GdkCursor *cursor = gdk_cursor_new_for_display(gdk_display_get_default(), curs);
-    gdk_window_set_cursor(gtk_widget_get_window(widget), cursor);
+    _control_apply_cursor(cursor);
     g_object_unref(cursor);
   }
+}
+
+void dt_control_change_cursor_with_name(const char *curs_str)
+{
+  if (!darktable.control->lock_cursor_shape)
+  {
+    GdkCursor *cursor = gdk_cursor_new_from_name(gdk_display_get_default(), curs_str);
+    _control_apply_cursor(cursor);
+    g_object_unref(cursor);
+  }
+}
+
+void dt_control_set_cursor(dt_cursor_t cursor)
+{
+  darktable.control->cursor = cursor;
+}
+
+void dt_control_commit_cursor()
+{
+  if(darktable.control->log_busy > 0) return;
+  dt_control_change_cursor(darktable.control->cursor);
 }
 
 int dt_control_running()
@@ -140,7 +211,7 @@ void dt_control_quit()
   dt_pthread_mutex_unlock(&darktable.control->run_mutex);
   dt_pthread_mutex_unlock(&darktable.control->cond_mutex);
 
-  gtk_main_quit();
+  if(gtk_main_level() > 0) gtk_main_quit();
 }
 
 void dt_control_shutdown(dt_control_t *s)
@@ -152,7 +223,7 @@ void dt_control_shutdown(dt_control_t *s)
   dt_pthread_mutex_unlock(&s->cond_mutex);
   pthread_cond_broadcast(&s->cond);
 
-  /* first wait for kick_on_workers_thread */
+  /* then wait for kick_on_workers_thread */
   pthread_join(s->kick_on_workers_thread, NULL);
 
   int k;
@@ -174,18 +245,10 @@ void dt_control_cleanup(dt_control_t *s)
   dt_pthread_mutex_destroy(&s->queue_mutex);
   dt_pthread_mutex_destroy(&s->cond_mutex);
   dt_pthread_mutex_destroy(&s->log_mutex);
+  dt_pthread_mutex_destroy(&s->toast_mutex);
   dt_pthread_mutex_destroy(&s->res_mutex);
   dt_pthread_mutex_destroy(&s->run_mutex);
   dt_pthread_mutex_destroy(&s->progress_system.mutex);
-  if(s->accelerator_list)
-  {
-    g_slist_free_full(s->accelerator_list, g_free);
-  }
-  if(s->dynamic_accelerator_list)
-  {
-    g_slist_free(s->dynamic_accelerator_valid);
-    g_slist_free_full(s->dynamic_accelerator_list, g_free);
-  }
 }
 
 
@@ -208,22 +271,45 @@ static GdkRGBA lookup_color(GtkStyleContext *context, const char *name)
   return color;
 }
 
+void dt_control_draw_busy_msg(cairo_t *cr, int width, int height)
+{
+  PangoRectangle ink;
+  PangoLayout *layout;
+  PangoFontDescription *desc = pango_font_description_copy_static(darktable.bauhaus->pango_font_desc);
+  const float fontsize = DT_PIXEL_APPLY_DPI(14);
+  pango_font_description_set_absolute_size(desc, fontsize * PANGO_SCALE);
+  pango_font_description_set_weight(desc, PANGO_WEIGHT_BOLD);
+  layout = pango_cairo_create_layout(cr);
+  pango_layout_set_font_description(layout, desc);
+  pango_layout_set_text(layout, darktable.main_message ? darktable.main_message : _("Working..."), -1);
+  pango_layout_get_pixel_extents(layout, &ink, NULL);
+  if(ink.width > width * 0.98)
+  {
+    pango_layout_set_text(layout, "...", -1);
+    pango_layout_get_pixel_extents(layout, &ink, NULL);
+  }
+  const float xc = width / 2.0, yc = height * 0.85 - DT_PIXEL_APPLY_DPI(30), wd = ink.width * .5f;
+  cairo_move_to(cr, xc - wd, yc + 1. / 3. * fontsize - fontsize);
+  pango_cairo_layout_path(cr, layout);
+  cairo_set_line_width(cr, 2.0);
+  dt_gui_gtk_set_source_rgb(cr, DT_GUI_COLOR_LOG_BG);
+  cairo_stroke_preserve(cr);
+  dt_gui_gtk_set_source_rgb(cr, DT_GUI_COLOR_LOG_FG);
+  cairo_fill(cr);
+  pango_font_description_free(desc);
+  g_object_unref(layout);
+}
+
 void *dt_control_expose(void *voidptr)
 {
   int pointerx, pointery;
-  if(!darktable.gui->surface) return NULL;
+  if(IS_NULL_PTR(darktable.gui->surface)) return NULL;
   const int width = dt_cairo_image_surface_get_width(darktable.gui->surface);
   const int height = dt_cairo_image_surface_get_height(darktable.gui->surface);
   GtkWidget *widget = dt_ui_center(darktable.gui->ui);
-#if GTK_CHECK_VERSION(3, 20, 0)
   gdk_window_get_device_position(gtk_widget_get_window(widget),
       gdk_seat_get_pointer(gdk_display_get_default_seat(gtk_widget_get_display(widget))),
       &pointerx, &pointery, NULL);
-#else
-  GdkDevice *device
-      = gdk_device_manager_get_client_pointer(gdk_display_get_device_manager(gtk_widget_get_display(widget)));
-  gdk_window_get_device_position(gtk_widget_get_window(widget), device, &pointerx, &pointery, NULL);
-#endif
 
   // create a gtk-independent surface to draw on
   cairo_surface_t *cst = dt_cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
@@ -238,87 +324,41 @@ void *dt_control_expose(void *voidptr)
 
   // look up some colors once
   GdkRGBA bg_color = lookup_color(context, "bg_color");
-  GdkRGBA selected_bg_color = lookup_color(context, "selected_bg_color");
-  GdkRGBA fg_color = lookup_color(context, "fg_color");
 
   gdk_cairo_set_source_rgba(cr, &bg_color);
   cairo_save(cr);
   cairo_rectangle(cr, 0, 0, width, height);
+  cairo_paint(cr);
   cairo_clip(cr);
   cairo_new_path(cr);
   // draw view
   dt_view_manager_expose(darktable.view_manager, cr, width, height, pointerx, pointery);
   cairo_restore(cr);
 
-  // draw log message, if any
-  dt_pthread_mutex_lock(&darktable.control->log_mutex);
-  if(darktable.control->log_ack != darktable.control->log_pos)
-  {
-    PangoRectangle ink;
-    PangoLayout *layout;
-    PangoFontDescription *desc = pango_font_description_copy_static(darktable.bauhaus->pango_font_desc);
-    const float fontsize = DT_PIXEL_APPLY_DPI(14);
-    pango_font_description_set_absolute_size(desc, fontsize * PANGO_SCALE);
-    pango_font_description_set_weight(desc, PANGO_WEIGHT_BOLD);
-    layout = pango_cairo_create_layout(cr);
-    pango_layout_set_font_description(layout, desc);
-    pango_layout_set_text(layout, darktable.control->log_message[darktable.control->log_ack], -1);
-    pango_layout_get_pixel_extents(layout, &ink, NULL);
-    const float pad = DT_PIXEL_APPLY_DPI(20.0f), xc = width / 2.0;
-    const float yc = height * 0.85 + DT_PIXEL_APPLY_DPI(10), wd = MIN(pad + ink.width * .5f, width * .5f - pad);
-    float rad = DT_PIXEL_APPLY_DPI(14);
-    // ellipsze the text if it does not fit on the screen
-    pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_MIDDLE);
-    pango_layout_set_width(layout, (int)(PANGO_SCALE * wd * 2.0f));
-    cairo_set_line_width(cr, 1.);
-    cairo_move_to(cr, xc - wd, yc + rad);
-    for(int k = 0; k < 5; k++)
-    {
-      cairo_arc(cr, xc - wd, yc, rad, M_PI / 2.0, 3.0 / 2.0 * M_PI);
-      cairo_line_to(cr, xc + wd, yc - rad);
-      cairo_arc(cr, xc + wd, yc, rad, 3.0 * M_PI / 2.0, M_PI / 2.0);
-      cairo_line_to(cr, xc - wd, yc + rad);
-      if(k == 0)
-      {
-        gdk_cairo_set_source_rgba(cr, &selected_bg_color);
-        cairo_fill_preserve(cr);
-      }
-      cairo_set_source_rgba(cr, 0., 0., 0., 1.0 / (1 + k));
-      cairo_stroke(cr);
-      rad += .5f;
-    }
-    gdk_cairo_set_source_rgba(cr, &fg_color);
-    cairo_move_to(cr, xc - wd + .5f * pad, (yc + 1. / 3. * fontsize) - fontsize);
-    pango_cairo_show_layout(cr, layout);
-    pango_font_description_free(desc);
-    g_object_unref(layout);
-  }
   // draw busy indicator
+  dt_pthread_mutex_lock(&darktable.control->log_mutex);
+
   if(darktable.control->log_busy > 0)
   {
-    PangoRectangle ink;
-    PangoLayout *layout;
-    PangoFontDescription *desc = pango_font_description_copy_static(darktable.bauhaus->pango_font_desc);
-    const float fontsize = DT_PIXEL_APPLY_DPI(14);
-    pango_font_description_set_absolute_size(desc, fontsize * PANGO_SCALE);
-    pango_font_description_set_weight(desc, PANGO_WEIGHT_BOLD);
-    layout = pango_cairo_create_layout(cr);
-    pango_layout_set_font_description(layout, desc);
-    pango_layout_set_text(layout, _("working.."), -1);
-    pango_layout_get_pixel_extents(layout, &ink, NULL);
-    const float xc = width / 2.0, yc = height * 0.85 - DT_PIXEL_APPLY_DPI(30), wd = ink.width * .5f;
-    cairo_move_to(cr, xc - wd, yc + 1. / 3. * fontsize - fontsize);
-    pango_cairo_layout_path(cr, layout);
-    cairo_set_line_width(cr, 2.0);
-    gdk_cairo_set_source_rgba(cr, &selected_bg_color);
-    cairo_stroke_preserve(cr);
-    gdk_cairo_set_source_rgba(cr, &fg_color);
-    cairo_fill(cr);
-    pango_font_description_free(desc);
-    g_object_unref(layout);
+    dt_control_draw_busy_msg(cr, width, height);
+    // set the cursor to arrow with busy indicator
+    dt_control_change_cursor_with_name("progress");
   }
+  else // Apply cursor change
+    dt_control_commit_cursor();
+
   dt_pthread_mutex_unlock(&darktable.control->log_mutex);
 
+  // Draw progress bar (guard during early startup)
+  if(darktable.develop && darktable.develop->progress.total > 0)
+  {
+    const float progress_h = DT_PIXEL_APPLY_DPI(5);
+    cairo_rectangle(cr, 0, height - progress_h,
+      width * (float)darktable.develop->progress.completed / (float)darktable.develop->progress.total,
+      progress_h);
+    cairo_set_source_rgba(cr, 0., 0., 0., 0.33);
+    cairo_fill(cr);
+  }
   cairo_destroy(cr);
 
   cairo_t *cr_pixmap = cairo_create(darktable.gui->surface);
@@ -328,22 +368,6 @@ void *dt_control_expose(void *voidptr)
 
   cairo_surface_destroy(cst);
   return NULL;
-}
-
-gboolean dt_control_draw_endmarker(GtkWidget *widget, cairo_t *crf, gpointer user_data)
-{
-  GtkAllocation allocation;
-  gtk_widget_get_allocation(widget, &allocation);
-  const int width = allocation.width;
-  const int height = allocation.height;
-  cairo_surface_t *cst = dt_cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
-  cairo_t *cr = cairo_create(cst);
-  dt_draw_endmarker(cr, width, height, GPOINTER_TO_INT(user_data));
-  cairo_destroy(cr);
-  cairo_set_source_surface(crf, cst, 0, 0);
-  cairo_paint(crf);
-  cairo_surface_destroy(cst);
-  return TRUE;
 }
 
 void dt_control_mouse_leave()
@@ -359,6 +383,11 @@ void dt_control_mouse_enter()
 void dt_control_mouse_moved(double x, double y, double pressure, int which)
 {
   dt_view_manager_mouse_moved(darktable.view_manager, x, y, pressure, which);
+}
+
+void dt_control_key_pressed(GdkEventKey *event)
+{
+  dt_view_manager_key_pressed(darktable.view_manager, event);
 }
 
 void dt_control_button_released(double x, double y, int which, uint32_t state)
@@ -397,7 +426,12 @@ static gboolean _dt_ctl_switch_mode_to_by_view(gpointer user_data)
 void dt_ctl_switch_mode_to(const char *mode)
 {
   const dt_view_t *current_view = dt_view_manager_get_current_view(darktable.view_manager);
-  if(current_view && !strcmp(mode, current_view->module_name)) return;
+  if(current_view && !strcmp(mode, current_view->module_name))
+  {
+    // if we are not in lighttable, we switch back to that view
+    if(strcmp(current_view->module_name, "lighttable")) dt_ctl_switch_mode_to("lighttable");
+    return;
+  }
 
   g_main_context_invoke(NULL, _dt_ctl_switch_mode_to, (gpointer)mode);
 }
@@ -408,11 +442,12 @@ void dt_ctl_switch_mode_to_by_view(const dt_view_t *view)
   g_main_context_invoke(NULL, _dt_ctl_switch_mode_to_by_view, (gpointer)view);
 }
 
-void dt_ctl_switch_mode()
+void dt_ctl_reload_view(const char *mode)
 {
-  const dt_view_t *view = dt_view_manager_get_current_view(darktable.view_manager);
-  const char *mode = (view && !strcmp(view->module_name, "lighttable")) ? "darkroom" : "lighttable";
-  dt_ctl_switch_mode_to(mode);
+  const dt_view_t *current_view = dt_view_manager_get_current_view(darktable.view_manager);
+  if(current_view && g_strcmp0(current_view->module_name, "lighttable"))
+    dt_ctl_switch_mode_to("lighttable");
+  g_main_context_invoke(NULL, _dt_ctl_switch_mode_to, (gpointer)mode);
 }
 
 static gboolean _dt_ctl_log_message_timeout_callback(gpointer data)
@@ -422,10 +457,20 @@ static gboolean _dt_ctl_log_message_timeout_callback(gpointer data)
     darktable.control->log_ack = (darktable.control->log_ack + 1) % DT_CTL_LOG_SIZE;
   darktable.control->log_message_timeout_id = 0;
   dt_pthread_mutex_unlock(&darktable.control->log_mutex);
-  dt_control_queue_redraw_center();
+  dt_control_log_redraw();
   return FALSE;
 }
 
+static gboolean _dt_ctl_toast_message_timeout_callback(gpointer data)
+{
+  dt_pthread_mutex_lock(&darktable.control->toast_mutex);
+  if(darktable.control->toast_ack != darktable.control->toast_pos)
+    darktable.control->toast_ack = (darktable.control->toast_ack + 1) % DT_CTL_TOAST_SIZE;
+  darktable.control->toast_message_timeout_id = 0;
+  dt_pthread_mutex_unlock(&darktable.control->toast_mutex);
+  dt_control_toast_redraw();
+  return FALSE;
+}
 
 void dt_control_button_pressed(double x, double y, double pressure, int which, int type, uint32_t state)
 {
@@ -456,13 +501,29 @@ void dt_control_button_pressed(double x, double y, double pressure, int which, i
     }
   dt_pthread_mutex_unlock(&darktable.control->log_mutex);
 
-  if(!dt_view_manager_button_pressed(darktable.view_manager, x, y, pressure, which, type, state))
-    if(type == GDK_2BUTTON_PRESS && which == 1) dt_ctl_switch_mode();
+  // ack toast message:
+  dt_pthread_mutex_lock(&darktable.control->toast_mutex);
+  if(darktable.control->toast_ack != darktable.control->toast_pos)
+    if(which == 1 /*&& x > xc - 10 && x < xc + 10*/ && y > yc - 10 && y < yc + 10)
+    {
+      if(darktable.control->toast_message_timeout_id)
+      {
+        g_source_remove(darktable.control->toast_message_timeout_id);
+        darktable.control->toast_message_timeout_id = 0;
+      }
+      darktable.control->toast_ack = (darktable.control->toast_ack + 1) % DT_CTL_TOAST_SIZE;
+      dt_pthread_mutex_unlock(&darktable.control->toast_mutex);
+      return;
+    }
+  dt_pthread_mutex_unlock(&darktable.control->toast_mutex);
+
+  dt_view_manager_button_pressed(darktable.view_manager, x, y, pressure, which, type, state);
 }
 
 static gboolean _redraw_center(gpointer user_data)
 {
-  dt_control_queue_redraw_center();
+  dt_control_log_redraw();
+  dt_control_toast_redraw();
   return FALSE; // don't call this again
 }
 
@@ -471,24 +532,62 @@ void dt_control_log(const char *msg, ...)
   dt_pthread_mutex_lock(&darktable.control->log_mutex);
   va_list ap;
   va_start(ap, msg);
-  vsnprintf(darktable.control->log_message[darktable.control->log_pos], DT_CTL_LOG_MSG_SIZE, msg, ap);
+  char *escaped_msg = g_markup_vprintf_escaped(msg, ap);
+  const int msglen = strlen(escaped_msg);
+  g_strlcpy(darktable.control->log_message[darktable.control->log_pos], escaped_msg, DT_CTL_LOG_MSG_SIZE);
+  dt_free(escaped_msg);
   va_end(ap);
-  if(darktable.control->log_message_timeout_id) g_source_remove(darktable.control->log_message_timeout_id);
+  if(darktable.control->log_message_timeout_id)
+    g_source_remove(darktable.control->log_message_timeout_id);
   darktable.control->log_ack = darktable.control->log_pos;
   darktable.control->log_pos = (darktable.control->log_pos + 1) % DT_CTL_LOG_SIZE;
+
   darktable.control->log_message_timeout_id
-      = g_timeout_add(DT_CTL_LOG_TIMEOUT, _dt_ctl_log_message_timeout_callback, NULL);
+    = g_timeout_add(DT_CTL_LOG_TIMEOUT + 1000 * (msglen / 40),
+                    _dt_ctl_log_message_timeout_callback, NULL);
   dt_pthread_mutex_unlock(&darktable.control->log_mutex);
   // redraw center later in gui thread:
   g_idle_add(_redraw_center, 0);
 }
 
-static void dt_control_log_ack_all()
+static void _toast_log(const gboolean markup, const char *msg, va_list ap)
 {
-  dt_pthread_mutex_lock(&darktable.control->log_mutex);
-  darktable.control->log_pos = darktable.control->log_ack;
-  dt_pthread_mutex_unlock(&darktable.control->log_mutex);
-  dt_control_queue_redraw_center();
+  dt_pthread_mutex_lock(&darktable.control->toast_mutex);
+
+  // if we don't want markup, we escape <>&... so they are not interpreted later
+  if(markup)
+    vsnprintf(darktable.control->toast_message[darktable.control->toast_pos], DT_CTL_TOAST_MSG_SIZE, msg, ap);
+  else
+  {
+    char *escaped_msg = g_markup_vprintf_escaped(msg, ap);
+    g_strlcpy(darktable.control->toast_message[darktable.control->toast_pos], escaped_msg, DT_CTL_TOAST_MSG_SIZE);
+    dt_free(escaped_msg);
+  }
+
+  if(darktable.control->toast_message_timeout_id) g_source_remove(darktable.control->toast_message_timeout_id);
+  darktable.control->toast_ack = darktable.control->toast_pos;
+  darktable.control->toast_pos = (darktable.control->toast_pos + 1) % DT_CTL_TOAST_SIZE;
+  darktable.control->toast_message_timeout_id
+      = g_timeout_add(DT_CTL_TOAST_TIMEOUT, _dt_ctl_toast_message_timeout_callback, NULL);
+  dt_pthread_mutex_unlock(&darktable.control->toast_mutex);
+  // redraw center later in gui thread:
+  g_idle_add(_redraw_center, 0);
+}
+
+void dt_toast_log(const char *msg, ...)
+{
+  va_list ap;
+  va_start(ap, msg);
+  _toast_log(FALSE, msg, ap);
+  va_end(ap);
+}
+
+void dt_toast_markup_log(const char *msg, ...)
+{
+  va_list ap;
+  va_start(ap, msg);
+  _toast_log(TRUE, msg, ap);
+  va_end(ap);
 }
 
 void dt_control_log_busy_enter()
@@ -496,6 +595,15 @@ void dt_control_log_busy_enter()
   dt_pthread_mutex_lock(&darktable.control->log_mutex);
   darktable.control->log_busy++;
   dt_pthread_mutex_unlock(&darktable.control->log_mutex);
+  dt_control_queue_redraw_center();
+}
+
+void dt_control_toast_busy_enter()
+{
+  dt_pthread_mutex_lock(&darktable.control->toast_mutex);
+  darktable.control->toast_busy++;
+  dt_pthread_mutex_unlock(&darktable.control->toast_mutex);
+  dt_control_queue_redraw_center();
 }
 
 void dt_control_log_busy_leave()
@@ -503,292 +611,59 @@ void dt_control_log_busy_leave()
   dt_pthread_mutex_lock(&darktable.control->log_mutex);
   darktable.control->log_busy--;
   dt_pthread_mutex_unlock(&darktable.control->log_mutex);
-  /* lets redraw */
+  dt_control_queue_redraw_center();
+}
+
+void dt_control_toast_busy_leave()
+{
+  dt_pthread_mutex_lock(&darktable.control->toast_mutex);
+  darktable.control->toast_busy--;
+  dt_pthread_mutex_unlock(&darktable.control->toast_mutex);
   dt_control_queue_redraw_center();
 }
 
 void dt_control_queue_redraw()
 {
-  dt_control_signal_raise(darktable.signals, DT_SIGNAL_CONTROL_REDRAW_ALL);
+  DT_DEBUG_CONTROL_SIGNAL_RAISE(darktable.signals, DT_SIGNAL_CONTROL_REDRAW_ALL);
 }
 
 void dt_control_queue_redraw_center()
 {
-  dt_control_signal_raise(darktable.signals, DT_SIGNAL_CONTROL_REDRAW_CENTER);
+  DT_DEBUG_CONTROL_SIGNAL_RAISE(darktable.signals, DT_SIGNAL_CONTROL_REDRAW_CENTER);
 }
 
 void dt_control_navigation_redraw()
 {
-  dt_control_signal_raise(darktable.signals, DT_SIGNAL_CONTROL_NAVIGATION_REDRAW);
+  DT_DEBUG_CONTROL_SIGNAL_RAISE(darktable.signals, DT_SIGNAL_CONTROL_NAVIGATION_REDRAW);
 }
 
-static gboolean _gtk_widget_queue_draw(gpointer user_data)
+void dt_control_log_redraw()
 {
-  gtk_widget_queue_draw(GTK_WIDGET(user_data));
+  DT_DEBUG_CONTROL_SIGNAL_RAISE(darktable.signals, DT_SIGNAL_CONTROL_LOG_REDRAW);
+}
+
+void dt_control_toast_redraw()
+{
+  DT_DEBUG_CONTROL_SIGNAL_RAISE(darktable.signals, DT_SIGNAL_CONTROL_TOAST_REDRAW);
+}
+
+static int _widget_queue_draw(void *widget)
+{
+  gtk_widget_queue_draw((GtkWidget*)widget);
   return FALSE;
 }
 
 void dt_control_queue_redraw_widget(GtkWidget *widget)
 {
   if(dt_control_running())
-    g_main_context_invoke(NULL, _gtk_widget_queue_draw, widget);
-}
-
-
-int dt_control_key_pressed_override(guint key, guint state)
-{
-  dt_control_accels_t *accels = &darktable.control->accels;
-
-  // ↑ ↑ ↓ ↓ ← → ← → b a
-  static int konami_state = 0;
-  static guint konami_sequence[] = {
-    GDK_KEY_Up,
-    GDK_KEY_Up,
-    GDK_KEY_Down,
-    GDK_KEY_Down,
-    GDK_KEY_Left,
-    GDK_KEY_Right,
-    GDK_KEY_Left,
-    GDK_KEY_Right,
-    GDK_KEY_b,
-    GDK_KEY_a
-  };
-  if(key == konami_sequence[konami_state])
   {
-    konami_state++;
-    if(konami_state == G_N_ELEMENTS(konami_sequence))
-    {
-      dt_ctl_switch_mode_to("knight");
-      konami_state = 0;
-    }
+    g_idle_add(_widget_queue_draw, (void*)widget);
   }
-  else
-    konami_state = 0;
-
-
-  // TODO: if darkroom mode
-  // did a : vim-style command start?
-  static GList *autocomplete = NULL;
-  static char vimkey_input[256];
-  if(darktable.control->vimkey_cnt)
-  {
-    guchar unichar = gdk_keyval_to_unicode(key);
-    if(key == GDK_KEY_Return)
-    {
-      if(!strcmp(darktable.control->vimkey, ":q"))
-      {
-        dt_control_quit();
-      }
-      else
-      {
-        dt_bauhaus_vimkey_exec(darktable.control->vimkey);
-      }
-      darktable.control->vimkey[0] = 0;
-      darktable.control->vimkey_cnt = 0;
-      dt_control_log_ack_all();
-      g_list_free(autocomplete);
-      autocomplete = NULL;
-    }
-    else if(key == GDK_KEY_Escape)
-    {
-      darktable.control->vimkey[0] = 0;
-      darktable.control->vimkey_cnt = 0;
-      dt_control_log_ack_all();
-      g_list_free(autocomplete);
-      autocomplete = NULL;
-    }
-    else if(key == GDK_KEY_BackSpace)
-    {
-      darktable.control->vimkey_cnt
-          -= (darktable.control->vimkey + darktable.control->vimkey_cnt)
-             - g_utf8_prev_char(darktable.control->vimkey + darktable.control->vimkey_cnt);
-      darktable.control->vimkey[darktable.control->vimkey_cnt] = 0;
-      if(darktable.control->vimkey_cnt == 0)
-        dt_control_log_ack_all();
-      else
-        dt_control_log("%s", darktable.control->vimkey);
-      g_list_free(autocomplete);
-      autocomplete = NULL;
-    }
-    else if(key == GDK_KEY_Tab)
-    {
-      // TODO: also support :preset and :get?
-      // auto complete:
-      if(darktable.control->vimkey_cnt < 5)
-      {
-        g_strlcpy(darktable.control->vimkey, ":set ", sizeof(darktable.control->vimkey));
-        darktable.control->vimkey_cnt = 5;
-      }
-      else if(!autocomplete)
-      {
-        // TODO: handle '.'-separated things separately
-        // this is a static list, and tab cycles through the list
-        g_strlcpy(vimkey_input, darktable.control->vimkey + 5, sizeof(vimkey_input));
-        autocomplete = dt_bauhaus_vimkey_complete(darktable.control->vimkey + 5);
-        autocomplete = g_list_append(autocomplete, vimkey_input); // remember input to cycle back
-      }
-      if(autocomplete)
-      {
-        // pop first.
-        // the paths themselves are owned by bauhaus,
-        // no free required.
-        snprintf(darktable.control->vimkey, sizeof(darktable.control->vimkey), ":set %s",
-                 (char *)autocomplete->data);
-        autocomplete = g_list_remove(autocomplete, autocomplete->data);
-        darktable.control->vimkey_cnt = strlen(darktable.control->vimkey);
-      }
-      dt_control_log("%s", darktable.control->vimkey);
-    }
-    else if(g_unichar_isprint(unichar)) // printable unicode character
-    {
-      gchar utf8[6];
-      const gint char_width = g_unichar_to_utf8(unichar, utf8);
-      if(darktable.control->vimkey_cnt + 1 + char_width < 256)
-      {
-        g_utf8_strncpy(darktable.control->vimkey + darktable.control->vimkey_cnt, utf8, 1);
-        darktable.control->vimkey_cnt += char_width;
-        darktable.control->vimkey[darktable.control->vimkey_cnt] = 0;
-        dt_control_log("%s", darktable.control->vimkey);
-        g_list_free(autocomplete);
-        autocomplete = NULL;
-      }
-    }
-    else if(key == GDK_KEY_Up)
-    {
-      // TODO: step history up and copy to vimkey
-    }
-    else if(key == GDK_KEY_Down)
-    {
-      // TODO: step history down and copy to vimkey
-    }
-    return 1;
-  }
-  else if(key == ':' && darktable.control->key_accelerators_on)
-  {
-    darktable.control->vimkey[0] = ':';
-    darktable.control->vimkey[1] = 0;
-    darktable.control->vimkey_cnt = 1;
-    dt_control_log("%s", darktable.control->vimkey);
-    return 1;
-  }
-
-  /* check if key accelerators are enabled*/
-  if(darktable.control->key_accelerators_on != 1) return 0;
-
-  // dynamic accels
-  darktable.view_manager->current_view->dynamic_accel_current = dt_dynamic_accel_find_by_key(key, state);
-  if(darktable.view_manager->current_view->dynamic_accel_current)
-  {
-    gchar **vals = g_strsplit_set(darktable.view_manager->current_view->dynamic_accel_current->translated_path, "/", -1);
-    if(vals[0] && vals[1] && vals[2] && vals[3])
-    {
-      gchar *txt = dt_util_dstrcat(NULL, _("scroll to change <b>%s</b> of %s module"), vals[3], vals[2]);
-      dt_control_hinter_message(darktable.control, txt);
-      g_free(txt);
-    }
-    else
-      dt_control_hinter_message(darktable.control, "");
-    g_strfreev(vals);
-    return 1;
-  }
-
-  if(key == accels->global_sideborders.accel_key && state == accels->global_sideborders.accel_mods)
-  {
-    /* toggle panel viewstate */
-    dt_ui_toggle_panels_visibility(darktable.gui->ui);
-
-    /* trigger invalidation of centerview to reprocess pipe */
-    dt_dev_invalidate(darktable.develop);
-    gtk_widget_queue_draw(dt_ui_center(darktable.gui->ui));
-    return 1;
-  }
-  else if(key == accels->global_header.accel_key && state == accels->global_header.accel_mods)
-  {
-    char param[512];
-    const dt_view_t *cv = dt_view_manager_get_current_view(darktable.view_manager);
-    // in lighttable, we store panels states per layout
-    char lay[32] = "";
-    if(g_strcmp0(cv->module_name, "lighttable") == 0)
-    {
-      g_snprintf(lay, sizeof(lay), "%d/", dt_view_lighttable_get_layout(darktable.view_manager));
-    }
-
-    /* do nothing if in collapse panel state
-       TODO: reconsider adding this check to ui api */
-    g_snprintf(param, sizeof(param), "%s/ui/%spanel_collaps_state", cv->module_name, lay);
-    if(dt_conf_get_int(param)) return 0;
-
-    /* toggle the header visibility state */
-    g_snprintf(param, sizeof(param), "%s/ui/%sshow_header", cv->module_name, lay);
-    const gboolean header = !dt_conf_get_bool(param);
-    dt_conf_set_bool(param, header);
-
-    /* show/hide the actual header panel */
-    dt_ui_panel_show(darktable.gui->ui, DT_UI_PANEL_TOP, header, TRUE);
-    gtk_widget_queue_draw(dt_ui_center(darktable.gui->ui));
-    return 1;
-  }
-  // add an option to allow skip mouse events while editing masks
-  else if(key == accels->darkroom_skip_mouse_events.accel_key && state == accels->darkroom_skip_mouse_events.accel_mods)
-  {
-    darktable.develop->darkroom_skip_mouse_events = TRUE;
-    return 1;
-  }
-  // set focus to the search module text box
-  else if(key == accels->darkroom_search_modules_focus.accel_key
-          && state == accels->darkroom_search_modules_focus.accel_mods)
-  {
-    dt_dev_modulegroups_search_text_focus(darktable.develop);
-    return 1;
-  }
-  // show/hide the accels window
-  else if(key == accels->global_accels_window.accel_key && state == accels->global_accels_window.accel_mods)
-  {
-    dt_view_accels_show(darktable.view_manager);
-    return 1;
-  }
-  return 0;
-}
-
-int dt_control_key_pressed(guint key, guint state)
-{
-  const int handled = dt_view_manager_key_pressed(darktable.view_manager, key, state);
-  if(handled) gtk_widget_queue_draw(dt_ui_center(darktable.gui->ui));
-  return handled;
-}
-
-int dt_control_key_released(guint key, guint state)
-{
-  // this line is here to find the right key code on different platforms (mac).
-  // printf("key code pressed: %d\n", which);
-
-  const dt_control_accels_t *accels = &darktable.control->accels;
-
-  // be sure to reset dynamic accel
-  if(darktable.view_manager->current_view->dynamic_accel_current) dt_control_hinter_message(darktable.control, "");
-  darktable.view_manager->current_view->dynamic_accel_current = NULL;
-
-  if(key == accels->global_accels_window.accel_key && state == accels->global_accels_window.accel_mods)
-  {
-    dt_view_accels_hide(darktable.view_manager);
-  }
-
-  int handled = 0;
-  switch(key)
-  {
-    default:
-      // propagate to view modules.
-      handled = dt_view_manager_key_released(darktable.view_manager, key, state);
-      break;
-  }
-
-  if(handled) gtk_widget_queue_draw(dt_ui_center(darktable.gui->ui));
-  return handled;
 }
 
 void dt_control_hinter_message(const struct dt_control_t *s, const char *message)
 {
-  if(s->proxy.hinter.module) return s->proxy.hinter.set_message(s->proxy.hinter.module, message);
+  dt_hinter_set_message(darktable.gui->ui, message);
 }
 
 int32_t dt_control_get_mouse_over_id()
@@ -805,84 +680,35 @@ void dt_control_set_mouse_over_id(int32_t value)
   if(darktable.control->mouse_over_id != value)
   {
     darktable.control->mouse_over_id = value;
+
+    // If we reset mouse_over_id to -1, aka "none" signal,
+    // reset also the keyboard_over_id, in a "loose focus" way,
+    // to keep only the selection for common/act_on.h
+    if(value < 0) darktable.control->keyboard_over_id = value;
     dt_pthread_mutex_unlock(&(darktable.control->global_mutex));
-    dt_control_signal_raise(darktable.signals, DT_SIGNAL_MOUSE_OVER_IMAGE_CHANGE);
+    DT_DEBUG_CONTROL_SIGNAL_RAISE(darktable.signals, DT_SIGNAL_MOUSE_OVER_IMAGE_CHANGE);
   }
   else
     dt_pthread_mutex_unlock(&(darktable.control->global_mutex));
 }
 
-float dt_control_get_dev_zoom_x()
+int32_t dt_control_get_keyboard_over_id()
 {
   dt_pthread_mutex_lock(&(darktable.control->global_mutex));
-  const float result = darktable.control->dev_zoom_x;
+  const int32_t result = darktable.control->keyboard_over_id;
   dt_pthread_mutex_unlock(&(darktable.control->global_mutex));
   return result;
 }
-void dt_control_set_dev_zoom_x(float value)
+
+void dt_control_set_keyboard_over_id(int32_t value)
 {
   dt_pthread_mutex_lock(&(darktable.control->global_mutex));
-  darktable.control->dev_zoom_x = value;
+  darktable.control->keyboard_over_id = value;
   dt_pthread_mutex_unlock(&(darktable.control->global_mutex));
 }
 
-float dt_control_get_dev_zoom_y()
-{
-  dt_pthread_mutex_lock(&(darktable.control->global_mutex));
-  const float result = darktable.control->dev_zoom_y;
-  dt_pthread_mutex_unlock(&(darktable.control->global_mutex));
-  return result;
-}
-void dt_control_set_dev_zoom_y(float value)
-{
-  dt_pthread_mutex_lock(&(darktable.control->global_mutex));
-  darktable.control->dev_zoom_y = value;
-  dt_pthread_mutex_unlock(&(darktable.control->global_mutex));
-}
-
-float dt_control_get_dev_zoom_scale()
-{
-  dt_pthread_mutex_lock(&(darktable.control->global_mutex));
-  const float result = darktable.control->dev_zoom_scale;
-  dt_pthread_mutex_unlock(&(darktable.control->global_mutex));
-  return result;
-}
-void dt_control_set_dev_zoom_scale(float value)
-{
-  dt_pthread_mutex_lock(&(darktable.control->global_mutex));
-  darktable.control->dev_zoom_scale = value;
-  dt_pthread_mutex_unlock(&(darktable.control->global_mutex));
-}
-
-int dt_control_get_dev_closeup()
-{
-  dt_pthread_mutex_lock(&(darktable.control->global_mutex));
-  const int result = darktable.control->dev_closeup;
-  dt_pthread_mutex_unlock(&(darktable.control->global_mutex));
-  return result;
-}
-void dt_control_set_dev_closeup(int value)
-{
-  dt_pthread_mutex_lock(&(darktable.control->global_mutex));
-  darktable.control->dev_closeup = value;
-  dt_pthread_mutex_unlock(&(darktable.control->global_mutex));
-}
-
-dt_dev_zoom_t dt_control_get_dev_zoom()
-{
-  dt_pthread_mutex_lock(&(darktable.control->global_mutex));
-  const dt_dev_zoom_t result = darktable.control->dev_zoom;
-  dt_pthread_mutex_unlock(&(darktable.control->global_mutex));
-  return result;
-}
-void dt_control_set_dev_zoom(dt_dev_zoom_t value)
-{
-  dt_pthread_mutex_lock(&(darktable.control->global_mutex));
-  darktable.control->dev_zoom = value;
-  dt_pthread_mutex_unlock(&(darktable.control->global_mutex));
-}
-
-
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

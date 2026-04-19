@@ -1,18 +1,20 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2012 johannes hanika.
-    copyright (c) 2010--2012 tobias ellinghaus.
-
+    Copyright (C) 2016-2017 Peter Budai.
+    Copyright (C) 2020 Pascal Obry.
+    Copyright (C) 2021 Miloš Komarčević.
+    Copyright (C) 2022 Martin Bařinka.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -55,6 +57,7 @@ __RCSID("$NetBSD: strptime.c,v 1.36 2012/03/13 21:13:48 christos Exp $");
 #include "namespace.h"
 #include <sys/localedef.h>
 */
+#include "common/darktable.h"
 #include <ctype.h>
 #include <locale.h>
 #include <string.h>
@@ -110,7 +113,7 @@ char *strptime(const char *buf, const char *fmt, struct tm *tm)
 
   bp = (const u_char *)buf;
 
-  while(bp != NULL && (c = *fmt++) != '\0')
+  while(!IS_NULL_PTR(bp) && (c = *fmt++) != '\0')
   {
     /* Clear `alternate' modifier prior to new conversion. */
     alt_format = 0;
@@ -306,7 +309,7 @@ char *strptime(const char *buf, const char *fmt, struct tm *tm)
         }
 
         tm = localtime(&sse);
-        if(tm == NULL) bp = NULL;
+        if(IS_NULL_PTR(tm)) bp = NULL;
       }
         continue;
 
@@ -390,15 +393,15 @@ char *strptime(const char *buf, const char *fmt, struct tm *tm)
         }
         else
         {
-          ep = find_string(bp, &i, (const char *const *)tzname, NULL, 2);
-          if(ep != NULL)
+          ep = find_string(bp, &i, (const char *const *)_tzname, NULL, 2);
+          if(!IS_NULL_PTR(ep))
           {
             tm->tm_isdst = i;
 #ifdef TM_GMTOFF
-            tm->TM_GMTOFF = -(timezone);
+            tm->TM_GMTOFF = -(_timezone);
 #endif
 #ifdef TM_ZONE
-            tm->TM_ZONE = tzname[i];
+            tm->TM_ZONE = _tzname[i];
 #endif
           }
           bp = ep;
@@ -451,7 +454,7 @@ char *strptime(const char *buf, const char *fmt, struct tm *tm)
           default:
             --bp;
             ep = find_string(bp, &i, nast, NULL, 4);
-            if(ep != NULL)
+            if(!IS_NULL_PTR(ep))
             {
 #ifdef TM_GMTOFF
               tm->TM_GMTOFF = -5 - i;
@@ -463,7 +466,7 @@ char *strptime(const char *buf, const char *fmt, struct tm *tm)
               continue;
             }
             ep = find_string(bp, &i, nadt, NULL, 4);
-            if(ep != NULL)
+            if(!IS_NULL_PTR(ep))
             {
               tm->tm_isdst = 1;
 #ifdef TM_GMTOFF
@@ -585,7 +588,7 @@ static const u_char *find_string(const u_char *bp, int *tgt, const char *const *
   size_t len;
 
   /* check full name - then abbreviated ones */
-  for(; n1 != NULL; n1 = n2, n2 = NULL)
+  for(; !IS_NULL_PTR(n1); n1 = n2, n2 = NULL)
   {
     for(i = 0; i < c; i++, n1++)
     {
@@ -602,6 +605,9 @@ static const u_char *find_string(const u_char *bp, int *tgt, const char *const *
   return NULL;
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on
+

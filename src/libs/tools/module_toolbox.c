@@ -1,21 +1,30 @@
 /*
     This file is part of darktable,
-    copyright (c) 2011 Henrik Andersson.
-
+    Copyright (C) 2011 Henrik Andersson.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2012, 2014, 2016-2017 Tobias Ellinghaus.
+    Copyright (C) 2014-2016 Roman Lebedev.
+    Copyright (C) 2015 Jérémy Rosen.
+    Copyright (C) 2019, 2023, 2025 Aurélien PIERRE.
+    Copyright (C) 2020-2021 Pascal Obry.
+    Copyright (C) 2021 Ralf Brown.
+    Copyright (C) 2022 Martin Bařinka.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include "common/darktable.h"
 #include "control/signal.h"
 #include "dtgtk/button.h"
 #include "gui/gtk.h"
@@ -41,20 +50,20 @@ typedef struct dt_lib_module_toolbox_t
   GList * child_views;
 } dt_lib_module_toolbox_t;
 
-const char *name(dt_lib_module_t *self)
+const char *name(struct dt_lib_module_t *self)
 {
   return _("module toolbox");
 }
 
 const char **views(dt_lib_module_t *self)
 {
-  static const char *v[] = {"darkroom", "lighttable", "tethering", NULL};
+  static const char *v[] = {"darkroom", NULL};
   return v;
 }
 
 uint32_t container(dt_lib_module_t *self)
 {
-  return DT_UI_CONTAINER_PANEL_CENTER_BOTTOM_RIGHT;
+  return DT_UI_CONTAINER_PANEL_LEFT_BOTTOM;
 }
 
 int expandable(dt_lib_module_t *self)
@@ -85,36 +94,34 @@ void gui_init(dt_lib_module_t *self)
 void gui_cleanup(dt_lib_module_t *self)
 {
   dt_lib_module_toolbox_t *d = (dt_lib_module_toolbox_t *)self->data;
-  g_list_free_full(d->child_views,free);
-  g_free(self->data);
-  self->data = NULL;
+  g_list_free_full(d->child_views, dt_free_gpointer);
+  d->child_views = NULL;
+  dt_free(self->data);
 }
 
 void view_enter(struct dt_lib_module_t *self,struct dt_view_t *old_view,struct dt_view_t *new_view)
 {
   dt_lib_module_toolbox_t *d = (dt_lib_module_toolbox_t *)self->data;
-  GList *child_elt = d->child_views;
   dt_view_type_flags_t nv= new_view->view(new_view);
-  while(child_elt)
+  for(const GList *child_elt = d->child_views; child_elt; child_elt = g_list_next(child_elt))
   {
     child_data_t* child_data = (child_data_t*)child_elt->data;
     if(child_data->views & nv)
     {
-      gtk_widget_show_all(child_data->child);
+      gtk_widget_show_all(GTK_WIDGET(child_data->child));
     }
     else
     {
-      gtk_widget_hide(child_data->child);
+      gtk_widget_hide(GTK_WIDGET(child_data->child));
     }
-    child_elt = g_list_next(child_elt);
   }
 }
 
 static void _lib_module_toolbox_add(dt_lib_module_t *self, GtkWidget *widget, dt_view_type_flags_t views)
 {
   dt_lib_module_toolbox_t *d = (dt_lib_module_toolbox_t *)self->data;
-  gtk_box_pack_start(GTK_BOX(d->container), widget, TRUE, FALSE, 0);
-  gtk_widget_show_all(widget);
+  gtk_box_pack_start(GTK_BOX(d->container), GTK_WIDGET(widget), TRUE, FALSE, 0);
+  gtk_widget_show_all(GTK_WIDGET(widget));
 
   child_data_t *child_data = malloc(sizeof(child_data_t));
   child_data->child = widget;
@@ -122,6 +129,8 @@ static void _lib_module_toolbox_add(dt_lib_module_t *self, GtkWidget *widget, dt
   d->child_views = g_list_prepend(d->child_views,child_data);
 
 }
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

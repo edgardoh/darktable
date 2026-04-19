@@ -1,35 +1,84 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2010 johannes hanika.
-    copyright (c) 2019 edgardo hoszowski.
-
+    Copyright (C) 2010 Bruce Guenter.
+    Copyright (C) 2010-2012 Henrik Andersson.
+    Copyright (C) 2010-2014, 2016 johannes hanika.
+    Copyright (C) 2010-2012, 2019 Pascal de Bruijn.
+    Copyright (C) 2011 Antony Dovgal.
+    Copyright (C) 2011 Brian Teague.
+    Copyright (C) 2011 Jochen Schroeder.
+    Copyright (C) 2011 Robert Bieber.
+    Copyright (C) 2011-2016, 2018-2019 Tobias Ellinghaus.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2012-2016, 2019 Ulrich Pegelow.
+    Copyright (C) 2013 Dennis Gnad.
+    Copyright (C) 2013, 2018-2022 Pascal Obry.
+    Copyright (C) 2013-2016, 2019 Roman Lebedev.
+    Copyright (C) 2013 Simon Spannagel.
+    Copyright (C) 2013 Thomas Pryds.
+    Copyright (C) 2014, 2019 parafin.
+    Copyright (C) 2015 Pedro Côrte-Real.
+    Copyright (C) 2017-2018, 2020-2021 Dan Torop.
+    Copyright (C) 2017, 2019-2020 Heiko Bauke.
+    Copyright (C) 2018-2020, 2022-2026 Aurélien PIERRE.
+    Copyright (C) 2018-2019 Edgardo Hoszowski.
+    Copyright (C) 2018 Matthieu Moy.
+    Copyright (C) 2018 Maurizio Paglia.
+    Copyright (C) 2018 rawfiner.
+    Copyright (C) 2019 Andreas Schneider.
+    Copyright (C) 2019-2022 Diederik Ter Rahe.
+    Copyright (C) 2019 Diederik ter Rahe.
+    Copyright (C) 2019 emeikei.
+    Copyright (C) 2019 Jacques Le Clerc.
+    Copyright (C) 2020, 2022 Aldric Renaudin.
+    Copyright (C) 2020-2021 Chris Elston.
+    Copyright (C) 2020 Hubert Kowalski.
+    Copyright (C) 2020-2021 Marco.
+    Copyright (C) 2020 msdm.
+    Copyright (C) 2020-2021 Ralf Brown.
+    Copyright (C) 2021 lhietal.
+    Copyright (C) 2021 Marco Carrarini.
+    Copyright (C) 2021 Martin Straeten.
+    Copyright (C) 2022 Hanno Schwalm.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 Philipp Lutz.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
 #ifdef HAVE_CONFIG_H
+#include "common/darktable.h"
 #include "config.h"
 #endif
 
 #include "bauhaus/bauhaus.h"
+#include "common/iop_profile.h"
 #include "common/colorspaces_inline_conversions.h"
+#include "common/imagebuf.h"
+#include "common/math.h"
+#include "control/control.h"
 #include "develop/imageop.h"
+#include "develop/imageop_gui.h"
 #include "dtgtk/drawingarea.h"
+
 #include "gui/color_picker_proxy.h"
+#include "gui/draw.h"
 #include "gui/presets.h"
 #include "libs/colorpicker.h"
+#include "libs/lib.h"
 
-DT_MODULE_INTROSPECTION(4, dt_iop_colorzones_params_t)
+DT_MODULE_INTROSPECTION(5, dt_iop_colorzones_params_t)
 
 #define DT_IOP_COLORZONES_INSET DT_PIXEL_APPLY_DPI(5)
 #define DT_IOP_COLORZONES_CURVE_INFL .3f
@@ -43,23 +92,25 @@ DT_MODULE_INTROSPECTION(4, dt_iop_colorzones_params_t)
 
 #define DT_IOP_COLORZONES_MIN_X_DISTANCE 0.0025f
 
-typedef enum dt_iop_colorzones_modes_t {
-  DT_IOP_COLORZONES_MODE_OLD = 0,
-  DT_IOP_COLORZONES_MODE_NEW = 1
+typedef enum dt_iop_colorzones_modes_t
+{
+  DT_IOP_COLORZONES_MODE_SMOOTH = 0, // $DESCRIPTION: "smooth"
+  DT_IOP_COLORZONES_MODE_STRONG = 1  // $DESCRIPTION: "strong"
 } dt_iop_colorzones_modes_t;
 
-typedef enum dt_iop_colorzones_channel_t {
-  DT_IOP_COLORZONES_L = 0,
-  DT_IOP_COLORZONES_C = 1,
-  DT_IOP_COLORZONES_h = 2,
+typedef enum dt_iop_colorzones_splines_version_t
+{
+  DT_IOP_COLORZONES_SPLINES_V1 = 0,
+  DT_IOP_COLORZONES_SPLINES_V2 = 1
+} dt_iop_colorzones_splines_version_t;
+
+typedef enum dt_iop_colorzones_channel_t
+{
+  DT_IOP_COLORZONES_L = 0, // $DESCRIPTION: "lightness"
+  DT_IOP_COLORZONES_C = 1, // $DESCRIPTION: "saturation"
+  DT_IOP_COLORZONES_h = 2, // $DESCRIPTION: "hue"
   DT_IOP_COLORZONES_MAX_CHANNELS = 3
 } dt_iop_colorzones_channel_t;
-
-typedef enum dt_iop_colorzones_pickcolor_type_t {
-  DT_IOP_COLORZONES_PICK_NONE = 0,
-  DT_IOP_COLORZONES_PICK_COLORPICK = 1,
-  DT_IOP_COLORZONES_PICK_SET_VALUES = 2
-} dt_iop_colorzones_pickcolor_type_t;
 
 typedef struct dt_iop_colorzones_node_t
 {
@@ -69,13 +120,14 @@ typedef struct dt_iop_colorzones_node_t
 
 typedef struct dt_iop_colorzones_params_t
 {
-  int32_t channel;
-  dt_iop_colorzones_node_t curve[DT_IOP_COLORZONES_MAX_CHANNELS]
-                                [DT_IOP_COLORZONES_MAXNODES]; // three curves (L, C, h) with max number of nodes
-  int curve_num_nodes[DT_IOP_COLORZONES_MAX_CHANNELS];        // number of nodes per curve
-  int curve_type[DT_IOP_COLORZONES_MAX_CHANNELS];             // CUBIC_SPLINE, CATMULL_ROM, MONOTONE_HERMITE
-  float strength;
-  int mode;
+  dt_iop_colorzones_channel_t channel; // $DEFAULT: DT_IOP_COLORZONES_h $DESCRIPTION: "select by"
+  // three curves (L, C, h) with max number of nodes
+  dt_iop_colorzones_node_t curve[DT_IOP_COLORZONES_MAX_CHANNELS][DT_IOP_COLORZONES_MAXNODES];
+  int curve_num_nodes[DT_IOP_COLORZONES_MAX_CHANNELS]; // number of nodes per curve
+  int curve_type[DT_IOP_COLORZONES_MAX_CHANNELS];      // CUBIC_SPLINE, CATMULL_ROM, MONOTONE_HERMITE
+  float strength;  // $MIN: -200.0 $MAX: 200.0 $DEFAULT: 0.0 $DESCRIPTION: "mix"
+  dt_iop_colorzones_modes_t mode; // $MIN: 0 $MAX: 1 $DEFAULT: DT_IOP_COLORZONES_MODE_SMOOTH $DESCRIPTION: "process mode"
+  int splines_version;
 } dt_iop_colorzones_params_t;
 
 typedef struct dt_iop_colorzones_gui_data_t
@@ -100,12 +152,10 @@ typedef struct dt_iop_colorzones_gui_data_t
   GtkWidget *colorpicker;
   GtkWidget *colorpicker_set_values;
   GtkWidget *chk_edit_by_area;
-  int picker_set_upper_lower; // creates the curve flat, positive or negative
   dt_iop_colorzones_channel_t channel;
   float draw_ys[DT_IOP_COLORZONES_MAX_CHANNELS][DT_IOP_COLORZONES_RES];
   float draw_min_ys[DT_IOP_COLORZONES_RES];
   float draw_max_ys[DT_IOP_COLORZONES_RES];
-  dt_iop_color_picker_t color_picker;
   float zoom_factor;
   float offset_x, offset_y;
   int edit_by_area;
@@ -131,12 +181,21 @@ typedef struct dt_iop_colorzones_global_data_t
 
 const char *name()
 {
-  return _("color zones");
+  return _("color _zones");
+}
+
+const char **description(struct dt_iop_module_t *self)
+{
+  return dt_iop_set_description(self, _("selectively shift hues, saturation and brightness of pixels"),
+                                      _("creative"),
+                                      _("linear or non-linear, Lab, display-referred"),
+                                      _("non-linear, Lab"),
+                                      _("non-linear, Lab, display-referred"));
 }
 
 int flags()
 {
-  return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_ALLOW_TILING;
+  return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_ALLOW_TILING | IOP_FLAGS_DEPRECATED;
 }
 
 int default_group()
@@ -144,17 +203,17 @@ int default_group()
   return IOP_GROUP_COLOR;
 }
 
-int default_colorspace(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
+int default_colorspace(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece)
 {
-  return iop_cs_Lab;
+  return IOP_CS_LAB;
 }
 
-int legacy_params(dt_iop_module_t *self, const void *const old_params, const int old_version,
-                  void *new_params, const int new_version)
+int legacy_params(dt_iop_module_t *self, const void *const old_params, const int old_version, void *new_params,
+                  const int new_version)
 {
 #define DT_IOP_COLORZONES1_BANDS 6
 
-  if(old_version == 1 && new_version == 4)
+  if(old_version == 1 && new_version == 5)
   {
     typedef struct dt_iop_colorzones_params1_t
     {
@@ -179,9 +238,9 @@ int legacy_params(dt_iop_module_t *self, const void *const old_params, const int
       {
         //  first+1 and last-1 are set to just after and before the first and last point
         if(k == 0)
-          new->curve[i][k + 1].x = old->equalizer_x[i][k] + 0.001;
+          new->curve[i][k + 1].x = old->equalizer_x[i][k] + 0.001f;
         else if(k == 5)
-          new->curve[i][k + 1].x = old->equalizer_x[i][k] - 0.001;
+          new->curve[i][k + 1].x = old->equalizer_x[i][k] - 0.001f;
         else
           new->curve[i][k + 1].x = old->equalizer_x[i][k];
         new->curve[i][k + 1].y = old->equalizer_y[i][k];
@@ -198,11 +257,12 @@ int legacy_params(dt_iop_module_t *self, const void *const old_params, const int
       new->curve_num_nodes[c] = DT_IOP_COLORZONES_BANDS;
       new->curve_type[c] = CATMULL_ROM;
     }
-    new->strength = 0.0;
-    new->mode = DT_IOP_COLORZONES_MODE_OLD;
+    new->strength = 0.0f;
+    new->mode = DT_IOP_COLORZONES_MODE_SMOOTH;
+    new->splines_version = DT_IOP_COLORZONES_SPLINES_V1;
     return 0;
   }
-  if(old_version == 2 && new_version == 4)
+  if(old_version == 2 && new_version == 5)
   {
     typedef struct dt_iop_colorzones_params2_t
     {
@@ -225,11 +285,12 @@ int legacy_params(dt_iop_module_t *self, const void *const old_params, const int
       new->curve_num_nodes[c] = DT_IOP_COLORZONES_BANDS;
       new->curve_type[c] = CATMULL_ROM;
     }
-    new->strength = 0.0;
-    new->mode = DT_IOP_COLORZONES_MODE_OLD;
+    new->strength = 0.0f;
+    new->mode = DT_IOP_COLORZONES_MODE_SMOOTH;
+    new->splines_version = DT_IOP_COLORZONES_SPLINES_V1;
     return 0;
   }
-  if(old_version == 3 && new_version == 4)
+  if(old_version == 3 && new_version == 5)
   {
     typedef struct dt_iop_colorzones_params3_t
     {
@@ -255,11 +316,45 @@ int legacy_params(dt_iop_module_t *self, const void *const old_params, const int
       new->curve_num_nodes[c] = DT_IOP_COLORZONES_BANDS;
       new->curve_type[c] = CATMULL_ROM;
     }
-    new->strength = 0.0;
-    new->mode = DT_IOP_COLORZONES_MODE_OLD;
+    new->strength = old->strength;
+    new->mode = DT_IOP_COLORZONES_MODE_SMOOTH;
+    new->splines_version = DT_IOP_COLORZONES_SPLINES_V1;
     return 0;
   }
+  if(old_version == 4 && new_version == 5)
+  {
+    typedef struct dt_iop_colorzones_params4_t
+    {
+      int32_t channel;
+      dt_iop_colorzones_node_t curve[DT_IOP_COLORZONES_MAX_CHANNELS][DT_IOP_COLORZONES_MAXNODES];
+      int curve_num_nodes[DT_IOP_COLORZONES_MAX_CHANNELS];
+      int curve_type[DT_IOP_COLORZONES_MAX_CHANNELS];
+      float strength;
+      int mode;
+    } dt_iop_colorzones_params4_t;
 
+    const dt_iop_colorzones_params4_t *old = old_params;
+    dt_iop_colorzones_params_t *new = new_params;
+    new->channel = old->channel;
+
+    for(int i = 0; i < DT_IOP_COLORZONES_MAXNODES; i++)
+    {
+      for(int c = 0; c < DT_IOP_COLORZONES_MAX_CHANNELS; c++)
+      {
+        new->curve[c][i].x = old->curve[c][i].x;
+        new->curve[c][i].y = old->curve[c][i].y;
+      }
+    }
+    for(int c = 0; c < DT_IOP_COLORZONES_MAX_CHANNELS; c++)
+    {
+      new->curve_num_nodes[c] = old->curve_num_nodes[c];
+      new->curve_type[c] = old->curve_type[c];
+    }
+    new->strength = old->strength;
+    new->mode = old->mode;
+    new->splines_version = DT_IOP_COLORZONES_SPLINES_V1;
+    return 0;
+  }
 #undef DT_IOP_COLORZONES1_BANDS
 
   return 1;
@@ -287,7 +382,7 @@ static void dt_iop_colorzones_get_params(dt_iop_colorzones_params_t *p, dt_iop_c
 
   const float rad = radius / c->zoom_factor;
 
-  if(p->channel == DT_IOP_COLORZONES_h)
+  if(p->channel == DT_IOP_COLORZONES_h && p->splines_version == DT_IOP_COLORZONES_SPLINES_V1)
   {
     // periodic boundary
     for(int k = 1; k < bands - 1; k++)
@@ -312,138 +407,82 @@ static void dt_iop_colorzones_get_params(dt_iop_colorzones_params_t *p, dt_iop_c
   }
 }
 
-static float lookup(const float *lut, const float i)
+static inline __attribute__((always_inline)) float lookup(const float *lut, const float i)
 {
   const int bin0 = MIN(0xffff, MAX(0, (int)(DT_IOP_COLORZONES_LUT_RES * i)));
   const int bin1 = MIN(0xffff, MAX(0, (int)(DT_IOP_COLORZONES_LUT_RES * i) + 1));
   const float f = DT_IOP_COLORZONES_LUT_RES * i - bin0;
-  return lut[bin1] * f + lut[bin0] * (1. - f);
+  return lut[bin1] * f + lut[bin0] * (1.f - f);
 }
 
-static float strength(float value, float strength)
+static inline float strength(float value, float strength)
 {
-  return value + (value - 0.5) * (strength / 100.0);
+  return value + (value - 0.5f) * (strength / 100.0f);
 }
 
-void process_v3(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const i, void *const o,
-                const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_colorzones_data_t *d = (dt_iop_colorzones_data_t *)(piece->data);
-  const int ch = piece->colors;
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(ch, i, o, roi_out) \
-  shared(d) \
-  schedule(static)
-#endif
-  for(size_t k = 0; k < (size_t)roi_out->width * roi_out->height; k++)
-  {
-    float *in = (float *)i + ch * k;
-    float *out = (float *)o + ch * k;
-    const float a = in[1], b = in[2];
-    const float h = fmodf(atan2f(b, a) + 2.0 * M_PI, 2.0 * M_PI) / (2.0 * M_PI);
-    const float C = sqrtf(b * b + a * a);
-    float select = 0.0f;
-    float blend = 0.0f;
-    switch(d->channel)
-    {
-      case DT_IOP_COLORZONES_L:
-        select = fminf(1.0, in[0] / 100.0);
-        break;
-      case DT_IOP_COLORZONES_C:
-        select = fminf(1.0, C / 128.0);
-        break;
-      default:
-      case DT_IOP_COLORZONES_h:
-        select = h;
-        blend = powf(1.0f - C / 128.0f, 2.0f);
-        break;
-    }
-    const float Lm = (blend * .5f + (1.0f - blend) * lookup(d->lut[0], select)) - .5f;
-    const float hm = (blend * .5f + (1.0f - blend) * lookup(d->lut[2], select)) - .5f;
-    blend *= blend; // saturation isn't as prone to artifacts:
-    // const float Cm = 2.0 * (blend*.5f + (1.0f-blend)*lookup(d->lut[1], select));
-    const float Cm = 2.0 * lookup(d->lut[1], select);
-    const float L = in[0] * powf(2.0f, 4.0f * Lm);
-    out[0] = L;
-    out[1] = cosf(2.0 * M_PI * (h + hm)) * Cm * C;
-    out[2] = sinf(2.0 * M_PI * (h + hm)) * Cm * C;
-    out[3] = in[3];
-  }
-}
-
-void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
-             void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+__DT_CLONE_TARGETS__
+void process_display(struct dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece,
+                     const void *const ivoid, void *const ovoid, const dt_iop_roi_t *const roi_in,
+                     const dt_iop_roi_t *const roi_out)
 {
   dt_iop_colorzones_data_t *d = (dt_iop_colorzones_data_t *)(piece->data);
   dt_iop_colorzones_gui_data_t *g = (dt_iop_colorzones_gui_data_t *)self->gui_data;
 
-  const int ch = piece->colors;
+  const int ch = piece->dsc_in.channels;
   const float normalize_C = 1.f / (128.0f * sqrtf(2.f));
 
-  // display selection if requested
-  if(piece->pipe->type == DT_DEV_PIXELPIPE_FULL && g && g->display_mask && self->dev->gui_attached
-     && (self == self->dev->gui_module) && (piece->pipe == self->dev->pipe))
-  {
-    const dt_iop_colorzones_channel_t display_channel = g->channel;
+  const dt_iop_colorzones_channel_t display_channel = g->channel;
 
-    memcpy(ovoid, ivoid, roi_out->width * roi_out->height * ch * sizeof(float));
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) schedule(static)                                                           \
-    dt_omp_firstprivate(normalize_C, ch, ivoid, ovoid, roi_out, display_channel) shared(d)
-#endif
-    for(size_t k = 0; k < (size_t)roi_out->width * roi_out->height; k++)
-    {
-      float *in = (float *)ivoid + ch * k;
-      float *out = (float *)ovoid + ch * k;
-
-      float LCh[3];
-
-      dt_Lab_2_LCH(in, LCh);
-
-      float select = 0.0f;
-      switch(d->channel)
-      {
-        case DT_IOP_COLORZONES_L:
-          select = LCh[0] * 0.01f;
-          break;
-        case DT_IOP_COLORZONES_C:
-          select = LCh[1] * normalize_C;
-          break;
-        case DT_IOP_COLORZONES_h:
-        default:
-          select = LCh[2];
-          break;
-      }
-      select = CLAMP(select, 0.f, 1.f);
-
-      out[3] = fabs(lookup(d->lut[display_channel], select) - .5f) * 4.f;
-      out[3] = CLAMP(out[3], 0.f, 1.f);
-    }
-
-    piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_MASK;
-    piece->pipe->bypass_blendif = 1;
-
-    return;
-  }
-
-  if(d->mode == DT_IOP_COLORZONES_MODE_OLD)
-  {
-    process_v3(self, piece, ivoid, ovoid, roi_in, roi_out);
-    return;
-  }
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) dt_omp_firstprivate(normalize_C, ch, ivoid, ovoid, roi_out) shared(d)      \
-    schedule(static)
-#endif
+  dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, ch);
+  __OMP_PARALLEL_FOR__()
   for(size_t k = 0; k < (size_t)roi_out->width * roi_out->height; k++)
   {
     float *in = (float *)ivoid + ch * k;
     float *out = (float *)ovoid + ch * k;
 
-    float LCh[3];
+    dt_aligned_pixel_t LCh;
+
+    dt_Lab_2_LCH(in, LCh);
+
+    float select = 0.0f;
+    switch(d->channel)
+    {
+      case DT_IOP_COLORZONES_L:
+        select = LCh[0] * 0.01f;
+        break;
+      case DT_IOP_COLORZONES_C:
+        select = LCh[1] * normalize_C;
+        break;
+      case DT_IOP_COLORZONES_h:
+      default:
+        select = LCh[2];
+        break;
+    }
+    select = CLAMP(select, 0.f, 1.f);
+
+    out[3] = fabsf(lookup(d->lut[display_channel], select) - .5f) * 4.f;
+    out[3] = CLAMP(out[3], 0.f, 1.f);
+  }
+
+  pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_MASK;
+  pipe->bypass_blendif = 1;
+}
+
+__DT_CLONE_TARGETS__
+void process_v1(struct dt_iop_module_t *self, const dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
+                void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+{
+  dt_iop_colorzones_data_t *d = (dt_iop_colorzones_data_t *)(piece->data);
+
+  const int ch = piece->dsc_in.channels;
+  const float normalize_C = 1.f / (128.0f * sqrtf(2.f));
+  __OMP_PARALLEL_FOR__()
+  for(size_t k = 0; k < (size_t)roi_out->width * roi_out->height; k++)
+  {
+    float *in = (float *)ivoid + ch * k;
+    float *out = (float *)ovoid + ch * k;
+
+    dt_aligned_pixel_t LCh;
 
     dt_Lab_2_LCH(in, LCh);
 
@@ -473,35 +512,97 @@ void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const 
   }
 }
 
-#ifdef HAVE_OPENCL
-int process_cl(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+__DT_CLONE_TARGETS__
+void process_v3(struct dt_iop_module_t *self, const dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
+                void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
 {
+  dt_iop_colorzones_data_t *d = (dt_iop_colorzones_data_t *)(piece->data);
+  const int ch = piece->dsc_in.channels;
+  __OMP_PARALLEL_FOR__()
+  for(size_t k = 0; k < (size_t)roi_out->width * roi_out->height; k++)
+  {
+    float *in = (float *)ivoid + ch * k;
+    float *out = (float *)ovoid + ch * k;
+    const float a = in[1], b = in[2];
+    const float h = fmodf(atan2f(b, a) + 2.0f * DT_M_PI_F, 2.0f * DT_M_PI_F) / (2.0f * DT_M_PI_F);
+    const float C = sqrtf(b * b + a * a);
+    float select = 0.0f;
+    float blend = 0.0f;
+    switch(d->channel)
+    {
+      case DT_IOP_COLORZONES_L:
+        select = fminf(1.0f, in[0] / 100.0f);
+        break;
+      case DT_IOP_COLORZONES_C:
+        select = fminf(1.0f, C / 128.0f);
+        break;
+      default:
+      case DT_IOP_COLORZONES_h:
+        select = h;
+        blend = powf(1.0f - C / 128.0f, 2.0f);
+        break;
+    }
+    const float Lm = (blend * .5f + (1.0f - blend) * lookup(d->lut[0], select)) - .5f;
+    const float hm = (blend * .5f + (1.0f - blend) * lookup(d->lut[2], select)) - .5f;
+    blend *= blend; // saturation isn't as prone to artifacts:
+    // const float Cm = 2.0 * (blend*.5f + (1.0f-blend)*lookup(d->lut[1], select));
+    const float Cm = 2.0f * lookup(d->lut[1], select);
+    const float L = in[0] * powf(2.0f, 4.0f * Lm);
+    out[0] = L;
+    out[1] = cosf(2.0f * DT_M_PI_F * (h + hm)) * Cm * C;
+    out[2] = sinf(2.0f * DT_M_PI_F * (h + hm)) * Cm * C;
+    out[3] = in[3];
+  }
+}
+
+int process(struct dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
+             void *const ovoid)
+{
+  const dt_iop_roi_t *const roi_in = &piece->roi_in;
+  const dt_iop_roi_t *const roi_out = &piece->roi_out;
+  dt_iop_colorzones_data_t *d = (dt_iop_colorzones_data_t *)(piece->data);
+  dt_iop_colorzones_gui_data_t *g = (dt_iop_colorzones_gui_data_t *)self->gui_data;
+
+  // display selection if requested
+  if(pipe->type == DT_DEV_PIXELPIPE_FULL && !IS_NULL_PTR(g) && g->display_mask && self->dev->gui_attached
+     && (self == self->dev->gui_module) && (pipe == self->dev->pipe))
+    process_display(self, (dt_dev_pixelpipe_t *)pipe, piece, ivoid, ovoid, roi_in, roi_out);
+  else if(d->mode == DT_IOP_COLORZONES_MODE_SMOOTH)
+    process_v3(self, piece, ivoid, ovoid, roi_in, roi_out);
+  else
+    process_v1(self, piece, ivoid, ovoid, roi_in, roi_out);
+  return 0;
+}
+
+#ifdef HAVE_OPENCL
+int process_cl(struct dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out)
+{
+  const dt_iop_roi_t *const roi_in = &piece->roi_in;
   dt_iop_colorzones_data_t *d = (dt_iop_colorzones_data_t *)piece->data;
   dt_iop_colorzones_global_data_t *gd = (dt_iop_colorzones_global_data_t *)self->global_data;
   cl_mem dev_L, dev_a, dev_b = NULL;
   cl_int err = -999;
 
-  const int devid = piece->pipe->devid;
+  const int devid = pipe->devid;
   const int width = roi_in->width;
   const int height = roi_in->height;
   const int kernel_colorzones
-      = (d->mode == DT_IOP_COLORZONES_MODE_OLD) ? gd->kernel_colorzones_v3 : gd->kernel_colorzones;
+      = (d->mode == DT_IOP_COLORZONES_MODE_SMOOTH) ? gd->kernel_colorzones_v3 : gd->kernel_colorzones;
 
-  size_t sizes[] = { ROUNDUPWD(width), ROUNDUPHT(height), 1 };
+  size_t sizes[] = { ROUNDUPDWD(width, devid), ROUNDUPDHT(height, devid), 1 };
   dev_L = dt_opencl_copy_host_to_device(devid, d->lut[0], 256, 256, sizeof(float));
   dev_a = dt_opencl_copy_host_to_device(devid, d->lut[1], 256, 256, sizeof(float));
   dev_b = dt_opencl_copy_host_to_device(devid, d->lut[2], 256, 256, sizeof(float));
-  if(dev_L == NULL || dev_a == NULL || dev_b == NULL) goto error;
+  if(IS_NULL_PTR(dev_L) || IS_NULL_PTR(dev_a) || IS_NULL_PTR(dev_b)) goto error;
 
-  dt_opencl_set_kernel_arg(devid, kernel_colorzones, 0, sizeof(cl_mem), (void *)&dev_in);
-  dt_opencl_set_kernel_arg(devid, kernel_colorzones, 1, sizeof(cl_mem), (void *)&dev_out);
-  dt_opencl_set_kernel_arg(devid, kernel_colorzones, 2, sizeof(int), (void *)&width);
-  dt_opencl_set_kernel_arg(devid, kernel_colorzones, 3, sizeof(int), (void *)&height);
-  dt_opencl_set_kernel_arg(devid, kernel_colorzones, 4, sizeof(int), (void *)&d->channel);
-  dt_opencl_set_kernel_arg(devid, kernel_colorzones, 5, sizeof(cl_mem), (void *)&dev_L);
-  dt_opencl_set_kernel_arg(devid, kernel_colorzones, 6, sizeof(cl_mem), (void *)&dev_a);
-  dt_opencl_set_kernel_arg(devid, kernel_colorzones, 7, sizeof(cl_mem), (void *)&dev_b);
+  dt_opencl_set_kernel_arg(devid, kernel_colorzones, 0, sizeof(cl_mem), &dev_in);
+  dt_opencl_set_kernel_arg(devid, kernel_colorzones, 1, sizeof(cl_mem), &dev_out);
+  dt_opencl_set_kernel_arg(devid, kernel_colorzones, 2, sizeof(int), &width);
+  dt_opencl_set_kernel_arg(devid, kernel_colorzones, 3, sizeof(int), &height);
+  dt_opencl_set_kernel_arg(devid, kernel_colorzones, 4, sizeof(int), &d->channel);
+  dt_opencl_set_kernel_arg(devid, kernel_colorzones, 5, sizeof(cl_mem), &dev_L);
+  dt_opencl_set_kernel_arg(devid, kernel_colorzones, 6, sizeof(cl_mem), &dev_a);
+  dt_opencl_set_kernel_arg(devid, kernel_colorzones, 7, sizeof(cl_mem), &dev_b);
   err = dt_opencl_enqueue_kernel_2d(devid, kernel_colorzones, sizes);
 
   if(err != CL_SUCCESS) goto error;
@@ -522,57 +623,60 @@ error:
 void init_presets(dt_iop_module_so_t *self)
 {
   dt_iop_colorzones_params_t p = { 0 };
-  const int version = 4;
+  const int version = 5;
 
-  p.strength = 0.0;
-  p.mode = DT_IOP_COLORZONES_MODE_OLD;
+  p.strength = 0.f;
+  p.mode = DT_IOP_COLORZONES_MODE_SMOOTH;
+  p.splines_version = DT_IOP_COLORZONES_SPLINES_V2;
 
-  DT_DEBUG_SQLITE3_EXEC(dt_database_get(darktable.db), "BEGIN", NULL, NULL, NULL);
+  dt_database_start_transaction(darktable.db);
 
   // red black white
   p.channel = DT_IOP_COLORZONES_h;
-  for(int k = 0; k < DT_IOP_COLORZONES_BANDS; k++)
+  for(int k = 0; k < DT_IOP_COLORZONES_BANDS - 1; k++)
   {
     p.curve[DT_IOP_COLORZONES_L][k].y = .5f;
     p.curve[DT_IOP_COLORZONES_C][k].y = .0f;
     p.curve[DT_IOP_COLORZONES_h][k].y = .5f;
-    p.curve[DT_IOP_COLORZONES_L][k].x = k / (DT_IOP_COLORZONES_BANDS - 1.);
-    p.curve[DT_IOP_COLORZONES_C][k].x = k / (DT_IOP_COLORZONES_BANDS - 1.);
-    p.curve[DT_IOP_COLORZONES_h][k].x = k / (DT_IOP_COLORZONES_BANDS - 1.);
+    p.curve[DT_IOP_COLORZONES_L][k].x = k / (DT_IOP_COLORZONES_BANDS - 1.f);
+    p.curve[DT_IOP_COLORZONES_C][k].x = k / (DT_IOP_COLORZONES_BANDS - 1.f);
+    p.curve[DT_IOP_COLORZONES_h][k].x = k / (DT_IOP_COLORZONES_BANDS - 1.f);
   }
-  p.curve[DT_IOP_COLORZONES_C][0].y = p.curve[DT_IOP_COLORZONES_C][DT_IOP_COLORZONES_BANDS - 1].y = 0.65;
-  p.curve[DT_IOP_COLORZONES_C][1].x = 3. / 16.;
-  p.curve[DT_IOP_COLORZONES_C][3].x = 0.50;
-  p.curve[DT_IOP_COLORZONES_C][4].x = 0.51;
-  p.curve[DT_IOP_COLORZONES_C][6].x = 15. / 16.;
+  p.curve[DT_IOP_COLORZONES_C][0].y = p.curve[DT_IOP_COLORZONES_C][DT_IOP_COLORZONES_BANDS - 1].y = 0.65f;
+  p.curve[DT_IOP_COLORZONES_C][1].x = 3.f / 16.f;
+  p.curve[DT_IOP_COLORZONES_C][3].x = 0.50f;
+  p.curve[DT_IOP_COLORZONES_C][4].x = 0.51f;
+  p.curve[DT_IOP_COLORZONES_C][6].x = 15.f / 16.f;
   for(int c = 0; c < 3; c++)
   {
-    p.curve_num_nodes[c] = DT_IOP_COLORZONES_BANDS;
+    p.curve_num_nodes[c] = DT_IOP_COLORZONES_BANDS - 1;
     p.curve_type[c] = CATMULL_ROM;
   }
-  dt_gui_presets_add_generic(_("red black white"), self->op, version, &p, sizeof(p), 1);
+  dt_gui_presets_add_generic(_("red black white"), self->op,
+                             version, &p, sizeof(p), 1, DEVELOP_BLEND_CS_RGB_DISPLAY);
 
   // black white and skin tones
   p.channel = DT_IOP_COLORZONES_h;
-  for(int k = 0; k < DT_IOP_COLORZONES_BANDS; k++)
+  for(int k = 0; k < DT_IOP_COLORZONES_BANDS - 1; k++)
   {
     p.curve[DT_IOP_COLORZONES_L][k].y = .5f;
     p.curve[DT_IOP_COLORZONES_C][k].y = .0f;
     p.curve[DT_IOP_COLORZONES_h][k].y = .5f;
-    p.curve[DT_IOP_COLORZONES_L][k].x = k / (DT_IOP_COLORZONES_BANDS - 1.);
-    p.curve[DT_IOP_COLORZONES_C][k].x = k / (DT_IOP_COLORZONES_BANDS - 1.);
-    p.curve[DT_IOP_COLORZONES_h][k].x = k / (DT_IOP_COLORZONES_BANDS - 1.);
+    p.curve[DT_IOP_COLORZONES_L][k].x = k / (DT_IOP_COLORZONES_BANDS - 1.f);
+    p.curve[DT_IOP_COLORZONES_C][k].x = k / (DT_IOP_COLORZONES_BANDS - 1.f);
+    p.curve[DT_IOP_COLORZONES_h][k].x = k / (DT_IOP_COLORZONES_BANDS - 1.f);
   }
-  p.curve[DT_IOP_COLORZONES_C][0].y = p.curve[DT_IOP_COLORZONES_C][DT_IOP_COLORZONES_BANDS - 1].y = 0.5;
+  p.curve[DT_IOP_COLORZONES_C][0].y = 0.5f;
   p.curve[DT_IOP_COLORZONES_C][2].x = 0.25f;
   p.curve[DT_IOP_COLORZONES_C][1].x = 0.16f;
   p.curve[DT_IOP_COLORZONES_C][1].y = 0.3f;
   for(int c = 0; c < 3; c++)
   {
-    p.curve_num_nodes[c] = DT_IOP_COLORZONES_BANDS;
+    p.curve_num_nodes[c] = DT_IOP_COLORZONES_BANDS - 1;
     p.curve_type[c] = CATMULL_ROM;
   }
-  dt_gui_presets_add_generic(_("black white and skin tones"), self->op, version, &p, sizeof(p), 1);
+  dt_gui_presets_add_generic(_("black white and skin tones"), self->op,
+                             version, &p, sizeof(p), 1, DEVELOP_BLEND_CS_RGB_DISPLAY);
 
   // polarizing filter
   p.channel = DT_IOP_COLORZONES_C;
@@ -581,74 +685,95 @@ void init_presets(dt_iop_module_so_t *self)
     p.curve[DT_IOP_COLORZONES_L][k].y = .5f;
     p.curve[DT_IOP_COLORZONES_C][k].y = .5f;
     p.curve[DT_IOP_COLORZONES_h][k].y = .5f;
-    p.curve[DT_IOP_COLORZONES_L][k].x = k / (DT_IOP_COLORZONES_BANDS - 1.);
-    p.curve[DT_IOP_COLORZONES_C][k].x = k / (DT_IOP_COLORZONES_BANDS - 1.);
-    p.curve[DT_IOP_COLORZONES_h][k].x = k / (DT_IOP_COLORZONES_BANDS - 1.);
+    p.curve[DT_IOP_COLORZONES_L][k].x = k / (DT_IOP_COLORZONES_BANDS - 1.f);
+    p.curve[DT_IOP_COLORZONES_C][k].x = k / (DT_IOP_COLORZONES_BANDS - 1.f);
+    p.curve[DT_IOP_COLORZONES_h][k].x = k / (DT_IOP_COLORZONES_BANDS - 1.f);
   }
   for(int k = 3; k < DT_IOP_COLORZONES_BANDS; k++)
-    p.curve[DT_IOP_COLORZONES_C][k].y += (k - 2.5) / (DT_IOP_COLORZONES_BANDS - 2.0) * 0.25;
+    p.curve[DT_IOP_COLORZONES_C][k].y += (k - 2.5f) / (DT_IOP_COLORZONES_BANDS - 2.0f) * 0.25f;
   for(int k = 4; k < DT_IOP_COLORZONES_BANDS; k++)
-    p.curve[DT_IOP_COLORZONES_L][k].y -= (k - 3.5) / (DT_IOP_COLORZONES_BANDS - 3.0) * 0.35;
+    p.curve[DT_IOP_COLORZONES_L][k].y -= (k - 3.5f) / (DT_IOP_COLORZONES_BANDS - 3.0f) * 0.35f;
   for(int c = 0; c < 3; c++)
   {
     p.curve_num_nodes[c] = DT_IOP_COLORZONES_BANDS;
     p.curve_type[c] = CATMULL_ROM;
   }
-  dt_gui_presets_add_generic(_("polarizing filter"), self->op, version, &p, sizeof(p), 1);
+  dt_gui_presets_add_generic(_("polarizing filter"), self->op,
+                             version, &p, sizeof(p), 1, DEVELOP_BLEND_CS_RGB_DISPLAY);
 
   // natural skin tone
   p.channel = DT_IOP_COLORZONES_h;
-  for(int k = 0; k < DT_IOP_COLORZONES_BANDS; k++)
+  for(int k = 0; k < DT_IOP_COLORZONES_BANDS - 1; k++)
   {
     p.curve[DT_IOP_COLORZONES_L][k].y = .5f;
     p.curve[DT_IOP_COLORZONES_C][k].y = .5f;
     p.curve[DT_IOP_COLORZONES_h][k].y = .5f;
-    p.curve[DT_IOP_COLORZONES_L][k].x = k / (DT_IOP_COLORZONES_BANDS - 1.);
-    p.curve[DT_IOP_COLORZONES_C][k].x = k / (DT_IOP_COLORZONES_BANDS - 1.);
-    p.curve[DT_IOP_COLORZONES_h][k].x = k / (DT_IOP_COLORZONES_BANDS - 1.);
+    p.curve[DT_IOP_COLORZONES_L][k].x = k / (DT_IOP_COLORZONES_BANDS - 1.f);
+    p.curve[DT_IOP_COLORZONES_C][k].x = k / (DT_IOP_COLORZONES_BANDS - 1.f);
+    p.curve[DT_IOP_COLORZONES_h][k].x = k / (DT_IOP_COLORZONES_BANDS - 1.f);
   }
   p.curve[DT_IOP_COLORZONES_C][1].y = .45f;
   p.curve[DT_IOP_COLORZONES_h][1].y = .55f;
   for(int c = 0; c < 3; c++)
   {
-    p.curve_num_nodes[c] = DT_IOP_COLORZONES_BANDS;
+    p.curve_num_nodes[c] = DT_IOP_COLORZONES_BANDS - 1;
     p.curve_type[c] = CATMULL_ROM;
   }
-  dt_gui_presets_add_generic(_("natural skin tones"), self->op, version, &p, sizeof(p), 1);
+  dt_gui_presets_add_generic(_("natural skin tones"), self->op,
+                             version, &p, sizeof(p), 1, DEVELOP_BLEND_CS_RGB_DISPLAY);
 
   // black and white film
   p.channel = DT_IOP_COLORZONES_h;
-  for(int k = 0; k < DT_IOP_COLORZONES_BANDS; k++)
+  for(int k = 0; k < DT_IOP_COLORZONES_BANDS - 1; k++)
   {
     p.curve[DT_IOP_COLORZONES_C][k].y = .0f;
     p.curve[DT_IOP_COLORZONES_h][k].y = .5f;
-    p.curve[DT_IOP_COLORZONES_C][k].x = k / (DT_IOP_COLORZONES_BANDS - 1.);
-    p.curve[DT_IOP_COLORZONES_h][k].x = k / (DT_IOP_COLORZONES_BANDS - 1.);
+    p.curve[DT_IOP_COLORZONES_C][k].x = k / (DT_IOP_COLORZONES_BANDS - 1.f);
+    p.curve[DT_IOP_COLORZONES_h][k].x = k / (DT_IOP_COLORZONES_BANDS - 1.f);
   }
-  p.curve[DT_IOP_COLORZONES_L][0].x = 0.000000;
-  p.curve[DT_IOP_COLORZONES_L][0].y = 0.613040;
-  p.curve[DT_IOP_COLORZONES_L][1].x = 0.010000;
-  p.curve[DT_IOP_COLORZONES_L][1].y = 0.613040;
-  p.curve[DT_IOP_COLORZONES_L][2].x = 0.245283;
-  p.curve[DT_IOP_COLORZONES_L][2].y = 0.447962;
-  p.curve[DT_IOP_COLORZONES_L][3].x = 0.498113;
-  p.curve[DT_IOP_COLORZONES_L][3].y = 0.529201;
-  p.curve[DT_IOP_COLORZONES_L][4].x = 0.641509;
-  p.curve[DT_IOP_COLORZONES_L][4].y = 0.664967;
-  p.curve[DT_IOP_COLORZONES_L][5].x = 0.879245;
-  p.curve[DT_IOP_COLORZONES_L][5].y = 0.777294;
-  p.curve[DT_IOP_COLORZONES_L][6].x = 0.990000;
-  p.curve[DT_IOP_COLORZONES_L][6].y = 0.613040;
-  p.curve[DT_IOP_COLORZONES_L][7].x = 1.000000;
-  p.curve[DT_IOP_COLORZONES_L][7].y = 0.613040;
+  p.curve[DT_IOP_COLORZONES_L][0].x = 0.000000f;
+  p.curve[DT_IOP_COLORZONES_L][0].y = 0.613040f;
+  p.curve[DT_IOP_COLORZONES_L][1].x = 0.010000f;
+  p.curve[DT_IOP_COLORZONES_L][1].y = 0.613040f;
+  p.curve[DT_IOP_COLORZONES_L][2].x = 0.245283f;
+  p.curve[DT_IOP_COLORZONES_L][2].y = 0.447962f;
+  p.curve[DT_IOP_COLORZONES_L][3].x = 0.498113f;
+  p.curve[DT_IOP_COLORZONES_L][3].y = 0.529201f;
+  p.curve[DT_IOP_COLORZONES_L][4].x = 0.641509f;
+  p.curve[DT_IOP_COLORZONES_L][4].y = 0.664967f;
+  p.curve[DT_IOP_COLORZONES_L][5].x = 0.879245f;
+  p.curve[DT_IOP_COLORZONES_L][5].y = 0.777294f;
+  p.curve[DT_IOP_COLORZONES_L][6].x = 0.990000f;
+  p.curve[DT_IOP_COLORZONES_L][6].y = 0.613040f;
   for(int c = 0; c < 3; c++)
   {
-    p.curve_num_nodes[c] = DT_IOP_COLORZONES_BANDS;
+    p.curve_num_nodes[c] = DT_IOP_COLORZONES_BANDS - 1;
     p.curve_type[c] = CATMULL_ROM;
   }
-  dt_gui_presets_add_generic(_("black & white film"), self->op, version, &p, sizeof(p), 1);
+  dt_gui_presets_add_generic(_("black & white film"), self->op,
+                             version, &p, sizeof(p), 1, DEVELOP_BLEND_CS_RGB_DISPLAY);
 
-  DT_DEBUG_SQLITE3_EXEC(dt_database_get(darktable.db), "COMMIT", NULL, NULL, NULL);
+  // neutral preset with just a set of nodes uniformly distributed along the hue axis
+  const int colorzones_bands_hsl = 8;
+  p.channel = DT_IOP_COLORZONES_h;
+  for(int k = 0; k < colorzones_bands_hsl; k++)
+  {
+    p.curve[DT_IOP_COLORZONES_L][k].x = (float)k / colorzones_bands_hsl;
+    p.curve[DT_IOP_COLORZONES_L][k].y = 0.5f;
+    p.curve[DT_IOP_COLORZONES_C][k].x = (float)k / colorzones_bands_hsl;
+    p.curve[DT_IOP_COLORZONES_C][k].y = 0.5f;
+    p.curve[DT_IOP_COLORZONES_h][k].x = (float)k / colorzones_bands_hsl;
+    p.curve[DT_IOP_COLORZONES_h][k].y = 0.5f;
+  }
+  for(int c = 0; c < 3; c++)
+  {
+    p.curve_num_nodes[c] = colorzones_bands_hsl;
+    p.curve_type[c] = MONOTONE_HERMITE;
+  }
+  dt_gui_presets_add_generic(_("HSL base setting"), self->op,
+                             version, &p, sizeof(p), 1, DEVELOP_BLEND_CS_RGB_DISPLAY);
+
+  dt_database_release_transaction(darktable.db);
 }
 
 static void _reset_display_selection(dt_iop_module_t *self)
@@ -659,16 +784,41 @@ static void _reset_display_selection(dt_iop_module_t *self)
     if(c->display_mask)
     {
       c->display_mask = FALSE;
-      dt_dev_reprocess_center(self->dev);
+      dt_dev_pixelpipe_update_history_main(self->dev);
     }
     if(gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(c->bt_showmask)))
     {
-      const int reset = darktable.gui->reset;
-      darktable.gui->reset = 1;
+      ++darktable.gui->reset;
       gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(c->bt_showmask), FALSE);
-      darktable.gui->reset = reset;
+      --darktable.gui->reset;
     }
   }
+}
+
+static void _reset_nodes(dt_iop_colorzones_params_t *p, const int ch, const _Bool touch_edges)
+{
+  for(int k = 0; k < p->curve_num_nodes[ch]; k++)
+  {
+    if(touch_edges)
+      p->curve[ch][k].x = (float)k / (float)(p->curve_num_nodes[ch] - 1);
+    else
+      p->curve[ch][k].x = ((float)k + 0.5f) / (float)p->curve_num_nodes[ch];
+    p->curve[ch][k].y = 0.5f;
+  }
+}
+
+static void _reset_parameters(dt_iop_colorzones_params_t *p, const int channel, const int splines_version)
+{
+  for(int ch = 0; ch < DT_IOP_COLORZONES_MAX_CHANNELS; ch++)
+  {
+    p->curve_num_nodes[ch] = 2;
+    p->curve_type[ch] = CATMULL_ROM; // CUBIC_SPLINE, MONOTONE_HERMITE
+    _reset_nodes(p, ch, channel != DT_IOP_COLORZONES_h);
+  }
+  p->strength = 0.0f;
+  p->channel = channel;
+  p->mode = DT_IOP_COLORZONES_MODE_SMOOTH;
+  p->splines_version = splines_version;
 }
 
 static int _select_base_display_color(dt_iop_module_t *self, float *picked_color, float *picker_min,
@@ -678,9 +828,9 @@ static int _select_base_display_color(dt_iop_module_t *self, float *picked_color
                                  || self->picked_color_max[0] < 0.0f || self->picked_color[0] == 0.0f);
   if(!select_by_picker)
   {
-    float rgb[3] = { 0.0f, 0.3f, 0.7f };
-    float xyz[3];
-    float lab[3];
+    dt_aligned_pixel_t rgb = { 0.0f, 0.3f, 0.7f };
+    dt_aligned_pixel_t xyz;
+    dt_aligned_pixel_t lab;
     dt_sRGB_to_XYZ(rgb, xyz);
     dt_XYZ_to_Lab(xyz, lab);
     dt_Lab_2_LCH(lab, picked_color);
@@ -706,51 +856,53 @@ static void _draw_color_picker(dt_iop_module_t *self, cairo_t *cr, dt_iop_colorz
                                const float *const picker_color, const float *const picker_min,
                                const float *const picker_max)
 {
-  if(self->request_color_pick == DT_REQUEST_COLORPICK_MODULE)
+  if(self->request_color_pick == DT_REQUEST_COLORPICK_MODULE &&
+     ( gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(c->colorpicker)) ||
+       gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(c->colorpicker_set_values)) ))
   {
     // the global live samples ...
-    GSList *samples = darktable.lib->proxy.colorpicker.live_samples;
+    GSList *samples = darktable.develop->color_picker.samples;
     if(samples)
     {
-      const dt_iop_order_iccprofile_info_t *const histogram_profile
-          = dt_ioppr_get_histogram_profile_info(self->dev);
+      const dt_iop_order_iccprofile_info_t *const display_profile
+          = dt_ioppr_get_pipe_output_profile_info(self->dev->pipe);
       const dt_iop_order_iccprofile_info_t *const work_profile
           = dt_ioppr_get_iop_work_profile_info(self, self->dev->iop);
-      float pick_mean[4], pick_min[4], pick_max[4];
+      dt_aligned_pixel_t pick_mean, pick_min, pick_max;
       int converted_cst;
 
-      if(work_profile && histogram_profile)
+      if(!IS_NULL_PTR(work_profile) && !IS_NULL_PTR(display_profile))
       {
         dt_colorpicker_sample_t *sample = NULL;
-        while(samples)
+        for(; samples; samples = g_slist_next(samples))
         {
           sample = samples->data;
 
-          float picked_i = -1.0;
-          float picked_min_i = -1.0;
-          float picked_max_i = -1.0;
+          float picked_i = -1.0f;
+          float picked_min_i = -1.0f;
+          float picked_max_i = -1.0f;
 
           // this functions need a 4c image
           for(int k = 0; k < 3; k++)
           {
-            pick_mean[k] = sample->picked_color_rgb_mean[k];
-            pick_min[k] = sample->picked_color_rgb_min[k];
-            pick_max[k] = sample->picked_color_rgb_max[k];
+            pick_mean[k] = sample->scope[DT_LIB_COLORPICKER_STATISTIC_MEAN][k];
+            pick_min[k] = sample->scope[DT_LIB_COLORPICKER_STATISTIC_MIN][k];
+            pick_max[k] = sample->scope[DT_LIB_COLORPICKER_STATISTIC_MAX][k];
           }
           pick_mean[3] = pick_min[3] = pick_max[3] = 1.f;
 
-          dt_ioppr_transform_image_colorspace_rgb(pick_mean, pick_mean, 1, 1, histogram_profile, work_profile,
+          dt_ioppr_transform_image_colorspace_rgb(pick_mean, pick_mean, 1, 1, display_profile, work_profile,
                                                   "color zones");
-          dt_ioppr_transform_image_colorspace_rgb(pick_min, pick_min, 1, 1, histogram_profile, work_profile,
+          dt_ioppr_transform_image_colorspace_rgb(pick_min, pick_min, 1, 1, display_profile, work_profile,
                                                   "color zones");
-          dt_ioppr_transform_image_colorspace_rgb(pick_max, pick_max, 1, 1, histogram_profile, work_profile,
+          dt_ioppr_transform_image_colorspace_rgb(pick_max, pick_max, 1, 1, display_profile, work_profile,
                                                   "color zones");
 
-          dt_ioppr_transform_image_colorspace(self, pick_mean, pick_mean, 1, 1, iop_cs_rgb, iop_cs_Lab,
+          dt_ioppr_transform_image_colorspace(self, pick_mean, pick_mean, 1, 1, IOP_CS_RGB, IOP_CS_LAB,
                                               &converted_cst, work_profile);
-          dt_ioppr_transform_image_colorspace(self, pick_min, pick_min, 1, 1, iop_cs_rgb, iop_cs_Lab,
+          dt_ioppr_transform_image_colorspace(self, pick_min, pick_min, 1, 1, IOP_CS_RGB, IOP_CS_LAB,
                                               &converted_cst, work_profile);
-          dt_ioppr_transform_image_colorspace(self, pick_max, pick_max, 1, 1, iop_cs_rgb, iop_cs_Lab,
+          dt_ioppr_transform_image_colorspace(self, pick_max, pick_max, 1, 1, IOP_CS_RGB, IOP_CS_LAB,
                                               &converted_cst, work_profile);
 
           dt_Lab_2_LCH(pick_mean, pick_mean);
@@ -761,9 +913,9 @@ static void _draw_color_picker(dt_iop_module_t *self, cairo_t *cr, dt_iop_colorz
           {
             // select by channel, abscissa:
             case DT_IOP_COLORZONES_L:
-              picked_i = pick_mean[0] / 100.0;
-              picked_min_i = pick_min[0] / 100.0;
-              picked_max_i = pick_max[0] / 100.0;
+              picked_i = pick_mean[0] / 100.0f;
+              picked_min_i = pick_min[0] / 100.0f;
+              picked_max_i = pick_max[0] / 100.0f;
               break;
             case DT_IOP_COLORZONES_C:
               picked_i = pick_mean[1] / (128.0f * sqrtf(2.f));
@@ -789,26 +941,26 @@ static void _draw_color_picker(dt_iop_module_t *self, cairo_t *cr, dt_iop_colorz
           cairo_move_to(cr, width * picked_i, 0);
           cairo_line_to(cr, width * picked_i, height);
           cairo_stroke(cr);
-
-          samples = g_slist_next(samples);
         }
       }
     }
   }
 
-  if(self->request_color_pick == DT_REQUEST_COLORPICK_MODULE)
+  if(self->request_color_pick == DT_REQUEST_COLORPICK_MODULE &&
+     ( gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(c->colorpicker)) ||
+       gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(c->colorpicker_set_values)) ))
   {
     // draw marker for currently selected color:
-    float picked_i = -1.0;
-    float picked_min_i = -1.0;
-    float picked_max_i = -1.0;
+    float picked_i = -1.0f;
+    float picked_min_i = -1.0f;
+    float picked_max_i = -1.0f;
     switch(p->channel)
     {
       // select by channel, abscissa:
       case DT_IOP_COLORZONES_L:
-        picked_i = picker_color[0] / 100.0;
-        picked_min_i = picker_min[0] / 100.0;
-        picked_max_i = picker_max[0] / 100.0;
+        picked_i = picker_color[0] / 100.0f;
+        picked_min_i = picker_min[0] / 100.0f;
+        picked_max_i = picker_max[0] / 100.0f;
         break;
       case DT_IOP_COLORZONES_C:
         picked_i = picker_color[1] / (128.0f * sqrtf(2.f));
@@ -829,7 +981,7 @@ static void _draw_color_picker(dt_iop_module_t *self, cairo_t *cr, dt_iop_colorz
     cairo_save(cr);
 
     cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.25);
-    cairo_rectangle(cr, width * picked_min_i, 0, width * fmax(picked_max_i - picked_min_i, 0.0f), height);
+    cairo_rectangle(cr, width * picked_min_i, 0, width * fmax(picked_max_i - picked_min_i, 0.0), height);
     cairo_fill(cr);
 
     cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
@@ -849,12 +1001,12 @@ static void _draw_color_picker(dt_iop_module_t *self, cairo_t *cr, dt_iop_colorz
 #define DT_COLORZONES_CELLSJ 36
 
 #define COLORZONES_DRAW_BACKGROUD_BOX                                                                             \
-  float Lab[3];                                                                                                   \
+  dt_aligned_pixel_t Lab;                                                                                         \
   dt_LCH_2_Lab(LCh, Lab);                                                                                         \
   const float L0 = Lab[0];                                                                                        \
   /* gamut mapping magic from iop/exposure.c: */                                                                  \
   const float Lwhite = 100.0f, Lclip = 20.0f;                                                                     \
-  const float Lcap = fminf(100.0, Lab[0]);                                                                        \
+  const float Lcap = fminf(100.0f, Lab[0]);                                                                       \
   const float clip                                                                                                \
       = 1.0f                                                                                                      \
         - (Lcap - L0) * (1.0f / 100.0f) * fminf(Lwhite - Lclip, fmaxf(0.0f, Lab[0] - Lclip)) / (Lwhite - Lclip);  \
@@ -862,8 +1014,8 @@ static void _draw_color_picker(dt_iop_module_t *self, cairo_t *cr, dt_iop_colorz
   Lab[1] *= Lab[0] / L0 * clip2;                                                                                  \
   Lab[2] *= Lab[0] / L0 * clip2;                                                                                  \
                                                                                                                   \
-  float xyz[3];                                                                                                   \
-  float rgb[3];                                                                                                   \
+  dt_aligned_pixel_t xyz;                                                                                         \
+  dt_aligned_pixel_t rgb;                                                                                         \
   dt_Lab_to_XYZ(Lab, xyz);                                                                                        \
   dt_XYZ_to_sRGB(xyz, rgb);                                                                                       \
                                                                                                                   \
@@ -873,7 +1025,8 @@ static void _draw_background(cairo_t *cr, dt_iop_colorzones_params_t *p, dt_iop_
                              const int select_by_picker, const int width, const int height,
                              const float *picked_color)
 {
-  const float normalize_C = (128.f * sqrtf(2.f));
+  const float bg_sat_factor = dt_conf_get_float("plugins/darkroom/colorzones/bg_sat_factor");
+  const float normalize_C = (128.f * bg_sat_factor * sqrtf(2.f));
 
   const int cellsi = DT_COLORZONES_CELLSI;
   const int cellsj = DT_COLORZONES_CELLSJ;
@@ -882,7 +1035,7 @@ static void _draw_background(cairo_t *cr, dt_iop_colorzones_params_t *p, dt_iop_
   {
     for(int i = 0; i < cellsi; i++)
     {
-      float LCh[3] = { 0 };
+      dt_aligned_pixel_t LCh = { 0 };
 
       const float jj = _mouse_to_curve(1.0f - ((float)j - .5f) / (float)(cellsj - 1), c->zoom_factor, c->offset_y);
       const float jjh
@@ -901,7 +1054,7 @@ static void _draw_background(cairo_t *cr, dt_iop_colorzones_params_t *p, dt_iop_
           break;
         case DT_IOP_COLORZONES_C:
           LCh[0] = 50.0f;
-          LCh[1] = picked_color[1] * 2.f * ii;
+          LCh[1] = picked_color[1] * 2.f * bg_sat_factor * ii;
           LCh[2] = picked_color[2];
           break;
         default: // DT_IOP_COLORZONES_h
@@ -918,7 +1071,7 @@ static void _draw_background(cairo_t *cr, dt_iop_colorzones_params_t *p, dt_iop_
           if(p->channel == DT_IOP_COLORZONES_L)
             LCh[0] *= jj;
           else
-            LCh[0] += -50.0 + 100.0 * jj;
+            LCh[0] += -50.0f + 100.0f * jj;
           break;
         case DT_IOP_COLORZONES_C:
           LCh[1] *= 2.f * jj;
@@ -941,49 +1094,75 @@ static gboolean _area_draw_callback(GtkWidget *widget, cairo_t *crf, dt_iop_modu
 {
   dt_iop_colorzones_gui_data_t *c = (dt_iop_colorzones_gui_data_t *)self->gui_data;
   dt_iop_colorzones_params_t p = *(dt_iop_colorzones_params_t *)self->params;
-  dt_develop_t *dev = darktable.develop;
 
-  for(int ch = 0; ch < DT_IOP_COLORZONES_MAX_CHANNELS; ch++)
+  if(p.splines_version == DT_IOP_COLORZONES_SPLINES_V1)
   {
-    if(c->minmax_curve_type[ch] != p.curve_type[ch] || c->minmax_curve_nodes[ch] != p.curve_num_nodes[ch])
+    for(int ch = 0; ch < DT_IOP_COLORZONES_MAX_CHANNELS; ch++)
     {
-      dt_draw_curve_destroy(c->minmax_curve[ch]);
-      c->minmax_curve[ch] = dt_draw_curve_new(0.0, 1.0, p.curve_type[ch]);
-      c->minmax_curve_nodes[ch] = p.curve_num_nodes[ch];
-      c->minmax_curve_type[ch] = p.curve_type[ch];
+      if(c->minmax_curve_type[ch] != p.curve_type[ch] || c->minmax_curve_nodes[ch] != p.curve_num_nodes[ch])
+      {
+        dt_draw_curve_destroy(c->minmax_curve[ch]);
+        c->minmax_curve[ch] = dt_draw_curve_new(0.0f, 1.0f, p.curve_type[ch]);
+        c->minmax_curve_nodes[ch] = p.curve_num_nodes[ch];
+        c->minmax_curve_type[ch] = p.curve_type[ch];
 
-      if(p.channel == DT_IOP_COLORZONES_h)
-        (void)dt_draw_curve_add_point(c->minmax_curve[ch], p.curve[ch][p.curve_num_nodes[ch] - 2].x - 1.0,
-                                      p.curve[ch][p.curve_num_nodes[ch] - 2].y);
+        if(p.channel == DT_IOP_COLORZONES_h)
+          dt_draw_curve_add_point(c->minmax_curve[ch], p.curve[ch][p.curve_num_nodes[ch] - 2].x - 1.0f,
+                                  p.curve[ch][p.curve_num_nodes[ch] - 2].y);
+        else
+          dt_draw_curve_add_point(c->minmax_curve[ch], p.curve[ch][p.curve_num_nodes[ch] - 2].x - 1.0f,
+                                  p.curve[ch][0].y);
+        for(int k = 0; k < p.curve_num_nodes[ch]; k++)
+          dt_draw_curve_add_point(c->minmax_curve[ch], p.curve[ch][k].x, p.curve[ch][k].y);
+        if(p.channel == DT_IOP_COLORZONES_h)
+          dt_draw_curve_add_point(c->minmax_curve[ch], p.curve[ch][1].x + 1.0f, p.curve[ch][1].y);
+        else
+          dt_draw_curve_add_point(c->minmax_curve[ch], p.curve[ch][1].x + 1.0f,
+                                  p.curve[ch][p.curve_num_nodes[ch] - 1].y);
+      }
       else
-        (void)dt_draw_curve_add_point(c->minmax_curve[ch], p.curve[ch][p.curve_num_nodes[ch] - 2].x - 1.0,
-                                      p.curve[ch][0].y);
-      for(int k = 0; k < p.curve_num_nodes[ch]; k++)
-        (void)dt_draw_curve_add_point(c->minmax_curve[ch], p.curve[ch][k].x, p.curve[ch][k].y);
-      if(p.channel == DT_IOP_COLORZONES_h)
-        (void)dt_draw_curve_add_point(c->minmax_curve[ch], p.curve[ch][1].x + 1.0, p.curve[ch][1].y);
-      else
-        (void)dt_draw_curve_add_point(c->minmax_curve[ch], p.curve[ch][1].x + 1.0,
-                                      p.curve[ch][p.curve_num_nodes[ch] - 1].y);
+      {
+        if(p.channel == DT_IOP_COLORZONES_h)
+          dt_draw_curve_set_point(c->minmax_curve[ch], 0, p.curve[ch][p.curve_num_nodes[ch] - 2].x - 1.0f,
+                                  p.curve[ch][p.curve_num_nodes[ch] - 2].y);
+        else
+          dt_draw_curve_set_point(c->minmax_curve[ch], 0, p.curve[ch][p.curve_num_nodes[ch] - 2].x - 1.0f,
+                                  p.curve[ch][0].y);
+        for(int k = 0; k < p.curve_num_nodes[ch]; k++)
+          dt_draw_curve_set_point(c->minmax_curve[ch], k + 1, p.curve[ch][k].x, p.curve[ch][k].y);
+        if(p.channel == DT_IOP_COLORZONES_h)
+          dt_draw_curve_set_point(c->minmax_curve[ch], p.curve_num_nodes[ch] + 1, p.curve[ch][1].x + 1.0f,
+                                  p.curve[ch][1].y);
+        else
+          dt_draw_curve_set_point(c->minmax_curve[ch], p.curve_num_nodes[ch] + 1, p.curve[ch][1].x + 1.0f,
+                                  p.curve[ch][p.curve_num_nodes[ch] - 1].y);
+      }
+      dt_draw_curve_calc_values(c->minmax_curve[ch], 0.0f, 1.0f, DT_IOP_COLORZONES_RES, NULL, c->draw_ys[ch]);
     }
-    else
+  }
+  else
+  {
+    for(int ch = 0; ch < DT_IOP_COLORZONES_MAX_CHANNELS; ch++)
     {
-      if(p.channel == DT_IOP_COLORZONES_h)
-        dt_draw_curve_set_point(c->minmax_curve[ch], 0, p.curve[ch][p.curve_num_nodes[ch] - 2].x - 1.0,
-                                p.curve[ch][p.curve_num_nodes[ch] - 2].y);
+      if(c->minmax_curve_type[ch] != p.curve_type[ch] || c->minmax_curve_nodes[ch] != p.curve_num_nodes[ch]
+         || c->minmax_curve[ch]->c.m_numAnchors != p.curve_num_nodes[ch])
+      {
+        dt_draw_curve_destroy(c->minmax_curve[ch]);
+        c->minmax_curve[ch] = dt_draw_curve_new(0.f, 1.f, p.curve_type[ch]);
+        c->minmax_curve_nodes[ch] = p.curve_num_nodes[ch];
+        c->minmax_curve_type[ch] = p.curve_type[ch];
+
+        for(int k = 0; k < p.curve_num_nodes[ch]; k++)
+          dt_draw_curve_add_point(c->minmax_curve[ch], p.curve[ch][k].x, p.curve[ch][k].y);
+      }
       else
-        dt_draw_curve_set_point(c->minmax_curve[ch], 0, p.curve[ch][p.curve_num_nodes[ch] - 2].x - 1.0,
-                                p.curve[ch][0].y);
-      for(int k = 0; k < p.curve_num_nodes[ch]; k++)
-        dt_draw_curve_set_point(c->minmax_curve[ch], k + 1, p.curve[ch][k].x, p.curve[ch][k].y);
-      if(p.channel == DT_IOP_COLORZONES_h)
-        dt_draw_curve_set_point(c->minmax_curve[ch], p.curve_num_nodes[ch] + 1, p.curve[ch][1].x + 1.0,
-                                p.curve[ch][1].y);
-      else
-        dt_draw_curve_set_point(c->minmax_curve[ch], p.curve_num_nodes[ch] + 1, p.curve[ch][1].x + 1.0,
-                                p.curve[ch][p.curve_num_nodes[ch] - 1].y);
+      {
+        for(int k = 0; k < p.curve_num_nodes[ch]; k++)
+          dt_draw_curve_set_point(c->minmax_curve[ch], k, p.curve[ch][k].x, p.curve[ch][k].y);
+      }
+      dt_draw_curve_calc_values_V2(c->minmax_curve[ch], 0.f, 1.f, DT_IOP_COLORZONES_RES, NULL, c->draw_ys[ch],
+                                   p.channel == DT_IOP_COLORZONES_h);
     }
-    dt_draw_curve_calc_values(c->minmax_curve[ch], 0.0, 1.0, DT_IOP_COLORZONES_RES, NULL, c->draw_ys[ch]);
   }
 
   const int ch = (int)c->channel;
@@ -998,7 +1177,7 @@ static gboolean _area_draw_callback(GtkWidget *widget, cairo_t *crf, dt_iop_modu
   // clear bg, match color of the notebook tabs:
   GdkRGBA color;
   GtkStyleContext *context = gtk_widget_get_style_context(widget);
-  gboolean color_found = gtk_style_context_lookup_color(context, "selected_bg_color", &color);
+  gboolean color_found = gtk_style_context_lookup_color(context, "graph_overlay", &color);
   if(!color_found)
   {
     color.red = 1.0;
@@ -1025,7 +1204,7 @@ static gboolean _area_draw_callback(GtkWidget *widget, cairo_t *crf, dt_iop_modu
   // if color picker is active we use it as base color
   // otherwise we use a light blue
   // we will work on LCh
-  float picked_color[3], picker_min[3], picker_max[3];
+  dt_aligned_pixel_t picked_color, picker_min, picker_max;
   const int select_by_picker = _select_base_display_color(self, picked_color, picker_min, picker_max);
 
   cairo_set_antialias(cr, CAIRO_ANTIALIAS_NONE);
@@ -1043,17 +1222,18 @@ static gboolean _area_draw_callback(GtkWidget *widget, cairo_t *crf, dt_iop_modu
     {
       const int ch_hist = p.channel;
       const uint32_t *hist = self->histogram;
-      const float hist_max = dev->histogram_type == DT_DEV_HISTOGRAM_LINEAR ? self->histogram_max[ch_hist]
-                                                                            : logf(1.0 + self->histogram_max[ch_hist]);
-      if(hist && hist_max > 0.0f)
+      const gboolean is_linear = FALSE;
+      const float hist_max = is_linear ? self->histogram_max[ch_hist]
+                                       : logf(1.0f + self->histogram_max[ch_hist]);
+      if(!IS_NULL_PTR(hist) && hist_max > 0.0f)
       {
         cairo_save(cr);
         cairo_translate(cr, 0, height);
         cairo_scale(cr, width / 255.0, -(height - DT_PIXEL_APPLY_DPI(5)) / hist_max);
 
         cairo_set_source_rgba(cr, .2, .2, .2, 0.5);
-        dt_draw_histogram_8_zoomed(cr, hist, 4, ch_hist, c->zoom_factor, c->offset_x * 255.0,
-                                   c->offset_y * hist_max, dev->histogram_type == DT_DEV_HISTOGRAM_LINEAR);
+        dt_draw_histogram_8_zoomed(cr, hist, 4, ch_hist, c->zoom_factor, c->offset_x * 255.f,
+                                   c->offset_y * hist_max, is_linear);
 
         cairo_restore(cr);
       }
@@ -1085,39 +1265,7 @@ static gboolean _area_draw_callback(GtkWidget *widget, cairo_t *crf, dt_iop_modu
   }
 
   cairo_translate(cr, 0, height);
-
-  // draw zoom info
-  if(darktable.develop->darkroom_skip_mouse_events)
-  {
-    char text[256];
-    PangoLayout *layout;
-    PangoRectangle ink;
-    PangoFontDescription *desc = pango_font_description_copy_static(darktable.bauhaus->pango_font_desc);
-    pango_font_description_set_weight(desc, PANGO_WEIGHT_BOLD);
-    pango_font_description_set_absolute_size(desc, PANGO_SCALE);
-    layout = pango_cairo_create_layout(cr);
-    pango_layout_set_font_description(layout, desc);
-
-    // scale conservatively to 100% of width:
-    snprintf(text, sizeof(text), "zoom: 100 x: 100 y: 100");
-    pango_layout_set_text(layout, text, -1);
-    pango_layout_get_pixel_extents(layout, &ink, NULL);
-    pango_font_description_set_absolute_size(desc, width * 1.0 / ink.width * PANGO_SCALE);
-    pango_layout_set_font_description(layout, desc);
-
-    snprintf(text, sizeof(text), "zoom: %i x: %i y: %i", (int)((c->zoom_factor - 1.f) * 100.f),
-             (int)(c->offset_x * 100.f), (int)(c->offset_y * 100.f));
-
-    cairo_set_source_rgba(cr, 0.1, 0.1, 0.1, 0.5);
-    pango_layout_set_text(layout, text, -1);
-    pango_layout_get_pixel_extents(layout, &ink, NULL);
-    cairo_move_to(cr, 0.98f * width - ink.width - ink.x, -0.02 * height - ink.height - ink.y);
-    pango_cairo_show_layout(cr, layout);
-    cairo_stroke(cr);
-    pango_font_description_free(desc);
-    g_object_unref(layout);
-  }
-
+  
   // draw curves, selected last.
   cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
   cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(2.));
@@ -1164,31 +1312,51 @@ static gboolean _area_draw_callback(GtkWidget *widget, cairo_t *crf, dt_iop_modu
 
     p = *(dt_iop_colorzones_params_t *)self->params;
     dt_iop_colorzones_get_params(&p, c, c->channel, c->mouse_x, 1., c->mouse_radius);
-    if(p.channel == DT_IOP_COLORZONES_h)
-      dt_draw_curve_set_point(c->minmax_curve[ch], 0, p.curve[ch][bands - 2].x - 1.0, p.curve[ch][bands - 2].y);
+    if(p.splines_version == DT_IOP_COLORZONES_SPLINES_V1)
+    {
+      if(p.channel == DT_IOP_COLORZONES_h)
+        dt_draw_curve_set_point(c->minmax_curve[ch], 0, p.curve[ch][bands - 2].x - 1.f, p.curve[ch][bands - 2].y);
+      else
+        dt_draw_curve_set_point(c->minmax_curve[ch], 0, p.curve[ch][bands - 2].x - 1.f, p.curve[ch][0].y);
+      for(int k = 0; k < bands; k++)
+        dt_draw_curve_set_point(c->minmax_curve[ch], k + 1, p.curve[ch][k].x, p.curve[ch][k].y);
+      if(p.channel == DT_IOP_COLORZONES_h)
+        dt_draw_curve_set_point(c->minmax_curve[ch], bands + 1, p.curve[ch][1].x + 1.f, p.curve[ch][1].y);
+      else
+        dt_draw_curve_set_point(c->minmax_curve[ch], bands + 1, p.curve[ch][1].x + 1.f, p.curve[ch][bands - 1].y);
+      dt_draw_curve_calc_values(c->minmax_curve[ch], 0.f, 1.f, DT_IOP_COLORZONES_RES, NULL, c->draw_min_ys);
+    }
     else
-      dt_draw_curve_set_point(c->minmax_curve[ch], 0, p.curve[ch][bands - 2].x - 1.0, p.curve[ch][0].y);
-    for(int k = 0; k < bands; k++)
-      dt_draw_curve_set_point(c->minmax_curve[ch], k + 1, p.curve[ch][k].x, p.curve[ch][k].y);
-    if(p.channel == DT_IOP_COLORZONES_h)
-      dt_draw_curve_set_point(c->minmax_curve[ch], bands + 1, p.curve[ch][1].x + 1.0, p.curve[ch][1].y);
-    else
-      dt_draw_curve_set_point(c->minmax_curve[ch], bands + 1, p.curve[ch][1].x + 1.0, p.curve[ch][bands - 1].y);
-    dt_draw_curve_calc_values(c->minmax_curve[ch], 0.0, 1.0, DT_IOP_COLORZONES_RES, NULL, c->draw_min_ys);
+    {
+      for(int k = 0; k < bands; k++)
+        dt_draw_curve_set_point(c->minmax_curve[ch], k, p.curve[ch][k].x, p.curve[ch][k].y);
+      dt_draw_curve_calc_values_V2(c->minmax_curve[ch], 0.f, 1.f, DT_IOP_COLORZONES_RES, NULL, c->draw_min_ys,
+                                   p.channel == DT_IOP_COLORZONES_h);
+    }
 
     p = *(dt_iop_colorzones_params_t *)self->params;
     dt_iop_colorzones_get_params(&p, c, c->channel, c->mouse_x, .0, c->mouse_radius);
-    if(p.channel == DT_IOP_COLORZONES_h)
-      dt_draw_curve_set_point(c->minmax_curve[ch], 0, p.curve[ch][bands - 2].x - 1.0, p.curve[ch][bands - 2].y);
+    if(p.splines_version == DT_IOP_COLORZONES_SPLINES_V1)
+    {
+      if(p.channel == DT_IOP_COLORZONES_h)
+        dt_draw_curve_set_point(c->minmax_curve[ch], 0, p.curve[ch][bands - 2].x - 1.f, p.curve[ch][bands - 2].y);
+      else
+        dt_draw_curve_set_point(c->minmax_curve[ch], 0, p.curve[ch][bands - 2].x - 1.f, p.curve[ch][0].y);
+      for(int k = 0; k < bands; k++)
+        dt_draw_curve_set_point(c->minmax_curve[ch], k + 1, p.curve[ch][k].x, p.curve[ch][k].y);
+      if(p.channel == DT_IOP_COLORZONES_h)
+        dt_draw_curve_set_point(c->minmax_curve[ch], bands + 1, p.curve[ch][1].x + 1.f, p.curve[ch][1].y);
+      else
+        dt_draw_curve_set_point(c->minmax_curve[ch], bands + 1, p.curve[ch][1].x + 1.f, p.curve[ch][bands - 1].y);
+      dt_draw_curve_calc_values(c->minmax_curve[ch], 0.f, 1.f, DT_IOP_COLORZONES_RES, NULL, c->draw_max_ys);
+    }
     else
-      dt_draw_curve_set_point(c->minmax_curve[ch], 0, p.curve[ch][bands - 2].x - 1.0, p.curve[ch][0].y);
-    for(int k = 0; k < bands; k++)
-      dt_draw_curve_set_point(c->minmax_curve[ch], k + 1, p.curve[ch][k].x, p.curve[ch][k].y);
-    if(p.channel == DT_IOP_COLORZONES_h)
-      dt_draw_curve_set_point(c->minmax_curve[ch], bands + 1, p.curve[ch][1].x + 1.0, p.curve[ch][1].y);
-    else
-      dt_draw_curve_set_point(c->minmax_curve[ch], bands + 1, p.curve[ch][1].x + 1.0, p.curve[ch][bands - 1].y);
-    dt_draw_curve_calc_values(c->minmax_curve[ch], 0.0, 1.0, DT_IOP_COLORZONES_RES, NULL, c->draw_max_ys);
+    {
+      for(int k = 0; k < bands; k++)
+        dt_draw_curve_set_point(c->minmax_curve[ch], k, p.curve[ch][k].x, p.curve[ch][k].y);
+      dt_draw_curve_calc_values_V2(c->minmax_curve[ch], 0.f, 1.f, DT_IOP_COLORZONES_RES, NULL, c->draw_max_ys,
+                                   p.channel == DT_IOP_COLORZONES_h);
+    }
 
     // restore params values
     p = *(dt_iop_colorzones_params_t *)self->params;
@@ -1228,7 +1396,7 @@ static gboolean _area_draw_callback(GtkWidget *widget, cairo_t *crf, dt_iop_modu
     const int k = DT_IOP_COLORZONES_RES * _mouse_to_curve(c->mouse_x, c->zoom_factor, c->offset_x);
     const float x = c->mouse_x, y = _curve_to_mouse(c->draw_ys[ch][k], c->zoom_factor, c->offset_y);
 
-    cairo_arc(cr, x * width, -height * y, c->mouse_radius * width, 0, 2. * M_PI);
+    cairo_arc(cr, x * width, -height * y, c->mouse_radius * width, 0, 2. * DT_M_PI);
     cairo_stroke(cr);
   }
   else
@@ -1270,7 +1438,7 @@ static gboolean _bottom_area_draw_callback(GtkWidget *widget, cairo_t *crf, dt_i
   // clear bg, match color of the notebook tabs:
   GdkRGBA color;
   GtkStyleContext *context = gtk_widget_get_style_context(widget);
-  gboolean color_found = gtk_style_context_lookup_color(context, "selected_bg_color", &color);
+  gboolean color_found = gtk_style_context_lookup_color(context, "graph_overlay", &color);
   if(!color_found)
   {
     color.red = 1.0;
@@ -1297,7 +1465,7 @@ static gboolean _bottom_area_draw_callback(GtkWidget *widget, cairo_t *crf, dt_i
   // if color picker is active we use it as base color
   // otherwise we use a light blue
   // we will work on LCh
-  float picked_color[3], picker_min[3], picker_max[3];
+  dt_aligned_pixel_t picked_color, picker_min, picker_max;
   _select_base_display_color(self, picked_color, picker_min, picker_max);
   const float normalize_C = (128.f * sqrtf(2.f));
 
@@ -1310,7 +1478,7 @@ static gboolean _bottom_area_draw_callback(GtkWidget *widget, cairo_t *crf, dt_i
     const float ii = _mouse_to_curve(((float)i + .5f) / (float)(cellsi - 1), c->zoom_factor, c->offset_x);
     const float iih = _mouse_to_curve((float)i / (float)(cellsi - 1), c->zoom_factor, c->offset_x);
 
-    float LCh[3];
+    dt_aligned_pixel_t LCh;
 
     switch(p.channel)
     {
@@ -1397,7 +1565,7 @@ static gboolean _sanity_check(const float x, const int selected, const int nodes
   return point_valid;
 }
 
-static gboolean _move_point_internal(dt_iop_module_t *self, GtkWidget *widget, float dx, float dy, guint state)
+static gboolean _move_point_internal(dt_iop_module_t *self, GtkWidget *widget, int node, float dx, float dy, guint state)
 {
   dt_iop_colorzones_params_t *p = (dt_iop_colorzones_params_t *)self->params;
   dt_iop_colorzones_gui_data_t *c = (dt_iop_colorzones_gui_data_t *)self->gui_data;
@@ -1405,55 +1573,90 @@ static gboolean _move_point_internal(dt_iop_module_t *self, GtkWidget *widget, f
   int ch = c->channel;
   dt_iop_colorzones_node_t *curve = p->curve[ch];
 
-  float multiplier;
+  if(p->splines_version == DT_IOP_COLORZONES_SPLINES_V1)
+    // do not move the first or last nodes on the x-axis
+    if(node == 0 || node == p->curve_num_nodes[ch] - 1) dx = 0.f;
 
-  GdkModifierType modifiers = gtk_accelerator_get_default_mod_mask();
-  if((state & modifiers) == GDK_SHIFT_MASK)
+  float new_x = CLAMP(curve[node].x + dx, 0.0f, 1.0f);
+  const float new_y = CLAMP(curve[node].y + dy, 0.0f, 1.0f);
+
+  if(_sanity_check(new_x, node, p->curve_num_nodes[ch], p->curve[ch]))
   {
-    multiplier = dt_conf_get_float("darkroom/ui/scale_rough_step_multiplier");
-  }
-  else if((state & modifiers) == GDK_CONTROL_MASK)
-  {
-    multiplier = dt_conf_get_float("darkroom/ui/scale_precise_step_multiplier");
-  }
-  else
-  {
-    multiplier = dt_conf_get_float("darkroom/ui/scale_step_multiplier");
-  }
-
-  dx *= multiplier;
-  dy *= multiplier;
-  // do not move the first or last nodes on the x-axis
-  if(c->selected == 0 || c->selected == p->curve_num_nodes[ch] - 1) dx = 0.f;
-
-  const float new_x = CLAMP(curve[c->selected].x + dx, 0.0f, 1.0f);
-  const float new_y = CLAMP(curve[c->selected].y + dy, 0.0f, 1.0f);
-
-  if(_sanity_check(new_x, c->selected, p->curve_num_nodes[ch], p->curve[ch]))
-  {
-    curve[c->selected].x = new_x;
-    curve[c->selected].y = new_y;
-
-    if(p->channel == DT_IOP_COLORZONES_h && (c->selected == 0 || c->selected == p->curve_num_nodes[ch] - 1))
+    if(p->splines_version == DT_IOP_COLORZONES_SPLINES_V1)
     {
-      if(c->selected == 0)
+      curve[node].x = new_x;
+      curve[node].y = new_y;
+
+      if(p->channel == DT_IOP_COLORZONES_h && (node == 0 || node == p->curve_num_nodes[ch] - 1))
       {
-        curve[p->curve_num_nodes[ch] - 1].x = 1.f - curve[c->selected].x;
-        curve[p->curve_num_nodes[ch] - 1].y = curve[c->selected].y;
-      }
-      else
-      {
-        curve[0].x = 1.f - curve[c->selected].x;
-        curve[0].y = curve[c->selected].y;
+        if(node == 0)
+        {
+          curve[p->curve_num_nodes[ch] - 1].x = 1.f - curve[node].x;
+          curve[p->curve_num_nodes[ch] - 1].y = curve[node].y;
+        }
+        else
+        {
+          curve[0].x = 1.f - curve[node].x;
+          curve[0].y = curve[node].y;
+        }
       }
     }
+    else
+    {
+      if(p->channel == DT_IOP_COLORZONES_h && (node == 0 || node == p->curve_num_nodes[ch] - 1))
+      {
+        if(node == 0)
+        {
+          if(new_x + 1.f - curve[p->curve_num_nodes[ch] - 1].x < DT_IOP_COLORZONES_MIN_X_DISTANCE)
+            new_x = curve[p->curve_num_nodes[ch] - 1].x + DT_IOP_COLORZONES_MIN_X_DISTANCE - 1.f;
+        }
+        else
+        {
+          if(curve[0].x + 1.f - new_x < DT_IOP_COLORZONES_MIN_X_DISTANCE)
+            new_x = curve[0].x + 1.f - DT_IOP_COLORZONES_MIN_X_DISTANCE;
+        }
+      }
+      curve[node].x = new_x;
+      curve[node].y = new_y;
+    }
 
-    dt_dev_add_history_item(darktable.develop, self, TRUE);
+    dt_gui_throttle_queue(self, dt_iop_throttled_history_update, self);
   }
 
   gtk_widget_queue_draw(widget);
 
   return TRUE;
+}
+
+static void _delete_node(dt_iop_module_t *self, dt_iop_colorzones_node_t *curve, int *nodes, int node, gboolean zero)
+{
+  if(zero)
+  {
+    curve[node].y = 0.5f;
+  }
+  else
+  {
+    //  for p->splines_version == DT_IOP_COLORZONES_SPLINES_V1 condition nodes > 1 always true
+    if(*nodes > 1)
+    {
+      for(int k = node; k < *nodes - 1; k++)
+      {
+        curve[k].x = curve[k + 1].x;
+        curve[k].y = curve[k + 1].y;
+      }
+      curve[*nodes - 1].x = curve[*nodes - 1].y = 0;
+      (*nodes)--;
+    }
+    else
+    {
+      curve[0].x = 0.5f;
+      curve[0].y = 0.5f;
+    }
+  }
+
+  dt_iop_color_picker_reset(self, TRUE);
+  gtk_widget_queue_draw(self->widget);
+  dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
 }
 
 static inline int _add_node(dt_iop_colorzones_node_t *curve, int *nodes, float x, float y)
@@ -1500,41 +1703,26 @@ static gboolean _area_scrolled_callback(GtkWidget *widget, GdkEventScroll *event
   dt_iop_colorzones_gui_data_t *c = (dt_iop_colorzones_gui_data_t *)self->gui_data;
   dt_iop_colorzones_params_t *p = (dt_iop_colorzones_params_t *)self->params;
 
-  if(((event->state & gtk_accelerator_get_default_mod_mask()) == darktable.gui->sidebar_scroll_mask) != dt_conf_get_bool("darkroom/ui/sidebar_scroll_default")) return FALSE;
-  gdouble delta_y;
+  int delta_y;
 
-  if(darktable.develop->darkroom_skip_mouse_events)
+  if(dt_gui_get_scroll_unit_deltas(event, NULL, &delta_y))
   {
-    if(dt_gui_get_scroll_deltas(event, NULL, &delta_y))
+    if(dt_modifier_is(event->state, GDK_CONTROL_MASK))
     {
-      GtkAllocation allocation;
-      gtk_widget_get_allocation(widget, &allocation);
+      //adjust aspect
+      const int aspect = dt_conf_get_int("plugins/darkroom/colorzones/aspect_percent");
+      dt_conf_set_int("plugins/darkroom/colorzones/aspect_percent", aspect + delta_y);
+      dtgtk_drawing_area_set_aspect_ratio(widget, aspect / 100.0);
 
-      const float mx = c->mouse_x;
-      const float my = c->mouse_y;
-      const float linx = _mouse_to_curve(mx, c->zoom_factor, c->offset_x),
-                  liny = _mouse_to_curve(my, c->zoom_factor, c->offset_y);
-
-      c->zoom_factor *= 1.0 - 0.1 * delta_y;
-      if(c->zoom_factor < 1.f) c->zoom_factor = 1.f;
-
-      c->offset_x = linx - (mx / c->zoom_factor);
-      c->offset_y = liny - (my / c->zoom_factor);
-
-      c->offset_x = CLAMP(c->offset_x, 0.f, (c->zoom_factor - 1.f) / c->zoom_factor);
-      c->offset_y = CLAMP(c->offset_y, 0.f, (c->zoom_factor - 1.f) / c->zoom_factor);
-
-      gtk_widget_queue_draw(self->widget);
+      return TRUE;
     }
-
-    return TRUE;
   }
 
   if(c->selected < 0 && !c->edit_by_area) return TRUE;
 
-  if(dt_gui_get_scroll_deltas(event, NULL, &delta_y))
+  if(dt_gui_get_scroll_unit_delta(event, &delta_y))
   {
-    if(c->color_picker.current_picker == DT_IOP_COLORZONES_PICK_SET_VALUES) dt_iop_color_picker_reset(self, TRUE);
+    dt_iop_color_picker_reset(self, TRUE);
 
     if(c->edit_by_area)
     {
@@ -1545,7 +1733,7 @@ static gboolean _area_scrolled_callback(GtkWidget *widget, GdkEventScroll *event
     else
     {
       delta_y *= -DT_IOP_COLORZONES_DEFAULT_STEP;
-      return _move_point_internal(self, widget, 0.0, delta_y, event->state);
+      return _move_point_internal(self, widget, c->selected, 0.f, delta_y, event->state);
     }
   }
 
@@ -1559,41 +1747,15 @@ static gboolean _area_motion_notify_callback(GtkWidget *widget, GdkEventMotion *
 
   const int inset = DT_IOP_COLORZONES_INSET;
 
-  // drag the draw area
-  if(darktable.develop->darkroom_skip_mouse_events)
-  {
-    GtkAllocation allocation;
-    gtk_widget_get_allocation(widget, &allocation);
-    const int height = allocation.height - 2 * inset, width = allocation.width - 2 * inset;
-
-    const float mx = c->mouse_x;
-    const float my = c->mouse_y;
-
-    c->mouse_x = CLAMP(event->x - inset, 0, width) / (float)width;
-    c->mouse_y = 1.0 - CLAMP(event->y - inset, 0, height) / (float)height;
-
-    if(event->state & GDK_BUTTON1_MASK)
-    {
-      c->offset_x += (mx - c->mouse_x) / c->zoom_factor;
-      c->offset_y += (my - c->mouse_y) / c->zoom_factor;
-
-      c->offset_x = CLAMP(c->offset_x, 0.f, (c->zoom_factor - 1.f) / c->zoom_factor);
-      c->offset_y = CLAMP(c->offset_y, 0.f, (c->zoom_factor - 1.f) / c->zoom_factor);
-
-      gtk_widget_queue_draw(self->widget);
-    }
-    return TRUE;
-  }
-
-  const int ch = c->channel;
-  const int nodes = p->curve_num_nodes[ch];
-  dt_iop_colorzones_node_t *curve = p->curve[ch];
-
   GtkAllocation allocation;
   gtk_widget_get_allocation(widget, &allocation);
 
   const int height = allocation.height - 2 * inset;
   const int width = allocation.width - 2 * inset;
+
+  const int ch = c->channel;
+  const int nodes = p->curve_num_nodes[ch];
+  dt_iop_colorzones_node_t *curve = p->curve[ch];
 
   const double old_m_x = c->mouse_x;
   const double old_m_y = fabs(c->mouse_y);
@@ -1624,9 +1786,8 @@ static gboolean _area_motion_notify_callback(GtkWidget *widget, GdkEventMotion *
       const float dy = _mouse_to_curve(c->mouse_y - translate_mouse_y, c->zoom_factor, c->offset_y)
                        - _mouse_to_curve(old_m_y - translate_mouse_y, c->zoom_factor, c->offset_y);
 
-      if(c->color_picker.current_picker == DT_IOP_COLORZONES_PICK_SET_VALUES)
-        dt_iop_color_picker_reset(self, TRUE);
-      return _move_point_internal(self, widget, dx, dy, event->state);
+      dt_iop_color_picker_reset(self, TRUE);
+      return _move_point_internal(self, widget, c->selected, dx, dy, event->state);
     }
   }
 
@@ -1637,9 +1798,8 @@ static gboolean _area_motion_notify_callback(GtkWidget *widget, GdkEventMotion *
       if(c->x_move < 0)
       {
         dt_iop_colorzones_get_params(p, c, c->channel, c->mouse_x, c->mouse_y, c->mouse_radius);
-        if(c->color_picker.current_picker == DT_IOP_COLORZONES_PICK_SET_VALUES)
-          dt_iop_color_picker_reset(self, TRUE);
-        dt_dev_add_history_item(darktable.develop, self, TRUE);
+        dt_iop_color_picker_reset(self, TRUE);
+        dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
       }
     }
     else if(event->y > height)
@@ -1647,10 +1807,10 @@ static gboolean _area_motion_notify_callback(GtkWidget *widget, GdkEventMotion *
       c->x_move = 0;
       const int bands = p->curve_num_nodes[c->channel];
       const float mouse_x = _mouse_to_curve(c->mouse_x, c->zoom_factor, c->offset_x);
-      float dist = fabs(p->curve[c->channel][0].x - mouse_x);
+      float dist = fabsf(p->curve[c->channel][0].x - mouse_x);
       for(int k = 1; k < bands; k++)
       {
-        const float d2 = fabs(p->curve[c->channel][k].x - mouse_x);
+        const float d2 = fabsf(p->curve[c->channel][k].x - mouse_x);
         if(d2 < dist)
         {
           c->x_move = k;
@@ -1675,9 +1835,8 @@ static gboolean _area_motion_notify_callback(GtkWidget *widget, GdkEventMotion *
         // no vertex was close, create a new one!
         c->selected = _add_node(curve, &p->curve_num_nodes[ch], linx, liny);
 
-        if(c->color_picker.current_picker == DT_IOP_COLORZONES_PICK_SET_VALUES)
-          dt_iop_color_picker_reset(self, TRUE);
-        dt_dev_add_history_item(darktable.develop, self, TRUE);
+        dt_iop_color_picker_reset(self, TRUE);
+        dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
       }
     }
     else
@@ -1715,20 +1874,18 @@ static gboolean _area_button_press_callback(GtkWidget *widget, GdkEventButton *e
   dt_iop_colorzones_params_t *p = (dt_iop_colorzones_params_t *)self->params;
   dt_iop_colorzones_params_t *d = (dt_iop_colorzones_params_t *)self->default_params;
 
-  if(darktable.develop->darkroom_skip_mouse_events) return TRUE;
-
   int ch = c->channel;
   int nodes = p->curve_num_nodes[ch];
   dt_iop_colorzones_node_t *curve = p->curve[ch];
 
   if(event->button == 1)
   {
-    if(c->edit_by_area && event->type != GDK_2BUTTON_PRESS && (event->state & GDK_CONTROL_MASK) != GDK_CONTROL_MASK)
+    if(c->edit_by_area && event->type != GDK_2BUTTON_PRESS && !dt_modifier_is(event->state, GDK_CONTROL_MASK))
     {
       c->dragging = 1;
       return TRUE;
     }
-    else if(event->type == GDK_BUTTON_PRESS && (event->state & GDK_CONTROL_MASK) == GDK_CONTROL_MASK
+    else if(event->type == GDK_BUTTON_PRESS && dt_modifier_is(event->state, GDK_CONTROL_MASK)
             && nodes < DT_IOP_COLORZONES_MAXNODES && (c->selected == -1 || c->edit_by_area))
     {
       // if we are not on a node -> add a new node at the current x of the pointer and y of the curve at that x
@@ -1778,9 +1935,8 @@ static gboolean _area_button_press_callback(GtkWidget *widget, GdkEventButton *e
           if(dist < min) c->selected = selected;
         }
 
-        if(c->color_picker.current_picker == DT_IOP_COLORZONES_PICK_SET_VALUES)
-          dt_iop_color_picker_reset(self, TRUE);
-        dt_dev_add_history_item(darktable.develop, self, TRUE);
+        dt_iop_color_picker_reset(self, TRUE);
+        dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
         gtk_widget_queue_draw(self->widget);
       }
 
@@ -1791,18 +1947,14 @@ static gboolean _area_button_press_callback(GtkWidget *widget, GdkEventButton *e
       // reset current curve
       p->curve_num_nodes[ch] = d->curve_num_nodes[ch];
       p->curve_type[ch] = d->curve_type[ch];
-      for(int k = 0; k < DT_IOP_COLORZONES_MAXNODES; k++)
-      {
-        p->curve[c->channel][k].x = d->curve[c->channel][k].x;
-        p->curve[c->channel][k].y = d->curve[c->channel][k].y;
-      }
+      _reset_nodes(p, c->channel,
+                   p->splines_version == DT_IOP_COLORZONES_SPLINES_V1 || p->channel != DT_IOP_COLORZONES_h);
 
       c->selected = -2; // avoid motion notify re-inserting immediately.
       dt_bauhaus_combobox_set(c->interpolator, p->curve_type[ch]);
 
-      if(c->color_picker.current_picker == DT_IOP_COLORZONES_PICK_SET_VALUES)
-        dt_iop_color_picker_reset(self, TRUE);
-      dt_dev_add_history_item(darktable.develop, self, TRUE);
+      dt_iop_color_picker_reset(self, TRUE);
+      dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
       gtk_widget_queue_draw(self->widget);
 
       return TRUE;
@@ -1810,7 +1962,7 @@ static gboolean _area_button_press_callback(GtkWidget *widget, GdkEventButton *e
   }
   else if(event->button == 3 && c->selected >= 0)
   {
-    if(c->selected == 0 || c->selected == nodes - 1)
+    if((c->selected == 0 || c->selected == nodes - 1) && p->splines_version == DT_IOP_COLORZONES_SPLINES_V1)
     {
       if(p->channel == DT_IOP_COLORZONES_h)
       {
@@ -1826,33 +1978,16 @@ static gboolean _area_button_press_callback(GtkWidget *widget, GdkEventButton *e
         curve[c->selected].x = reset_value;
       }
 
-      if(c->color_picker.current_picker == DT_IOP_COLORZONES_PICK_SET_VALUES)
-        dt_iop_color_picker_reset(self, TRUE);
+      dt_iop_color_picker_reset(self, TRUE);
       gtk_widget_queue_draw(self->widget);
-      dt_dev_add_history_item(darktable.develop, self, TRUE);
+      dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
       return TRUE;
     }
 
-    // ctrl+right click reset the node to y-zero
-    if((event->state & GDK_CONTROL_MASK) == GDK_CONTROL_MASK)
-    {
-      curve[c->selected].y = 0.5f;
-    }
-    // right click deletes the node
-    else
-    {
-      for(int k = c->selected; k < nodes - 1; k++)
-      {
-        curve[k].x = curve[k + 1].x;
-        curve[k].y = curve[k + 1].y;
-      }
-      p->curve_num_nodes[ch]--;
-    }
+    // right click deletes the node, ctrl+right click reset the node to y-zero
+    _delete_node(self, curve, &p->curve_num_nodes[ch], c->selected, dt_modifier_is(event->state, GDK_CONTROL_MASK));
     c->selected = -2; // avoid re-insertion of that point immediately after this
 
-    if(c->color_picker.current_picker == DT_IOP_COLORZONES_PICK_SET_VALUES) dt_iop_color_picker_reset(self, TRUE);
-    gtk_widget_queue_draw(self->widget);
-    dt_dev_add_history_item(darktable.develop, self, TRUE);
     return TRUE;
   }
 
@@ -1861,8 +1996,6 @@ static gboolean _area_button_press_callback(GtkWidget *widget, GdkEventButton *e
 
 static gboolean _area_button_release_callback(GtkWidget *widget, GdkEventButton *event, gpointer user_data)
 {
-  if(darktable.develop->darkroom_skip_mouse_events) return TRUE;
-
   if(event->button == 1)
   {
     dt_iop_module_t *self = (dt_iop_module_t *)user_data;
@@ -1875,8 +2008,6 @@ static gboolean _area_button_release_callback(GtkWidget *widget, GdkEventButton 
 
 static gboolean _area_enter_notify_callback(GtkWidget *widget, GdkEventCrossing *event, dt_iop_module_t *self)
 {
-  if(darktable.develop->darkroom_skip_mouse_events) return TRUE;
-
   dt_iop_colorzones_gui_data_t *c = (dt_iop_colorzones_gui_data_t *)self->gui_data;
   c->mouse_y = fabs(c->mouse_y);
   gtk_widget_queue_draw(widget);
@@ -1885,8 +2016,6 @@ static gboolean _area_enter_notify_callback(GtkWidget *widget, GdkEventCrossing 
 
 static gboolean _area_leave_notify_callback(GtkWidget *widget, GdkEventCrossing *event, dt_iop_module_t *self)
 {
-  if(darktable.develop->darkroom_skip_mouse_events) return TRUE;
-
   dt_iop_colorzones_gui_data_t *c = (dt_iop_colorzones_gui_data_t *)self->gui_data;
   // for fluxbox
   c->mouse_y = -fabs(c->mouse_y);
@@ -1909,9 +2038,7 @@ static gboolean _area_key_press_callback(GtkWidget *widget, GdkEventKey *event, 
 {
   dt_iop_colorzones_gui_data_t *c = (dt_iop_colorzones_gui_data_t *)self->gui_data;
 
-  if(darktable.develop->darkroom_skip_mouse_events) return TRUE;
-
-  if(c->selected < 0) return TRUE;
+  if(c->selected < 0) return FALSE;
 
   int handled = 0;
   float dx = 0.0f, dy = 0.0f;
@@ -1936,81 +2063,46 @@ static gboolean _area_key_press_callback(GtkWidget *widget, GdkEventKey *event, 
     dx = -DT_IOP_COLORZONES_DEFAULT_STEP;
   }
 
-  if(!handled) return TRUE;
+  if(!handled) return FALSE;
 
-  if(c->color_picker.current_picker == DT_IOP_COLORZONES_PICK_SET_VALUES) dt_iop_color_picker_reset(self, TRUE);
-  return _move_point_internal(self, widget, dx, dy, event->state);
+  dt_iop_color_picker_reset(self, TRUE);
+  return _move_point_internal(self, widget, c->selected, dx, dy, event->state);
 }
 
 static void _channel_tabs_switch_callback(GtkNotebook *notebook, GtkWidget *page, guint page_num,
                                           dt_iop_module_t *self)
 {
-  if(self->dt->gui->reset) return;
+  if(darktable.gui->reset) return;
   dt_iop_colorzones_gui_data_t *c = (dt_iop_colorzones_gui_data_t *)self->gui_data;
   dt_iop_colorzones_params_t *p = (dt_iop_colorzones_params_t *)self->params;
 
   c->channel = (dt_iop_colorzones_channel_t)page_num;
 
-  const int reset = self->dt->gui->reset;
-  self->dt->gui->reset = 1;
+  ++darktable.gui->reset;
 
   dt_bauhaus_combobox_set(c->interpolator, p->curve_type[c->channel]);
 
-  self->dt->gui->reset = reset;
+  --darktable.gui->reset;
 
-  if(c->color_picker.current_picker == DT_IOP_COLORZONES_PICK_SET_VALUES) dt_iop_color_picker_reset(self, TRUE);
-  if(c->display_mask) dt_dev_reprocess_center(self->dev);
+  dt_iop_color_picker_reset(self, TRUE);
+  if(c->display_mask)
+    dt_dev_pixelpipe_update_history_main(self->dev);
   gtk_widget_queue_draw(self->widget);
 }
 
-static gboolean _color_picker_callback_button_press(GtkWidget *widget, GdkEventButton *e, dt_iop_module_t *module)
+
+void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
 {
-  if(darktable.gui->reset) return FALSE;
-
-  dt_iop_colorzones_gui_data_t *c = (dt_iop_colorzones_gui_data_t *)module->gui_data;
-  dt_iop_color_picker_t *color_picker = &c->color_picker;
-
-  if(widget == c->colorpicker)
-    color_picker->kind = DT_COLOR_PICKER_POINT_AREA;
-  else
-    color_picker->kind = DT_COLOR_PICKER_AREA;
-
-  GdkModifierType modifiers = gtk_accelerator_get_default_mod_mask();
-  if((e->state & modifiers) == GDK_CONTROL_MASK) // flat=0, lower=-1, upper=1
-    c->picker_set_upper_lower = 1;
-  else if((e->state & modifiers) == GDK_SHIFT_MASK)
-    c->picker_set_upper_lower = -1;
-  else
-    c->picker_set_upper_lower = 0;
-
-  return dt_iop_color_picker_callback_button_press(widget, e, color_picker);
-}
-
-static void _select_by_callback(GtkWidget *widget, dt_iop_module_t *self)
-{
-  if(self->dt->gui->reset) return;
   dt_iop_colorzones_params_t *p = (dt_iop_colorzones_params_t *)self->params;
   dt_iop_colorzones_gui_data_t *g = (dt_iop_colorzones_gui_data_t *)self->gui_data;
 
-  memcpy(p, self->default_params, sizeof(dt_iop_colorzones_params_t));
-  p->channel = 2 - (dt_iop_colorzones_channel_t)dt_bauhaus_combobox_get(widget);
-
-  if(g->color_picker.current_picker == DT_IOP_COLORZONES_PICK_SET_VALUES) dt_iop_color_picker_reset(self, TRUE);
-  if(g->display_mask) _reset_display_selection(self);
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-  gtk_widget_queue_draw(self->widget);
-}
-
-static void _strength_changed_callback(GtkWidget *slider, dt_iop_module_t *self)
-{
-  if(self->dt->gui->reset) return;
-  dt_iop_colorzones_params_t *p = (dt_iop_colorzones_params_t *)self->params;
-  dt_iop_colorzones_gui_data_t *g = (dt_iop_colorzones_gui_data_t *)self->gui_data;
-
-  p->strength = dt_bauhaus_slider_get(slider);
-
-  if(g->color_picker.current_picker == DT_IOP_COLORZONES_PICK_SET_VALUES) dt_iop_color_picker_reset(self, TRUE);
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  if(w == g->select_by)
+  {
+    _reset_parameters(p, p->channel, p->splines_version);
+    if(g->display_mask) _reset_display_selection(self);
+    gtk_widget_queue_draw(GTK_WIDGET(g->area));
+    gtk_widget_queue_draw(GTK_WIDGET(g->bottom_area));
+  }
 }
 
 static void _interpolator_callback(GtkWidget *widget, dt_iop_module_t *self)
@@ -2028,8 +2120,8 @@ static void _interpolator_callback(GtkWidget *widget, dt_iop_module_t *self)
   else if(combo == 2)
     p->curve_type[g->channel] = MONOTONE_HERMITE;
 
-  if(g->color_picker.current_picker == DT_IOP_COLORZONES_PICK_SET_VALUES) dt_iop_color_picker_reset(self, TRUE);
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  dt_iop_color_picker_reset(self, TRUE);
+  dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
   gtk_widget_queue_draw(GTK_WIDGET(g->area));
 }
 
@@ -2040,19 +2132,6 @@ static void _edit_by_area_callback(GtkWidget *widget, dt_iop_module_t *self)
 
   g->edit_by_area = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(widget));
 
-  gtk_widget_queue_draw(GTK_WIDGET(g->area));
-}
-
-static void _mode_callback(GtkWidget *widget, dt_iop_module_t *self)
-{
-  if(darktable.gui->reset) return;
-  dt_iop_colorzones_params_t *p = (dt_iop_colorzones_params_t *)self->params;
-  dt_iop_colorzones_gui_data_t *g = (dt_iop_colorzones_gui_data_t *)self->gui_data;
-
-  p->mode = dt_bauhaus_combobox_get(widget);
-
-  if(g->color_picker.current_picker == DT_IOP_COLORZONES_PICK_SET_VALUES) dt_iop_color_picker_reset(self, TRUE);
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
   gtk_widget_queue_draw(GTK_WIDGET(g->area));
 }
 
@@ -2067,10 +2146,9 @@ static void _display_mask_callback(GtkToggleButton *togglebutton, dt_iop_module_
   {
     dt_control_log(_("cannot display masks when the blending mask is displayed"));
 
-    const int reset = darktable.gui->reset;
-    darktable.gui->reset = 1;
+    ++darktable.gui->reset;
     gtk_toggle_button_set_active(togglebutton, FALSE);
-    darktable.gui->reset = reset;
+    --darktable.gui->reset;
     return;
   }
 
@@ -2078,14 +2156,13 @@ static void _display_mask_callback(GtkToggleButton *togglebutton, dt_iop_module_
 
   if(module->off) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(module->off), 1);
   dt_iop_request_focus(module);
-
-  dt_dev_reprocess_center(module->dev);
+  dt_dev_pixelpipe_update_history_main(module->dev);
 }
 
-static void _iop_color_picker_apply(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece)
+void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
   dt_iop_colorzones_gui_data_t *g = (dt_iop_colorzones_gui_data_t *)self->gui_data;
-  if(g->color_picker.current_picker == DT_IOP_COLORZONES_PICK_SET_VALUES)
+  if(picker == g->colorpicker_set_values)
   {
     dt_iop_colorzones_params_t *p = (dt_iop_colorzones_params_t *)self->params;
     dt_iop_colorzones_params_t *d = (dt_iop_colorzones_params_t *)self->default_params;
@@ -2103,9 +2180,18 @@ static void _iop_color_picker_apply(dt_iop_module_t *self, dt_dev_pixelpipe_iop_
       curve[k].y = d->curve[ch_curve][k].y;
     }
 
+    const GdkModifierType state = dt_key_modifier_state();
+    int picker_set_upper_lower; // flat=0, lower=-1, upper=1
+    if(dt_modifier_is(state, GDK_CONTROL_MASK))
+      picker_set_upper_lower = 1;
+    else if(dt_modifier_is(state, GDK_SHIFT_MASK))
+      picker_set_upper_lower = -1;
+    else
+      picker_set_upper_lower = 0;
+
     // now add 5 nodes: feather, min, center, max, feather
     const float feather = 0.02f;
-    const float increment = 0.1f * g->picker_set_upper_lower;
+    const float increment = 0.1f * picker_set_upper_lower;
     float x = 0.f;
 
     if(ch_val == DT_IOP_COLORZONES_L)
@@ -2150,46 +2236,9 @@ static void _iop_color_picker_apply(dt_iop_module_t *self, dt_dev_pixelpipe_iop_
     x += feather;
     if(x > 0.f && x < 1.f) _add_node(curve, &p->curve_num_nodes[ch_curve], x, .5f);
 
-    // avoid recursion
-    self->picker->skip_apply = TRUE;
-
-    dt_dev_add_history_item(darktable.develop, self, TRUE);
+    dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
   }
 
-  dt_control_queue_redraw_widget(self->widget);
-}
-
-static int _iop_color_picker_get_set(dt_iop_module_t *self, GtkWidget *button)
-{
-  dt_iop_colorzones_gui_data_t *g = (dt_iop_colorzones_gui_data_t *)self->gui_data;
-  const int current_picker = g->color_picker.current_picker;
-
-  g->color_picker.current_picker = DT_IOP_COLORZONES_PICK_NONE;
-
-  if(button == g->colorpicker)
-    g->color_picker.current_picker = DT_IOP_COLORZONES_PICK_COLORPICK;
-  else if(button == g->colorpicker_set_values)
-    g->color_picker.current_picker = DT_IOP_COLORZONES_PICK_SET_VALUES;
-
-  if(current_picker == g->color_picker.current_picker)
-    return DT_COLOR_PICKER_ALREADY_SELECTED;
-  else
-    return g->color_picker.current_picker;
-}
-
-static void _iop_color_picker_update(dt_iop_module_t *self)
-{
-  dt_iop_colorzones_gui_data_t *g = (dt_iop_colorzones_gui_data_t *)self->gui_data;
-  const int which_colorpicker = g->color_picker.current_picker;
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->colorpicker),
-                               which_colorpicker == DT_IOP_COLORZONES_PICK_COLORPICK);
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->colorpicker_set_values),
-                               which_colorpicker == DT_IOP_COLORZONES_PICK_SET_VALUES);
-
-  darktable.gui->reset = reset;
   dt_control_queue_redraw_widget(self->widget);
 }
 
@@ -2207,90 +2256,75 @@ void gui_focus(struct dt_iop_module_t *self, gboolean in)
 {
   if(!in)
   {
-    dt_iop_color_picker_reset(self, TRUE);
     _reset_display_selection(self);
   }
 }
 
 void gui_init(struct dt_iop_module_t *self)
 {
-  self->gui_data = malloc(sizeof(dt_iop_colorzones_gui_data_t));
-  dt_iop_colorzones_gui_data_t *c = (dt_iop_colorzones_gui_data_t *)self->gui_data;
-  dt_iop_colorzones_params_t *p = (dt_iop_colorzones_params_t *)self->params;
+  dt_iop_colorzones_gui_data_t *c = IOP_GUI_ALLOC(colorzones);
+  dt_iop_colorzones_params_t *p = (dt_iop_colorzones_params_t *)self->default_params;
 
-  self->histogram_cst = iop_cs_LCh;
+  self->histogram_cst = IOP_CS_LCH;
 
   c->channel = dt_conf_get_int("plugins/darkroom/colorzones/gui_channel");
   for(int ch = 0; ch < DT_IOP_COLORZONES_MAX_CHANNELS; ch++)
   {
-    c->minmax_curve[ch] = dt_draw_curve_new(0.0, 1.0, p->curve_type[ch]);
+    c->minmax_curve[ch] = dt_draw_curve_new(0.f, 1.f, p->curve_type[ch]);
     c->minmax_curve_nodes[ch] = p->curve_num_nodes[ch];
     c->minmax_curve_type[ch] = p->curve_type[ch];
 
-    (void)dt_draw_curve_add_point(c->minmax_curve[ch], p->curve[ch][p->curve_num_nodes[ch] - 2].x - 1.0,
-                                  p->curve[ch][p->curve_num_nodes[ch] - 2].y);
     for(int k = 0; k < p->curve_num_nodes[ch]; k++)
-      (void)dt_draw_curve_add_point(c->minmax_curve[ch], p->curve[ch][k].x, p->curve[ch][k].y);
-    (void)dt_draw_curve_add_point(c->minmax_curve[ch], p->curve[ch][1].x + 1.0, p->curve[ch][1].y);
+      dt_draw_curve_add_point(c->minmax_curve[ch], p->curve[ch][k].x, p->curve[ch][k].y);
   }
 
   c->mouse_x = c->mouse_y = -1.0;
   c->selected = -1;
   c->offset_x = c->offset_y = 0.f;
   c->zoom_factor = 1.f;
-  c->picker_set_upper_lower = 0;
   c->x_move = -1;
-  c->mouse_radius = 1.0 / DT_IOP_COLORZONES_BANDS;
+  c->mouse_radius = 1.f / DT_IOP_COLORZONES_BANDS;
   c->dragging = 0;
   c->edit_by_area = 0;
   c->display_mask = FALSE;
+  self->timeout_handle = 0;
 
   self->widget = gtk_box_new(GTK_ORIENTATION_VERTICAL, DT_BAUHAUS_SPACE);
-  dt_gui_add_help_link(self->widget, dt_get_help_url(self->op));
 
   // tabs
   GtkWidget *hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
   GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_box_pack_start(GTK_BOX(vbox), hbox, FALSE, FALSE, 0);
 
-  c->channel_tabs = GTK_NOTEBOOK(gtk_notebook_new());
+  c->channel_tabs = dt_ui_notebook_new();
 
-  gtk_notebook_append_page(GTK_NOTEBOOK(c->channel_tabs),
-                           GTK_WIDGET(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0)),
-                           gtk_label_new(_("lightness")));
-  gtk_notebook_append_page(GTK_NOTEBOOK(c->channel_tabs),
-                           GTK_WIDGET(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0)),
-                           gtk_label_new(_("saturation")));
-  gtk_notebook_append_page(GTK_NOTEBOOK(c->channel_tabs),
-                           GTK_WIDGET(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0)), gtk_label_new(_("hue")));
+  dt_ui_notebook_page(c->channel_tabs, N_("lightness"), NULL);
+  dt_ui_notebook_page(c->channel_tabs, N_("saturation"), NULL);
+  dt_ui_notebook_page(c->channel_tabs, N_("hue"), NULL);
 
-  gtk_widget_show_all(GTK_WIDGET(gtk_notebook_get_nth_page(c->channel_tabs, c->channel)));
-  gtk_notebook_set_current_page(GTK_NOTEBOOK(c->channel_tabs), c->channel);
+  gtk_widget_show(gtk_notebook_get_nth_page(c->channel_tabs, c->channel));
+  gtk_notebook_set_current_page(c->channel_tabs, c->channel);
   g_signal_connect(G_OBJECT(c->channel_tabs), "switch_page", G_CALLBACK(_channel_tabs_switch_callback), self);
-  gtk_box_pack_start(GTK_BOX(hbox), GTK_WIDGET(c->channel_tabs), FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(hbox), GTK_WIDGET(c->channel_tabs), TRUE, TRUE, 0);
+  gtk_box_pack_start(GTK_BOX(hbox), gtk_label_new("   "), FALSE, FALSE, 0);
 
   // color pickers
-  c->colorpicker_set_values = dtgtk_togglebutton_new(dtgtk_cairo_paint_colorpicker_set_values,
-                                                     CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
+  c->colorpicker = dt_color_picker_new_with_cst(self, DT_COLOR_PICKER_POINT_AREA, hbox, IOP_CS_LCH);
+  gtk_widget_set_tooltip_text(c->colorpicker, _("pick GUI color from image\nctrl+click or right-click to select an area"));
+  c->colorpicker_set_values = dt_color_picker_new_with_cst(self, DT_COLOR_PICKER_AREA, hbox, IOP_CS_LCH);
+  dtgtk_togglebutton_set_paint(DTGTK_TOGGLEBUTTON(c->colorpicker_set_values),
+                               dtgtk_cairo_paint_colorpicker, CPF_ALTER, NULL);
+  dt_gui_add_class(c->colorpicker_set_values, "dt_transparent_background");
+  gtk_widget_set_size_request(c->colorpicker_set_values, DT_PIXEL_APPLY_DPI(14), DT_PIXEL_APPLY_DPI(14));
   gtk_widget_set_tooltip_text(c->colorpicker_set_values, _("create a curve based on an area from the image\n"
-                                                           "click to create a flat curve\n"
-                                                           "ctrl+click to create a positive curve\n"
-                                                           "shift+click to create a negative curve"));
-  gtk_widget_set_size_request(GTK_WIDGET(c->colorpicker_set_values), DT_PIXEL_APPLY_DPI(14),
-                              DT_PIXEL_APPLY_DPI(14));
-  g_signal_connect(G_OBJECT(c->colorpicker_set_values), "button-press-event",
-                   G_CALLBACK(_color_picker_callback_button_press), self);
-  gtk_box_pack_end(GTK_BOX(hbox), GTK_WIDGET(c->colorpicker_set_values), FALSE, FALSE, 0);
-
-  c->colorpicker
-      = dtgtk_togglebutton_new(dtgtk_cairo_paint_colorpicker, CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
-  gtk_widget_set_tooltip_text(c->colorpicker, _("pick GUI color from image\nctrl+click to select an area"));
-  g_signal_connect(G_OBJECT(c->colorpicker), "button-press-event", G_CALLBACK(_color_picker_callback_button_press),
-                   self);
-  gtk_box_pack_end(GTK_BOX(hbox), c->colorpicker, FALSE, FALSE, 0);
+                                                           "drag to create a flat curve\n"
+                                                           "ctrl+drag to create a positive curve\n"
+                                                           "shift+drag to create a negative curve"));
 
   // the nice graph
-  c->area = GTK_DRAWING_AREA(dtgtk_drawing_area_new_with_aspect_ratio(1.0));
+  const float aspect = dt_conf_get_int("plugins/darkroom/colorzones/aspect_percent") / 100.0;
+  c->area = GTK_DRAWING_AREA(dtgtk_drawing_area_new_with_aspect_ratio(aspect));
+
   gtk_box_pack_start(GTK_BOX(vbox), GTK_WIDGET(c->area), TRUE, TRUE, 0);
 
   GtkWidget *dabox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
@@ -2303,16 +2337,18 @@ void gui_init(struct dt_iop_module_t *self)
   GtkWidget *hbox_select_by = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
 
   // edit by area
-  c->chk_edit_by_area = gtk_check_button_new_with_label(_("edit by area"));
+  gchar *label = N_("edit by area");
+  c->chk_edit_by_area = gtk_check_button_new_with_label(_(label));
+  gtk_label_set_ellipsize(GTK_LABEL(gtk_bin_get_child(GTK_BIN(c->chk_edit_by_area))), PANGO_ELLIPSIZE_START);
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(c->chk_edit_by_area), c->edit_by_area);
   gtk_widget_set_tooltip_text(c->chk_edit_by_area, _("edit the curve nodes by area"));
   gtk_box_pack_start(GTK_BOX(hbox_select_by), c->chk_edit_by_area, TRUE, TRUE, 0);
   g_signal_connect(G_OBJECT(c->chk_edit_by_area), "toggled", G_CALLBACK(_edit_by_area_callback), self);
 
   // display selection
-  c->bt_showmask
-      = dtgtk_togglebutton_new(dtgtk_cairo_paint_showmask, CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
-  g_object_set(G_OBJECT(c->bt_showmask), "tooltip-text", _("display selection"), (char *)NULL);
+  c->bt_showmask = dtgtk_togglebutton_new(dtgtk_cairo_paint_showmask, 0, NULL);
+  dt_gui_add_class(c->bt_showmask, "dt_transparent_background");
+  gtk_widget_set_tooltip_text(c->bt_showmask, _("display selection"));
   g_signal_connect(G_OBJECT(c->bt_showmask), "toggled", G_CALLBACK(_display_mask_callback), self);
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(c->bt_showmask), FALSE);
   gtk_box_pack_end(GTK_BOX(hbox_select_by), c->bt_showmask, FALSE, FALSE, 0);
@@ -2320,34 +2356,22 @@ void gui_init(struct dt_iop_module_t *self)
   gtk_box_pack_start(GTK_BOX(self->widget), hbox_select_by, TRUE, TRUE, 0);
 
   // select by which dimension
-  c->select_by = dt_bauhaus_combobox_new(self);
-  dt_bauhaus_widget_set_label(c->select_by, NULL, _("select by"));
+  c->select_by = dt_bauhaus_combobox_from_params(self, "channel");
+  dt_bauhaus_combobox_remove_at(c->select_by, DT_IOP_COLORZONES_MAX_CHANNELS);
   gtk_widget_set_tooltip_text(c->select_by, _("choose selection criterion, will be the abscissa in the graph"));
-  dt_bauhaus_combobox_add(c->select_by, _("hue"));
-  dt_bauhaus_combobox_add(c->select_by, _("saturation"));
-  dt_bauhaus_combobox_add(c->select_by, _("lightness"));
-  gtk_box_pack_start(GTK_BOX(self->widget), c->select_by, TRUE, TRUE, 0);
-  g_signal_connect(G_OBJECT(c->select_by), "value-changed", G_CALLBACK(_select_by_callback), (gpointer)self);
 
-  c->mode = dt_bauhaus_combobox_new(self);
-  dt_bauhaus_widget_set_label(c->mode, NULL, _("process mode"));
-  dt_bauhaus_combobox_add(c->mode, _("smooth"));
-  dt_bauhaus_combobox_add(c->mode, _("strong"));
-  gtk_box_pack_start(GTK_BOX(self->widget), c->mode, TRUE, TRUE, 0);
+  c->mode = dt_bauhaus_combobox_from_params(self, "mode");
   gtk_widget_set_tooltip_text(c->mode, _("choose between a smoother or stronger effect"));
-  g_signal_connect(G_OBJECT(c->mode), "value-changed", G_CALLBACK(_mode_callback), self);
 
-  c->strength = dt_bauhaus_slider_new_with_range(self, -200, 200.0, 10.0, p->strength, 1);
-  dt_bauhaus_slider_set_format(c->strength, "%.01f%%");
-  dt_bauhaus_widget_set_label(c->strength, NULL, _("mix"));
+  c->strength = dt_bauhaus_slider_from_params(self, "strength");
+  dt_bauhaus_slider_set_format(c->strength, "%");
   gtk_widget_set_tooltip_text(c->strength, _("make effect stronger or weaker"));
-  g_signal_connect(G_OBJECT(c->strength), "value-changed", G_CALLBACK(_strength_changed_callback), (gpointer)self);
-  gtk_box_pack_start(GTK_BOX(self->widget), c->strength, TRUE, TRUE, 0);
 
-  gtk_widget_add_events(GTK_WIDGET(c->area), GDK_POINTER_MOTION_MASK | GDK_POINTER_MOTION_HINT_MASK
-                                                 | GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK
-                                                 | GDK_LEAVE_NOTIFY_MASK | GDK_SCROLL_MASK
-                                                 | darktable.gui->scroll_mask);
+  gtk_widget_add_events(GTK_WIDGET(c->area), GDK_POINTER_MOTION_MASK
+                                           | GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK
+                                           | GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK
+                                           | darktable.gui->scroll_mask);
+  g_object_set_data(G_OBJECT(c->area), "iop-instance", self);
   gtk_widget_set_can_focus(GTK_WIDGET(c->area), TRUE);
   g_signal_connect(G_OBJECT(c->area), "draw", G_CALLBACK(_area_draw_callback), self);
   g_signal_connect(G_OBJECT(c->area), "button-press-event", G_CALLBACK(_area_button_press_callback), self);
@@ -2369,23 +2393,18 @@ void gui_init(struct dt_iop_module_t *self)
     #define CATMULL_ROM 1
     #define MONOTONE_HERMITE 2
   */
-  c->interpolator = dt_bauhaus_combobox_new(self);
-  dt_bauhaus_widget_set_label(c->interpolator, NULL, _("interpolation method"));
+  c->interpolator = dt_bauhaus_combobox_new(darktable.bauhaus, DT_GUI_MODULE(self));
+  dt_bauhaus_widget_set_label(c->interpolator, N_("interpolation method"));
   dt_bauhaus_combobox_add(c->interpolator, _("cubic spline"));
   dt_bauhaus_combobox_add(c->interpolator, _("centripetal spline"));
   dt_bauhaus_combobox_add(c->interpolator, _("monotonic spline"));
   gtk_box_pack_start(GTK_BOX(self->widget), c->interpolator, TRUE, TRUE, 0);
-  gtk_widget_set_tooltip_text(
-      c->interpolator,
+  gtk_widget_set_tooltip_text(c->interpolator,
       _("change this method if you see oscillations or cusps in the curve\n"
         "- cubic spline is better to produce smooth curves but oscillates when nodes are too close\n"
         "- centripetal is better to avoids cusps and oscillations with close nodes but is less smooth\n"
         "- monotonic is better for accuracy of pure analytical functions (log, gamma, exp)\n"));
   g_signal_connect(G_OBJECT(c->interpolator), "value-changed", G_CALLBACK(_interpolator_callback), self);
-
-  dt_iop_init_picker(&c->color_picker, self, DT_COLOR_PICKER_POINT_AREA, _iop_color_picker_get_set,
-                     _iop_color_picker_apply, _iop_color_picker_update);
-  dt_iop_color_picker_set_cst(&c->color_picker, iop_cs_LCh);
 }
 
 void gui_update(struct dt_iop_module_t *self)
@@ -2393,10 +2412,9 @@ void gui_update(struct dt_iop_module_t *self)
   dt_iop_colorzones_gui_data_t *g = (dt_iop_colorzones_gui_data_t *)self->gui_data;
   dt_iop_colorzones_params_t *p = (dt_iop_colorzones_params_t *)self->params;
 
-  dt_bauhaus_combobox_set(g->select_by, 2 - p->channel);
-  dt_bauhaus_slider_set(g->strength, p->strength);
   dt_bauhaus_combobox_set(g->interpolator, p->curve_type[g->channel]);
-  dt_bauhaus_combobox_set(g->mode, p->mode);
+
+  dt_gui_throttle_cancel(self);
 
   gtk_widget_queue_draw(self->widget);
 }
@@ -2408,15 +2426,15 @@ void gui_cleanup(struct dt_iop_module_t *self)
 
   for(int ch = 0; ch < DT_IOP_COLORZONES_MAX_CHANNELS; ch++) dt_draw_curve_destroy(c->minmax_curve[ch]);
 
-  free(self->gui_data);
-  self->gui_data = NULL;
+  dt_gui_throttle_cancel(self);
+
+  IOP_GUI_FREE;
 }
 
 void init_global(dt_iop_module_so_t *module)
 {
   const int program = 2; // basic.cl, from programs.conf
-  dt_iop_colorzones_global_data_t *gd
-      = (dt_iop_colorzones_global_data_t *)malloc(sizeof(dt_iop_colorzones_global_data_t));
+  dt_iop_colorzones_global_data_t *gd = malloc(sizeof(dt_iop_colorzones_global_data_t));
   module->data = gd;
   gd->kernel_colorzones = dt_opencl_create_kernel(program, "colorzones");
   gd->kernel_colorzones_v3 = dt_opencl_create_kernel(program, "colorzones_v3");
@@ -2429,8 +2447,7 @@ void cleanup_global(dt_iop_module_so_t *module)
   dt_opencl_free_kernel(gd->kernel_colorzones);
   dt_opencl_free_kernel(gd->kernel_colorzones_v3);
 
-  free(module->data);
-  module->data = NULL;
+  dt_free(module->data);
 }
 
 void commit_params(struct dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
@@ -2441,7 +2458,7 @@ void commit_params(struct dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pix
   dt_iop_colorzones_params_t *p = (dt_iop_colorzones_params_t *)p1;
   dt_iop_colorzones_gui_data_t *g = (dt_iop_colorzones_gui_data_t *)self->gui_data;
 
-  if(pipe->type == DT_DEV_PIXELPIPE_PREVIEW)
+  if(dt_dev_pixelpipe_has_preview_output(self->dev, pipe, NULL))
     piece->request_histogram |= (DT_REQUEST_ON);
   else
     piece->request_histogram &= ~(DT_REQUEST_ON);
@@ -2456,74 +2473,96 @@ void commit_params(struct dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pix
 #endif
 
   // display selection don't work with opencl
-  piece->process_cl_ready = (g && g->display_mask) ? 0: 1;
+  piece->process_cl_ready = (g && g->display_mask) ? 0 : 1;
   d->channel = (dt_iop_colorzones_channel_t)p->channel;
   d->mode = p->mode;
-  for(int ch = 0; ch < DT_IOP_COLORZONES_MAX_CHANNELS; ch++)
+
+  if(p->splines_version == DT_IOP_COLORZONES_SPLINES_V1)
   {
-    // take care of possible change of curve type or number of nodes (not yet implemented in UI)
-    if(d->curve_type[ch] != p->curve_type[ch] || d->curve_nodes[ch] != p->curve_num_nodes[ch])
+    for(int ch = 0; ch < DT_IOP_COLORZONES_MAX_CHANNELS; ch++)
     {
-      dt_draw_curve_destroy(d->curve[ch]);
-      d->curve[ch] = dt_draw_curve_new(0.0, 1.0, p->curve_type[ch]);
-      d->curve_nodes[ch] = p->curve_num_nodes[ch];
-      d->curve_type[ch] = p->curve_type[ch];
+      // take care of possible change of curve type or number of nodes (not yet implemented in UI)
+      if(d->curve_type[ch] != p->curve_type[ch] || d->curve_nodes[ch] != p->curve_num_nodes[ch])
+      {
+        dt_draw_curve_destroy(d->curve[ch]);
+        d->curve[ch] = dt_draw_curve_new(0.f, 1.f, p->curve_type[ch]);
+        d->curve_nodes[ch] = p->curve_num_nodes[ch];
+        d->curve_type[ch] = p->curve_type[ch];
 
-      if(d->channel == DT_IOP_COLORZONES_h)
-        (void)dt_draw_curve_add_point(d->curve[ch], p->curve[ch][p->curve_num_nodes[ch] - 2].x - 1.0,
-                                      strength(p->curve[ch][p->curve_num_nodes[ch] - 2].y, p->strength));
+        if(d->channel == DT_IOP_COLORZONES_h)
+          dt_draw_curve_add_point(d->curve[ch], p->curve[ch][p->curve_num_nodes[ch] - 2].x - 1.f,
+                                  strength(p->curve[ch][p->curve_num_nodes[ch] - 2].y, p->strength));
+        else
+          dt_draw_curve_add_point(d->curve[ch], p->curve[ch][p->curve_num_nodes[ch] - 2].x - 1.f,
+                                  strength(p->curve[ch][0].y, p->strength));
+        for(int k = 0; k < p->curve_num_nodes[ch]; k++)
+          dt_draw_curve_add_point(d->curve[ch], p->curve[ch][k].x, strength(p->curve[ch][k].y, p->strength));
+        if(d->channel == DT_IOP_COLORZONES_h)
+          dt_draw_curve_add_point(d->curve[ch], p->curve[ch][1].x + 1.f, strength(p->curve[ch][1].y, p->strength));
+        else
+          dt_draw_curve_add_point(d->curve[ch], p->curve[ch][1].x + 1.f,
+                                  strength(p->curve[ch][p->curve_num_nodes[ch] - 1].y, p->strength));
+      }
       else
-        (void)dt_draw_curve_add_point(d->curve[ch], p->curve[ch][p->curve_num_nodes[ch] - 2].x - 1.0,
-                                      strength(p->curve[ch][0].y, p->strength));
-      for(int k = 0; k < p->curve_num_nodes[ch]; k++)
-        (void)dt_draw_curve_add_point(d->curve[ch], p->curve[ch][k].x, strength(p->curve[ch][k].y, p->strength));
-      if(d->channel == DT_IOP_COLORZONES_h)
-        (void)dt_draw_curve_add_point(d->curve[ch], p->curve[ch][1].x + 1.0,
-                                      strength(p->curve[ch][1].y, p->strength));
-      else
-        (void)dt_draw_curve_add_point(d->curve[ch], p->curve[ch][1].x + 1.0,
-                                      strength(p->curve[ch][p->curve_num_nodes[ch] - 1].y, p->strength));
+      {
+        if(d->channel == DT_IOP_COLORZONES_h)
+          dt_draw_curve_set_point(d->curve[ch], 0, p->curve[ch][p->curve_num_nodes[ch] - 2].x - 1.f,
+                                  strength(p->curve[ch][p->curve_num_nodes[ch] - 2].y, p->strength));
+        else
+          dt_draw_curve_set_point(d->curve[ch], 0, p->curve[ch][p->curve_num_nodes[ch] - 2].x - 1.f,
+                                  strength(p->curve[ch][0].y, p->strength));
+        for(int k = 0; k < p->curve_num_nodes[ch]; k++)
+          dt_draw_curve_set_point(d->curve[ch], k + 1, p->curve[ch][k].x, strength(p->curve[ch][k].y, p->strength));
+        if(d->channel == DT_IOP_COLORZONES_h)
+          dt_draw_curve_set_point(d->curve[ch], p->curve_num_nodes[ch] + 1, p->curve[ch][1].x + 1.f,
+                                  strength(p->curve[ch][1].y, p->strength));
+        else
+          dt_draw_curve_set_point(d->curve[ch], p->curve_num_nodes[ch] + 1, p->curve[ch][1].x + 1.f,
+                                  strength(p->curve[ch][p->curve_num_nodes[ch] - 1].y, p->strength));
+      }
+      dt_draw_curve_calc_values(d->curve[ch], 0.f, 1.f, DT_IOP_COLORZONES_LUT_RES, NULL, d->lut[ch]);
     }
-    else
+  }
+  else
+  {
+    for(int ch = 0; ch < DT_IOP_COLORZONES_MAX_CHANNELS; ch++)
     {
-      if(d->channel == DT_IOP_COLORZONES_h)
-        dt_draw_curve_set_point(d->curve[ch], 0, p->curve[ch][p->curve_num_nodes[ch] - 2].x - 1.0,
-                                strength(p->curve[ch][p->curve_num_nodes[ch] - 2].y, p->strength));
-      else
-        dt_draw_curve_set_point(d->curve[ch], 0, p->curve[ch][p->curve_num_nodes[ch] - 2].x - 1.0,
-                                strength(p->curve[ch][0].y, p->strength));
-      for(int k = 0; k < p->curve_num_nodes[ch]; k++)
-        dt_draw_curve_set_point(d->curve[ch], k + 1, p->curve[ch][k].x, strength(p->curve[ch][k].y, p->strength));
-      if(d->channel == DT_IOP_COLORZONES_h)
-        dt_draw_curve_set_point(d->curve[ch], p->curve_num_nodes[ch] + 1, p->curve[ch][1].x + 1.0,
-                                strength(p->curve[ch][1].y, p->strength));
-      else
-        dt_draw_curve_set_point(d->curve[ch], p->curve_num_nodes[ch] + 1, p->curve[ch][1].x + 1.0,
-                                strength(p->curve[ch][p->curve_num_nodes[ch] - 1].y, p->strength));
-    }
+      if(d->curve_type[ch] != p->curve_type[ch] || d->curve_nodes[ch] != p->curve_num_nodes[ch]
+         || d->curve[ch]->c.m_numAnchors != p->curve_num_nodes[ch])
+      {
+        dt_draw_curve_destroy(d->curve[ch]);
+        d->curve[ch] = dt_draw_curve_new(0.f, 1.f, p->curve_type[ch]);
+        d->curve_nodes[ch] = p->curve_num_nodes[ch];
+        d->curve_type[ch] = p->curve_type[ch];
 
-    dt_draw_curve_calc_values(d->curve[ch], 0.0, 1.0, DT_IOP_COLORZONES_LUT_RES, NULL, d->lut[ch]);
+        for(int k = 0; k < p->curve_num_nodes[ch]; k++)
+          dt_draw_curve_add_point(d->curve[ch], p->curve[ch][k].x, strength(p->curve[ch][k].y, p->strength));
+      }
+      else
+      {
+        for(int k = 0; k < p->curve_num_nodes[ch]; k++)
+          dt_draw_curve_set_point(d->curve[ch], k, p->curve[ch][k].x, strength(p->curve[ch][k].y, p->strength));
+      }
+      dt_draw_curve_calc_values_V2(d->curve[ch], 0.f, 1.f, DT_IOP_COLORZONES_LUT_RES, NULL, d->lut[ch],
+                                   p->channel == DT_IOP_COLORZONES_h);
+    }
   }
 }
 
 void init_pipe(struct dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_colorzones_data_t *d = (dt_iop_colorzones_data_t *)malloc(sizeof(dt_iop_colorzones_data_t));
+  dt_iop_colorzones_data_t *d = dt_calloc_align(sizeof(dt_iop_colorzones_data_t));
   dt_iop_colorzones_params_t *default_params = (dt_iop_colorzones_params_t *)self->default_params;
-  piece->data = (void *)d;
+  piece->data = d;
+  piece->data_size = sizeof(dt_iop_colorzones_data_t);
 
   for(int ch = 0; ch < DT_IOP_COLORZONES_MAX_CHANNELS; ch++)
   {
-    d->curve[ch] = dt_draw_curve_new(0.0, 1.0, default_params->curve_type[ch]);
+    d->curve[ch] = dt_draw_curve_new(0.f, 1.f, default_params->curve_type[ch]);
     d->curve_nodes[ch] = default_params->curve_num_nodes[ch];
     d->curve_type[ch] = default_params->curve_type[ch];
-    (void)dt_draw_curve_add_point(d->curve[ch],
-                                  default_params->curve[ch][default_params->curve_num_nodes[ch] - 2].x - 1.0,
-                                  default_params->curve[ch][default_params->curve_num_nodes[ch] - 2].y);
     for(int k = 0; k < default_params->curve_num_nodes[ch]; k++)
-      (void)dt_draw_curve_add_point(d->curve[ch], default_params->curve[ch][k].x, default_params->curve[ch][k].y);
-    (void)dt_draw_curve_add_point(d->curve[ch], default_params->curve[ch][1].x + 1.0,
-                                  default_params->curve[ch][1].y);
+      dt_draw_curve_add_point(d->curve[ch], default_params->curve[ch][k].x, default_params->curve[ch][k].y);
   }
   d->channel = (dt_iop_colorzones_channel_t)default_params->channel;
   d->mode = default_params->mode;
@@ -2536,7 +2575,7 @@ void cleanup_pipe(struct dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev
 
   for(int ch = 0; ch < DT_IOP_COLORZONES_MAX_CHANNELS; ch++) dt_draw_curve_destroy(d->curve[ch]);
 
-  free(piece->data);
+  dt_free_align(piece->data);
   piece->data = NULL;
 }
 
@@ -2549,30 +2588,7 @@ void init(dt_iop_module_t *module)
   module->gui_data = NULL;
   module->request_histogram |= (DT_REQUEST_ON);
 
-  dt_iop_colorzones_params_t tmp;
-  for(int ch = 0; ch < DT_IOP_COLORZONES_MAX_CHANNELS; ch++)
-  {
-    tmp.curve_num_nodes[ch] = 2;
-    tmp.curve_type[ch] = MONOTONE_HERMITE; // CUBIC_SPLINE, CATMULL_ROM
-
-    for(int k = 0; k < tmp.curve_num_nodes[ch]; k++)
-    {
-      tmp.curve[ch][k].x = (float)k / (float)(tmp.curve_num_nodes[ch] - 1);
-      tmp.curve[ch][k].y = 0.5f;
-    }
-  }
-  tmp.strength = 0.0f;
-  tmp.channel = DT_IOP_COLORZONES_h;
-  tmp.mode = DT_IOP_COLORZONES_MODE_NEW;
-
-  memcpy(module->params, &tmp, sizeof(dt_iop_colorzones_params_t));
-  memcpy(module->default_params, &tmp, sizeof(dt_iop_colorzones_params_t));
-}
-
-void cleanup(dt_iop_module_t *module)
-{
-  free(module->params);
-  module->params = NULL;
+  _reset_parameters(module->default_params, DT_IOP_COLORZONES_h, DT_IOP_COLORZONES_SPLINES_V2);
 }
 
 #undef DT_IOP_COLORZONES_INSET
@@ -2584,6 +2600,8 @@ void cleanup(dt_iop_module_t *module)
 #undef DT_IOP_COLORZONES_DEFAULT_STEP
 #undef DT_IOP_COLORZONES_MIN_X_DISTANCE
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

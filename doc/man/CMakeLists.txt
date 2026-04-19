@@ -2,11 +2,11 @@
 # ADD NEW MANPAGES HERE
 ###################################
 set(MANPAGES
-  "darktable.pod"
-  "darktable-cli.pod"
-  "darktable-generate-cache.pod"
-  "darktable-cltest.pod"
-  "darktable-cmstest.pod"
+  "ansel.pod"
+  "ansel-cli.pod"
+  "ansel-generate-cache.pod"
+  "ansel-cltest.pod"
+  "ansel-cmstest.pod"
 )
 ###################################
 # THAT'S IT, NO MORE CHANGES NEEDED
@@ -25,13 +25,13 @@ macro(add_manpage pod)
   set(target ${CMAKE_CURRENT_BINARY_DIR}/${manpage})
   add_custom_command(
     OUTPUT ${target}
-    COMMAND ${CMAKE_SOURCE_DIR}/tools/makeman.sh ${source} ${CMAKE_CURRENT_SOURCE_DIR}/../../AUTHORS ${target}
-    DEPENDS ${source} ${CMAKE_CURRENT_SOURCE_DIR}/../../AUTHORS ${CMAKE_SOURCE_DIR}/tools/makeman.sh
+    COMMAND sh ${CMAKE_SOURCE_DIR}/tools/makeman.sh ${source} ${ANSEL_AUTHORS_FILE} ${target}
+    DEPENDS ${source} ${ANSEL_AUTHORS_FILE} ${CMAKE_SOURCE_DIR}/tools/makeman.sh
   )
   add_custom_target(manpage_${manpage} ALL DEPENDS ${target})
   add_dependencies(manpages manpage_${manpage})
   install(FILES ${target} DESTINATION ${CMAKE_INSTALL_MANDIR}/man1 COMPONENT DTDocuments)
-endmacro (add_manpage)
+endmacro(add_manpage)
 
 foreach(manpage ${MANPAGES})
   add_manpage(${manpage})
@@ -57,15 +57,15 @@ else()
       # create translated .pod
       add_custom_command(
         OUTPUT ${tmppod}
-        COMMAND ${po4a-translate_BIN} -f pod -m ${pod} -p ${pofile} -l ${tmppod} -k 0
+        COMMAND sh -c "${po4a-translate_BIN} -f pod -m ${pod} -p ${pofile} -l ${tmppod} -k 0"
         DEPENDS ${pofile} ${pod}
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
       )
       # turn the .pod into a manpage
       add_custom_command(
         OUTPUT ${target}
-        COMMAND ${CMAKE_SOURCE_DIR}/tools/makeman.sh ${tmppod} ${CMAKE_CURRENT_SOURCE_DIR}/../../AUTHORS ${target}
-        DEPENDS ${tmppod} ${CMAKE_CURRENT_SOURCE_DIR}/../../AUTHORS ${CMAKE_SOURCE_DIR}/tools/makeman.sh
+        COMMAND sh ${CMAKE_SOURCE_DIR}/tools/makeman.sh ${tmppod} ${ANSEL_AUTHORS_FILE} ${target}
+        DEPENDS ${tmppod} ${ANSEL_AUTHORS_FILE} ${CMAKE_SOURCE_DIR}/tools/makeman.sh
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
       )
       add_custom_target(manpage-${language}-${manpage} ALL DEPENDS ${target})

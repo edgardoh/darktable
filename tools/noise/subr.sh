@@ -1,7 +1,46 @@
-# --------------------------------------------------------------------
-# General purpose functions.
-# --------------------------------------------------------------------
-
+#   This file is part of darktable,
+#   Copyright (C) 2012-2013 Jean-Sébastien Pédron.
+#   Copyright (C) 2013 Dennis Gnad.
+#   Copyright (C) 2013 johannes hanika.
+#   Copyright (C) 2013 Pascal Obry.
+#   Copyright (C) 2015-2016 Pedro Côrte-Real.
+#   Copyright (C) 2015-2017 Tobias Ellinghaus.
+#   Copyright (C) 2016-2017 Matthieu Volat.
+#   Copyright (C) 2016-2018 Stefan Schöfegger.
+#   Copyright (C) 2017 luzpaz.
+#   Copyright (C) 2018 Andreas Schneider.
+#   Copyright (C) 2019 junkyardsparkle.
+#   Copyright (C) 2019 Wolfgang Goetz.
+#   Copyright (C) 2021-2022 Miloš Komarčević.
+#   Copyright (C) 2022 Philipp Lutz.
+#   Copyright (C) 2022 Šarūnas Burdulis.
+#   Copyright (C) 2023 Alynx Zhou.
+#   
+#   darktable is free software: you can redistribute it and/or modify
+#   it under the terms of the GNU General Public License as published by
+#   the Free Software Foundation, either version 3 of the License, or
+#   (at your option) any later version.
+#   
+#   darktable is distributed in the hope that it will be useful,
+#   but WITHOUT ANY WARRANTY; without even the implied warranty of
+#   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#   GNU General Public License for more details.
+#   
+#   You should have received a copy of the GNU General Public License
+#   along with darktable.  If not, see <http://www.gnu.org/licenses/>.
+#   
+#   
+#   
+#   
+#   
+#   
+#   
+#   
+#   
+ --------------------------------------------------------------------
+ General purpose functions.
+ --------------------------------------------------------------------
+#   
 color_ok=$'\033[32m'
 color_warning=$'\033[33m'
 color_error=$'\033[31m'
@@ -64,7 +103,7 @@ set_sed_cmd() {
 	esac
 }
 
-# Helper function to checkif a given command is available.
+# Helper function to check if a given command is available.
 #
 # Below this function, higher-level helpers which check for sets of
 # commands. They are responsible for displaying a message if a tool is
@@ -121,26 +160,17 @@ image_export_tools_installed() {
 
 	echo "--> Check for images export tools availability"
 
-	if ! tool_installed darktable-cli "
-darktable-cli (shipped with darktable 1.1 and later) is required to
+	if ! tool_installed ansel-cli "
+ansel-cli (shipped with ansel 1.1 and later) is required to
 export RAW images to jpeg and PFM files. Please install this package and
 re-run this script."; then
 		missing_tool=1
 	fi
 
 	if ! tool_installed convert "
-ImageMagick is required to check input images correctness. Please
-install this package and re-run this script."; then
-		missing_tool=1
-	fi
-
-	if ! convert --version >/dev/null 2>&1; then
-		cat 1>&2 <<EOF
-ImageMagick is required to check input images correctness. Please
-install this package and re-run this script.
-
-NOTE: You may have to remove GraphicsMagick-related packages before.
-EOF
+ImageMagick or GrahpicsMagick is required to check whether the input images
+are suitable for noise calibration.
+Please install either packages and re-run this script."; then
 		missing_tool=1
 	fi
 
@@ -202,8 +232,8 @@ profiling_tools_installed() {
 
 	echo "--> Check for profiling tools availability"
 
-	if ! tool_installed darktable-cli "
-darktable-cli (shipped with darktable 1.1 and later) is required to
+	if ! tool_installed ansel-cli "
+ansel-cli (shipped with ansel 1.1 and later) is required to
 export RAW images to jpeg and PFM files. Please install this package and
 re-run this script."; then
 		missing_tool=1
@@ -218,15 +248,15 @@ of the presets. Please install this command and re-run this script."; then
 	return $missing_tool
 }
 
-get_darktable_version() {
+get_ansel_version() {
 	local version
 
-	version=$(darktable --version | head -n 1 | cut -d' ' -f 4)
+	version=$(ansel --version | head -n 1 | cut -d' ' -f 4)
 
 	echo "$version"
 }
 
-normalize_darktable_version() {
+normalize_ansel_version() {
 	local version
 	version=$1
 
@@ -245,14 +275,14 @@ normalize_darktable_version() {
 
 	echo "$normalized"
 }
-cmp_darktable_version() {
+cmp_ansel_version() {
 	local v1 v2 cmp
 	v1=$1
 	cmp=$2
 	v2=$3
 
-	v1=$(normalize_darktable_version "$v1")
-	v2=$(normalize_darktable_version "$v2")
+	v1=$(normalize_ansel_version "$v1")
+	v2=$(normalize_ansel_version "$v2")
 
 	test "$v1" "$cmp" "$v2"
 }
@@ -266,7 +296,7 @@ get_exif_key() {
 	file=$1
 	key=$2
 
-	exiv2 -g "$key" -Pt "$file" 2>/dev/null || :
+	exiv2 -K "$key" -Pv -b "$file" 2>/dev/null | sed 's/ *$//g' || :
 }
 
 get_image_iso() {
@@ -275,7 +305,7 @@ get_image_iso() {
 
 	tool_installed exiv2
 
-	iso=$(get_exif_key "$file" Exif.Photo.ISOSpeedRatings)
+	iso=$(get_exif_key "$file" Exif.Photo.ISOSpeedRatings | grep -o '[[:digit:]]*')
 
 	if [ -z "$iso" -o "$iso" = "65535" ]; then
 		iso=$(get_exif_key "$file" Exif.Photo.RecommendedExposureIndex)
@@ -327,23 +357,26 @@ get_image_iso() {
 }
 
 get_image_camera_maker() {
-	local file maker
+	local file first_model maker
 	file=$1
 
 	tool_installed exiv2
 
 	first_model=$(echo $(get_exif_key "$file" Exif.Image.Model) | cut -d " " -f 1)
-	if [ "$first_model" = "PENTAX" ]; then
-		maker="Pentax"
+	if [ "$first_model" = "PENTAX" ] || [ "$first_model" = "RICOH" ]; then
+		maker=$first_model
 	else
-	  maker=$(get_exif_key "$file" Exif.Image.Make)
-	  maker=$(echo $maker | cut -c 1)$(echo $maker | cut -c 2- | cut -d " " -f 1 | tr "[A-Z]" "[a-z]")
+		maker=$(get_exif_key "$file" Exif.Image.Make)
+	fi
+	if [ "$maker" != "DJI" ] && [ "$maker" != "LGE" ]; then
+		# ensure name is capitalized
+		maker=$(echo $maker | cut -c 1 | tr "[a-z]" "[A-Z]")$(echo $maker | cut -c 2- | cut -d " " -f 1 | tr "[A-Z]" "[a-z]")
 	fi
 	echo $maker
 }
 
 get_image_camera_model() {
-	local file model
+	local file first_maker model first_model
 	file=$1
 
 	tool_installed exiv2
@@ -397,7 +430,7 @@ EOF
 
 	camera=$(get_camera_name)
 	subdir=$(echo $camera | $sed 's/[^a-zA-Z0-9_]+/-/g')
-	profiling_dir="/var/tmp/darktable-noise-profiling/$subdir/profiling"
+	profiling_dir="/var/tmp/ansel-noise-profiling/$subdir/profiling"
 	test -d "$profiling_dir" || mkdir -p "$profiling_dir"
 }
 
@@ -454,11 +487,12 @@ export_large_jpeg() {
 	input=$1
 	output=$2
 	xmp="$input.xmp"
-
-	tool_installed darktable-cli
+	xmp_profiling="$scriptdir/profiling-shot.xmp"
+	
+	tool_installed ansel-cli
 
 	rm -f "$output" "$xmp"
-	darktable-cli "$input" "$output" 1>/dev/null 2>&1
+	ansel-cli "$input" "$xmp_profiling" "$output" --core --conf plugins/lighttable/export/iccprofile=image --conf plugins/lighttable/export/style=none --apply-custom-presets false
 	rm -f "$xmp"
 }
 
@@ -480,21 +514,30 @@ check_exposure() {
 
 	ret=0
 
-	# See: http://www.imagemagick.org/discourse-server/viewtopic.php?f=1&t=19805
-	# and https://www.imagemagick.org/script/architecture.php#tera-pixel for the temporary-path thing
-	convert_flags="-define registry:temporary-path=${inputdir}/tmp -channel RGB -threshold 99% -separate -append"
+	# This is a discussion about how to check which percentile of pixels falls within 
+	# a certain luminosity histogram range with GrahpicsImage:
+	# https://sourceforge.net/p/graphicsmagick/discussion/250738/thread/f64160afbd
+	pixel_percentile=80 # range: [0; 65536] in Image/GraphicsMagick
+	convert_flags_im="-process analyze= -format %[mean] info:-"
+	convert_flags_gm="-process analyze= -format %[BrightnessMean] info:-"
 
-	over=$(convert "$input" $convert_flags -format "%[mean]" info: | cut -f1 -d.)
-	if [ "$over" -a "$over" -lt 80 ]; then
-		# Image not over-exposed.
-		echo "${color_error}\"$orig\" not over-exposed ($over)${color_reset}"
+	if convert -version | grep ImageMagick &>/dev/null; then
+		over=$(convert -threshold 99% "$input" $convert_flags_im | awk '{ print int($1) }')
+		under=$(convert -negate -threshold 99% "$input" $convert_flags_im | awk '{ print int($1) }')
+	else
+		over=$(convert -threshold 99% "$input" $convert_flags_gm | awk '{ print int($1) }')
+		under=$(convert -negate -threshold 99% "$input" $convert_flags_gm | awk '{ print int($1) }')
+	fi
+
+	if [ "$over" ] && [ "$over" -lt $pixel_percentile ]; then
+		# Image does not contain sufficient over-exposed pixels.
+		echo "${color_error}\"$orig\" not sufficiently over-exposed ($over / $pixel_percentile) ${color_reset}"
 		ret=1
 	fi
 
-	under=$(convert "$input" -negate $convert_flags -format "%[mean]" info: | cut -f1 -d.)
-	if [ "$under" -a "$under" -lt 80 ]; then
-		# Image not under-exposed.
-		echo "${color_error}\"$orig\" not under-exposed ($under)${color_reset}"
+	if [ "$under" ] && [ "$under" -lt $pixel_percentile ]; then
+		# Image does not contain sufficient under-exposed pixels.
+		echo "${color_error}\"$orig\" not sufficiently under-exposed ($under / $pixel_percentile) ${color_reset}"
 		ret=1
 	fi
 

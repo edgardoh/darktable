@@ -1,22 +1,24 @@
 /*
     This file is part of darktable,
-    copyright (c) 2012 johannes hanika.
-
+    Copyright (C) 2012 johannes hanika.
+    Copyright (C) 2012 Michal Babej.
+    Copyright (C) 2012-2013, 2016 Ulrich Pegelow.
+    Copyright (C) 2021 Hanno Schwalm.
+    Copyright (C) 2022 Dan Horák.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
-
-#pragma OPENCL EXTENSION cl_khr_global_int32_base_atomics : enable
 
 #include "common.h"
 
@@ -64,10 +66,10 @@ atomic_add_f(
     // the following is equivalent to old_val.f = *val. however, as according to the opencl standard
     // we can not rely on global buffer val to be consistently cached (relaxed memory consistency) we 
     // access it via a slower but consistent atomic operation.
-    old_val.i = atom_add(ival, 0);
+    old_val.i = atomic_add(ival, 0);
     new_val.f = old_val.f + delta;
   }
-  while (atom_cmpxchg (ival, old_val.i, new_val.i) != old_val.i);
+  while (atomic_cmpxchg (ival, old_val.i, new_val.i) != old_val.i);
 #endif
 }
 
@@ -380,7 +382,7 @@ slice(
         grid[gi+ox+oz]    * (       fx) * (1.0f - fy) * (       fz) +
         grid[gi+oy+oz]    * (1.0f - fx) * (       fy) * (       fz) +
         grid[gi+ox+oy+oz] * (       fx) * (       fy) * (       fz);
-  pixel.x = L + norm * Ldiff;
+  pixel.x = max(0.0f, L + norm * Ldiff);
   write_imagef (out, (int2)(x, y), pixel);
 }
 

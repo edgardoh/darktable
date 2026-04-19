@@ -1,17 +1,25 @@
 /*
     This file is part of darktable,
-    copyright (c) 2013-2016 tobias ellinghaus.
-
+    Copyright (C) 2013-2014, 2016 Tobias Ellinghaus.
+    Copyright (C) 2014 Pascal de Bruijn.
+    Copyright (C) 2014, 2016-2017 Roman Lebedev.
+    Copyright (C) 2016 Kai-Uwe Behrmann.
+    Copyright (C) 2017 Matthias Andree.
+    Copyright (C) 2020-2021 Pascal Obry.
+    Copyright (C) 2021 Ralf Brown.
+    Copyright (C) 2022 Aurélien PIERRE.
+    Copyright (C) 2022 Martin Bařinka.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -21,10 +29,11 @@
   Dependencies: libX11, libXrandr, liblcms2, libglib and optionally libcolord
   Compile with something like this:
     gcc -W -Wall -std=c99 `pkg-config --cflags --libs glib-2.0 lcms2 colord x11 xrandr` \
-        -DHAVE_X11 -DHAVE_COLORD -Ddarktable_package_version=\"'standalone'\" main.c -o darktable-cmstest
+        -DHAVE_X11 -DHAVE_COLORD -Ddarktable_package_version=\"'standalone'\" main.c -o ansel-cmstest
 */
 
 #ifdef HAVE_CONFIG_H
+#include "common/darktable.h"
 #include "config.h"
 #endif
 
@@ -74,10 +83,10 @@ char *get_profile_description(unsigned char *data, long data_size)
   gchar *utf8 = NULL;
   char *result = NULL;
 
-  if(!data || data_size == 0) return NULL;
+  if(IS_NULL_PTR(data) || data_size == 0) return NULL;
 
   cmsHPROFILE p = cmsOpenProfileFromMem(data, data_size);
-  if(!p) return NULL;
+  if(IS_NULL_PTR(p)) return NULL;
 
   size = cmsGetProfileInfoASCII(p, cmsInfoDescription, "en", "US", NULL, 0);
   if(size == 0) goto error;
@@ -95,21 +104,21 @@ char *get_profile_description(unsigned char *data, long data_size)
     size = cmsGetProfileInfo(p, cmsInfoDescription, "en", "US", wbuf, sizeof(wchar_t) * size);
     if(size == 0) goto error;
     utf8 = g_ucs4_to_utf8((gunichar *)wbuf, -1, NULL, NULL, NULL);
-    if(!utf8) goto error;
+    if(IS_NULL_PTR(utf8)) goto error;
     result = g_strdup(utf8);
   }
 
-  free(buf);
-  free(wbuf);
-  g_free(utf8);
+  dt_free(buf);
+  dt_free(wbuf);
+  dt_free(utf8);
   cmsCloseProfile(p);
   return result;
 
 error:
   if(buf) result = g_strdup(buf); // better a little weird than totally borked
-  free(buf);
-  free(wbuf);
-  g_free(utf8);
+  dt_free(buf);
+  dt_free(wbuf);
+  dt_free(utf8);
   cmsCloseProfile(p);
   return result;
 }
@@ -133,7 +142,7 @@ static gint sort_monitor_list(gconstpointer a, gconstpointer b)
 
 int main(int argc __attribute__((unused)), char *arg[] __attribute__((unused)))
 {
-  printf("darktable-cmstest version %s\n", darktable_package_version);
+  printf("ansel-cmstest version %s\n", darktable_package_version);
 #ifndef HAVE_X11
   printf("this executable doesn't do anything for non-X11 systems currently\n");
   return EXIT_FAILURE;
@@ -146,9 +155,9 @@ int main(int argc __attribute__((unused)), char *arg[] __attribute__((unused)))
 #endif // HAVE_COLORD
 
 #ifdef USE_COLORDGTK
-  printf("darktable itself was built with colord support enabled\n");
+  printf("ansel itself was built with colord support enabled\n");
 #else
-  printf("darktable itself was built without colord support\n");
+  printf("ansel itself was built without colord support\n");
 #endif // USE_COLORDGTK
 
   printf("\n");
@@ -182,7 +191,7 @@ int main(int argc __attribute__((unused)), char *arg[] __attribute__((unused)))
     g_strlcpy(disp_name, ":0.0", sizeof(disp_name));
 
   Display *display = XOpenDisplay(disp_name);
-  if(display == NULL)
+  if(IS_NULL_PTR(display))
   {
     fprintf(stderr, "can't open display `%s'\n", XDisplayName(disp_name));
     return EXIT_FAILURE;
@@ -205,7 +214,7 @@ int main(int argc __attribute__((unused)), char *arg[] __attribute__((unused)))
       for(int crtc = 0; crtc < rsrc->ncrtc; crtc++)
       {
         XRRCrtcInfo *crtc_info = XRRGetCrtcInfo(display, rsrc, rsrc->crtcs[crtc]);
-        if(!crtc_info)
+        if(IS_NULL_PTR(crtc_info))
           continue;
 
         if(crtc_info->mode != None && crtc_info->noutput > 0)
@@ -238,7 +247,7 @@ int main(int argc __attribute__((unused)), char *arg[] __attribute__((unused)))
       {
         XRROutputInfo *output_info = NULL;
         XRRCrtcInfo *crtc_info = XRRGetCrtcInfo(display, rsrc, rsrc->crtcs[crtc]);
-        if(!crtc_info)
+        if(IS_NULL_PTR(crtc_info))
         {
           printf("can't get CRTC info for screen %d CRTC %d\n", screen, crtc);
           goto end;
@@ -268,7 +277,7 @@ int main(int argc __attribute__((unused)), char *arg[] __attribute__((unused)))
         }
 
         output_info = XRRGetOutputInfo(display, rsrc, crtc_info->outputs[output]);
-        if(!output_info)
+        if(IS_NULL_PTR(output_info))
         {
           printf("can't get output info for screen %d CRTC %d output %d\n", screen, crtc, output);
           goto end;
@@ -304,7 +313,7 @@ int main(int argc __attribute__((unused)), char *arg[] __attribute__((unused)))
         monitor->is_primary = is_primary;
         monitor->atom_id = atom_id++;
         monitor->name = g_strdup(output_info->name);
-        monitor_list = g_list_append(monitor_list, monitor);
+        monitor_list = g_list_prepend(monitor_list, monitor);
 
 end:
         XRRFreeCrtcInfo(crtc_info);
@@ -356,7 +365,7 @@ end:
 #ifdef HAVE_COLORD
   // and also the profile from colord
   CdClient *client = cd_client_new();
-  if(!client || !cd_client_connect_sync(client, NULL, NULL))
+  if(IS_NULL_PTR(client) || !cd_client_connect_sync(client, NULL, NULL))
   {
     fprintf(stderr, "error connecting to colord\n");
   }
@@ -411,7 +420,7 @@ end:
 #else // HAVE_COLORD
     char *colord_filename = monitor->colord_filename ? monitor->colord_filename : "(none)",
          *colord_description;
-    if(monitor->colord_filename == NULL
+    if(IS_NULL_PTR(monitor->colord_filename)
        || g_file_test(monitor->colord_filename, G_FILE_TEST_IS_REGULAR) == FALSE)
     {
       colord_description = g_strdup("(file not found)");
@@ -439,7 +448,7 @@ end:
                                : "the X atom and colord returned different profiles";
       tmp = get_profile_description(tmp_data, size);
       colord_description = tmp ? tmp : g_strdup("(none)");
-      g_free(tmp_data);
+      dt_free(tmp_data);
     }
 #endif // HAVE_COLORD
 
@@ -453,9 +462,9 @@ end:
     printf("\tcolord:\t\"%s\"\n\t\tdescription: %s\n", colord_filename, colord_description);
 #endif
 
-    g_free(x_atom_description);
+    dt_free(x_atom_description);
 #ifdef HAVE_COLORD
-    g_free(colord_description);
+    dt_free(colord_description);
 #endif
 
   }
@@ -478,14 +487,15 @@ end:
   for(GList *iter = monitor_list; iter; iter = g_list_next(iter))
   {
     monitor_t *monitor = (monitor_t *)iter->data;
-    g_free(monitor->name);
-    g_free(monitor->x_atom_name);
+    dt_free(monitor->name);
+    dt_free(monitor->x_atom_name);
     XFree(monitor->x_atom_data);
 #ifdef HAVE_COLORD
-    g_free(monitor->colord_filename);
+    dt_free(monitor->colord_filename);
 #endif
   }
-  g_list_free_full(monitor_list, g_free);
+  g_list_free_full(monitor_list, dt_free_gpointer);
+  monitor_list = NULL;
 
   return EXIT_SUCCESS;
 
@@ -493,6 +503,8 @@ end:
 }
 
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

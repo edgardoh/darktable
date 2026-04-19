@@ -1,19 +1,51 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2012 johannes hanika.
-    copyright (c) 2011 henrik andersson.
-    copyright (c) 2012 tobias ellinghaus.
-
+    Copyright (C) 2009-2013 johannes hanika.
+    Copyright (C) 2010-2012 Henrik Andersson.
+    Copyright (C) 2011 Edouard Gomez.
+    Copyright (C) 2011-2012 Jérémy Rosen.
+    Copyright (C) 2011 Robert Bieber.
+    Copyright (C) 2011 Rostyslav Pidgornyi.
+    Copyright (C) 2011-2014, 2016, 2018-2019 Tobias Ellinghaus.
+    Copyright (C) 2011-2017 Ulrich Pegelow.
+    Copyright (C) 2012-2013, 2019-2021 Aldric Renaudin.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2013, 2018-2022 Pascal Obry.
+    Copyright (C) 2013-2016 Roman Lebedev.
+    Copyright (C) 2013 Simon Spannagel.
+    Copyright (C) 2014, 2021 Dan Torop.
+    Copyright (C) 2014 Mikhail Trishchenkov.
+    Copyright (C) 2016 Pedro Côrte-Real.
+    Copyright (C) 2017-2019 Edgardo Hoszowski.
+    Copyright (C) 2019-2020 Heiko Bauke.
+    Copyright (C) 2020, 2022-2026 Aurélien PIERRE.
+    Copyright (C) 2020, 2022 Chris Elston.
+    Copyright (C) 2020-2022 Diederik Ter Rahe.
+    Copyright (C) 2020 Harold le Clément de Saint-Marcq.
+    Copyright (C) 2020 Philippe Weyland.
+    Copyright (C) 2020-2021 Ralf Brown.
+    Copyright (C) 2021-2022 Hanno Schwalm.
+    Copyright (C) 2021 Marco.
+    Copyright (C) 2021 Mark-64.
+    Copyright (C) 2021 Paolo DePetrillo.
+    Copyright (C) 2021 Sakari Kapanen.
+    Copyright (C) 2022 luzpaz.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 Philipp Lutz.
+    Copyright (C) 2023 Luca Zulberti.
+    Copyright (C) 2024-2025 Alynx Zhou.
+    Copyright (C) 2025 Guillaume Stutin.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -23,21 +55,43 @@
 #include <gmodule.h>
 #include <gtk/gtk.h>
 #include <sched.h>
+#include <stddef.h>
 #include <stdint.h>
 
-/** region of interest */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/**
+ * @brief Region of interest passed through the pixelpipe.
+ *
+ * @details `scale` must stay consistent with `x`, `y`, `width` and `height`,
+ * which all describe the same raster ROI seen by the current pipeline stage.
+ */
 typedef struct dt_iop_roi_t
 {
   int x, y, width, height;
-  float scale;
+  double scale;
 } dt_iop_roi_t;
+
+#ifdef __cplusplus
+}
+#endif
 
 #include "common/darktable.h"
 #include "common/introspection.h"
+#include "common/gui_module_api.h"
 #include "common/opencl.h"
+
 #include "control/settings.h"
 #include "develop/pixelpipe.h"
 #include "dtgtk/togglebutton.h"
+#include "gui/gtk.h"
+#include "gui/gui_throttle.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 struct dt_develop_t;
 struct dt_dev_pixelpipe_t;
@@ -51,25 +105,44 @@ typedef enum dt_iop_module_header_icons_t
   IOP_MODULE_SWITCH = 0,
   IOP_MODULE_ICON,
   IOP_MODULE_LABEL,
+  IOP_MODULE_MASK,
   IOP_MODULE_INSTANCE,
   IOP_MODULE_RESET,
   IOP_MODULE_PRESETS,
   IOP_MODULE_LAST
 } dt_iop_module_header_icons_t;
 
+/**
+ * @brief Get the size of one current-grid pixel in full-resolution image pixels.
+ *
+ * @details `pipe->iscale` tracks how much the pipeline input was already
+ * downsampled when the mipmap cache selected the source buffer. `roi_in->scale`
+ * then applies the per-module raster scaling on top of that buffer. Modules
+ * that author radii or frequencies in original-image pixels should derive
+ * their current working scale from this ratio and clamp it locally only when
+ * they explicitly want to avoid magnifying the effect above 100%.
+ *
+ * @param pipe current pixelpipe input contract.
+ * @param roi_in input ROI currently processed by the module.
+ *
+ * @return float current-grid pixel footprint expressed in full-resolution image
+ * pixels.
+ */
+float dt_dev_get_module_scale(const struct dt_dev_pixelpipe_t *pipe, const dt_iop_roi_t *roi_in);
+
 /** module group */
 typedef enum dt_iop_group_t
 {
   IOP_GROUP_NONE = 0,
-  IOP_GROUP_BASIC = 1 << 0,
-  IOP_GROUP_TONE = 1 << 1,
-  IOP_GROUP_COLOR = 1 << 2,
-  IOP_GROUP_CORRECT = 1 << 3,
-  IOP_GROUP_EFFECT = 1 << 4,
-  IOP_SPECIAL_GROUP_ACTIVE_PIPE = 1 << 5,
-  IOP_SPECIAL_GROUP_USER_DEFINED = 1 << 6
+  IOP_GROUP_TONES = 1,
+  IOP_GROUP_FILM = 2,
+  IOP_GROUP_COLOR = 3,
+  IOP_GROUP_REPAIR = 4,
+  IOP_GROUP_SHARPNESS = 5,
+  IOP_GROUP_EFFECTS = 6,
+  IOP_GROUP_TECHNICAL= 7,
+  IOP_GROUP_LAST
 } dt_iop_group_t;
-#define IOP_GROUP_ALL (IOP_GROUP_BASIC | IOP_GROUP_COLOR | IOP_GROUP_CORRECT | IOP_GROUP_EFFECT)
 
 /** module tags */
 typedef enum dt_iop_tags_t
@@ -93,59 +166,61 @@ typedef enum dt_iop_flags_t
   IOP_FLAGS_INCLUDE_IN_STYLES = 1 << 0,
   IOP_FLAGS_SUPPORTS_BLENDING = 1 << 1, // Does provide blending modes
   IOP_FLAGS_DEPRECATED = 1 << 2,
-  IOP_FLAGS_BLEND_ONLY_LIGHTNESS
-  = 1 << 3, // Does only blend with L-channel in Lab space. Keeps a, b of original image.
-  IOP_FLAGS_ALLOW_TILING = 1 << 4, // Does allow tile-wise processing (valid for CPU and GPU processing)
-  IOP_FLAGS_HIDDEN = 1 << 5,       // Hide the iop from userinterface
-  IOP_FLAGS_TILING_FULL_ROI
-  = 1 << 6, // Tiling code has to expect arbitrary roi's for this module (incl. flipping, mirroring etc.)
-  IOP_FLAGS_ONE_INSTANCE = 1 << 7, // The module doesn't support multiple instances
-  IOP_FLAGS_PREVIEW_NON_OPENCL
-  = 1 << 8, // Preview pixelpipe of this module must not run on GPU but always on CPU
-  IOP_FLAGS_NO_HISTORY_STACK = 1 << 9, // This iop will never show up in the history stack
-  IOP_FLAGS_NO_MASKS = 1 << 10,         // The module doesn't support masks (used with SUPPORT_BLENDING)
-  IOP_FLAGS_FENCE = 1 << 11              // No module can be moved pass this one
+  IOP_FLAGS_ALLOW_TILING = 1 << 3, // Does allow tile-wise processing (valid for CPU and GPU processing)
+  IOP_FLAGS_HIDDEN = 1 << 4,       // Hide the iop from userinterface
+  IOP_FLAGS_TILING_FULL_ROI = 1 << 5, // Tiling code has to expect arbitrary roi's for this module (incl. flipping, mirroring etc.)
+  IOP_FLAGS_ONE_INSTANCE = 1 << 6,       // The module doesn't support multiple instances
+  IOP_FLAGS_PREVIEW_NON_OPENCL = 1 << 7, // Preview pixelpipe of this module must not run on GPU but always on CPU
+  IOP_FLAGS_NO_HISTORY_STACK = 1 << 8,   // This iop will never show up in the history stack
+  IOP_FLAGS_NO_MASKS = 1 << 9,          // The module doesn't support masks (used with SUPPORT_BLENDING)
+  IOP_FLAGS_UNSAFE_COPY = 1 << 11,       // Unsafe to copy as part of history
+  IOP_FLAGS_GUIDES_SPECIAL_DRAW = 1 << 12, // handle the grid drawing directly
+  IOP_FLAGS_INTERNAL_MASKS = 1 << 13     // Module uses masks internally, outside of blendops. This advertises the need to commit them to history unconditionnaly.
 } dt_iop_flags_t;
 
-/** status of a module*/
-typedef enum dt_iop_module_state_t
+typedef struct dt_iop_gui_data_t
 {
-  dt_iop_state_HIDDEN = 0, // keep first
-  dt_iop_state_ACTIVE,
-  dt_iop_state_FAVORITE,
-  dt_iop_state_LAST
+  // "base type" for all dt_iop_XXXX_gui_data_t types used by iops
+  // to avoid compiler error about different sizes of empty structs between C and C++, we need at least one member
+  int dummy;
+} dt_iop_gui_data_t;
 
-} dt_iop_module_state_t;
-
-typedef void dt_iop_gui_data_t;
 typedef void dt_iop_data_t;
 typedef void dt_iop_global_data_t;
 
 /** color picker request */
 typedef enum dt_dev_request_colorpick_flags_t
 {
-  DT_REQUEST_COLORPICK_OFF = 0,         // off
-  DT_REQUEST_COLORPICK_MODULE = 1 << 0, // requested by module (should take precedence)
-  DT_REQUEST_COLORPICK_BLEND = 1 << 1   // requested by parametric blending gui
+  DT_REQUEST_COLORPICK_OFF = 0,   // off
+  DT_REQUEST_COLORPICK_MODULE = 1 // requested by module (should take precedence)
 } dt_dev_request_colorpick_flags_t;
 
 /** colorspace enums, must be in synch with dt_iop_colorspace_type_t in color_conversion.cl */
 typedef enum dt_iop_colorspace_type_t
 {
-  iop_cs_NONE = -1,
-  iop_cs_RAW = 0,
-  iop_cs_Lab = 1,
-  iop_cs_rgb = 2,
-  iop_cs_LCh = 3,
-  iop_cs_HSL = 4
+  IOP_CS_NONE = -1,
+  IOP_CS_RAW = 0,
+  IOP_CS_LAB = 1,
+  IOP_CS_RGB = 2,
+  IOP_CS_LCH = 3,
+  IOP_CS_HSL = 4,
+  IOP_CS_JZCZHZ = 5,
+  IOP_CS_RGB_DISPLAY = 6,
 } dt_iop_colorspace_type_t;
 
+static inline gboolean dt_iop_colorspace_is_rgb(const dt_iop_colorspace_type_t cst)
+{
+  return cst == IOP_CS_RGB || cst == IOP_CS_RGB_DISPLAY;
+}
+
 /** part of the module which only contains the cached dlopen stuff. */
-struct dt_iop_module_so_t;
-struct dt_iop_module_t;
 typedef struct dt_iop_module_so_t
 {
-  // !!! MUST BE KEPT IN SYNC WITH src/iop/iop_api.h !!!
+  // Needs to stay on top for casting
+  dt_gui_module_t common_fields;
+
+#define INCLUDE_API_FROM_MODULE_H
+#include "iop/iop_api.h"
 
   /** opened module. */
   GModule *module;
@@ -155,137 +230,23 @@ typedef struct dt_iop_module_so_t
    * read-only then. */
   dt_iop_global_data_t *data;
   /** gui is also only inited once at startup. */
-  dt_iop_gui_data_t *gui_data;
+//  dt_iop_gui_data_t *gui_data;
   /** which results in this widget here, too. */
-  GtkWidget *widget;
-  /** button used to show/hide this module in the plugin list. */
-  dt_iop_module_state_t state;
 
-  /** this initializes static, hardcoded presets for this module and is called only once per run of dt. */
-  void (*init_presets)(struct dt_iop_module_so_t *self);
-  /** called once per module, at startup. */
-  void (*init_global)(struct dt_iop_module_so_t *self);
-  /** called once per module, at shutdown. */
-  void (*cleanup_global)(struct dt_iop_module_so_t *self);
-  /** called once per module, at startup. */
-  int (*introspection_init)(struct dt_iop_module_so_t *self, int api_version);
+  int (*process_plain)(struct dt_iop_module_t *self, const struct dt_dev_pixelpipe_t *pipe,
+                       const struct dt_dev_pixelpipe_iop_t *piece, const void *const i, void *const o);
 
-  /** callbacks, loaded once, referenced by the instances. */
-  int (*version)();
-  const char *(*name)();
-  int (*default_group)();
-  int (*flags)();
-
-  const char *(*description)();
-
-  int (*operation_tags)();
-  int (*operation_tags_filter)();
-
-  /** what do the iop want as an input? */
-  void (*input_format)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_t *pipe,
-                       struct dt_dev_pixelpipe_iop_t *piece, struct dt_iop_buffer_dsc_t *dsc);
-  /** what will it output? */
-  void (*output_format)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_t *pipe,
-                        struct dt_dev_pixelpipe_iop_t *piece, struct dt_iop_buffer_dsc_t *dsc);
-
-  /** what default colorspace this iop use? */
-  int (*default_colorspace)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_t *pipe,
-                       struct dt_dev_pixelpipe_iop_t *piece);
-  /** what input colorspace it expects? */
-  int (*input_colorspace)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_t *pipe,
-                       struct dt_dev_pixelpipe_iop_t *piece);
-  /** what will it output? */
-  int (*output_colorspace)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_t *pipe,
-                        struct dt_dev_pixelpipe_iop_t *piece);
-  /** what colorspace the blend module operates with? */
-  int (*blend_colorspace)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_t *pipe,
-                        struct dt_dev_pixelpipe_iop_t *piece);
-
-  void (*tiling_callback)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece,
-                          const struct dt_iop_roi_t *roi_in, const struct dt_iop_roi_t *roi_out,
-                          struct dt_develop_tiling_t *tiling);
-
-  void (*gui_reset)(struct dt_iop_module_t *self);
-  void (*gui_update)(struct dt_iop_module_t *self);
-  void (*gui_init)(struct dt_iop_module_t *self);
-  void (*gui_cleanup)(struct dt_iop_module_t *self);
-  void (*gui_post_expose)(struct dt_iop_module_t *self, cairo_t *cr, int32_t width, int32_t height,
-                          int32_t pointerx, int32_t pointery);
-  void (*gui_focus)(struct dt_iop_module_t *self, gboolean in);
-  /** Optional callback for keyboard accelerators */
-  void (*init_key_accels)(struct dt_iop_module_so_t *so);
-  void (*original_init_key_accels)(struct dt_iop_module_so_t *so);
-  void (*connect_key_accels)(struct dt_iop_module_t *self);
-  void (*original_connect_key_accels)(struct dt_iop_module_t *self);
-  void (*disconnect_key_accels)(struct dt_iop_module_t *self);
-  GSList *(*mouse_actions)(struct dt_iop_module_t *self);
-
-  int (*mouse_leave)(struct dt_iop_module_t *self);
-  int (*mouse_moved)(struct dt_iop_module_t *self, double x, double y, double pressure, int which);
-  int (*button_released)(struct dt_iop_module_t *self, double x, double y, int which, uint32_t state);
-  int (*button_pressed)(struct dt_iop_module_t *self, double x, double y, double pressure, int which,
-                        int type, uint32_t state);
-  int (*scrolled)(struct dt_iop_module_t *self, double x, double y, int up, uint32_t state);
-  void (*configure)(struct dt_iop_module_t *self, int width, int height);
-
-  void (*init)(struct dt_iop_module_t *self); // this MUST set params_size!
-  void (*original_init)(struct dt_iop_module_t *self);
-  void (*cleanup)(struct dt_iop_module_t *self);
-  void (*init_pipe)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_t *pipe,
-                    struct dt_dev_pixelpipe_iop_t *piece);
-  void (*commit_params)(struct dt_iop_module_t *self, dt_iop_params_t *params,
-                        struct dt_dev_pixelpipe_t *pipe, struct dt_dev_pixelpipe_iop_t *piece);
-  void (*change_image)(struct dt_iop_module_t *self);
-  void (*reload_defaults)(struct dt_iop_module_t *self);
-  void (*cleanup_pipe)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_t *pipe,
-                       struct dt_dev_pixelpipe_iop_t *piece);
-  void (*modify_roi_in)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece,
-                        const struct dt_iop_roi_t *roi_out, struct dt_iop_roi_t *roi_in);
-  void (*modify_roi_out)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece,
-                         struct dt_iop_roi_t *roi_out, const struct dt_iop_roi_t *roi_in);
-  int (*legacy_params)(struct dt_iop_module_t *self, const void *const old_params, const int old_version,
-                       void *new_params, const int new_version);
-  // allow to select a shape inside an iop
-  void (*masks_selection_changed)(struct dt_iop_module_t *self, const int form_selected_id);
-
-  void (*process)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece, const void *const i,
-                  void *const o, const struct dt_iop_roi_t *const roi_in,
-                  const struct dt_iop_roi_t *const roi_out);
-  void (*process_tiling)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece,
-                         const void *const i, void *const o, const struct dt_iop_roi_t *const roi_in,
-                         const struct dt_iop_roi_t *const roi_out, const int bpp);
-  void (*process_plain)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece,
-                        const void *const i, void *const o, const struct dt_iop_roi_t *const roi_in,
-                        const struct dt_iop_roi_t *const roi_out);
-  void (*process_sse2)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece,
-                       const void *const i, void *const o, const struct dt_iop_roi_t *const roi_in,
-                       const struct dt_iop_roi_t *const roi_out);
-  int (*process_cl)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece, const void *const i,
-                    void *const o, const struct dt_iop_roi_t *const roi_in,
-                    const struct dt_iop_roi_t *const roi_out);
-  int (*process_tiling_cl)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece,
-                           const void *const i, void *const o, const struct dt_iop_roi_t *const roi_in,
-                           const struct dt_iop_roi_t *const roi_out, const int bpp);
-
-  int (*distort_transform)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece, float *points,
-                           size_t points_count);
-  int (*distort_backtransform)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece,
-                               float *points, size_t points_count);
-  void (*distort_mask)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece, const float *const in,
-                       float *const out, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out);
-
-  // introspection related callbacks
+  // introspection related data
   gboolean have_introspection;
-  dt_introspection_t *(*get_introspection)();
-  dt_introspection_field_t *(*get_introspection_linear)();
-  void *(*get_p)(const void *param, const char *name);
-  dt_introspection_field_t *(*get_f)(const char *name);
-
 } dt_iop_module_so_t;
 
 typedef struct dt_iop_module_t
 {
-  // !!! MUST BE KEPT IN SYNC WITH src/iop/iop_api.h !!!
+  // Needs to stay on top for casting
+  dt_gui_module_t common_fields;
+
+#define INCLUDE_API_FROM_MODULE_H
+#include "iop/iop_api.h"
 
   /** opened module. */
   GModule *module;
@@ -294,7 +255,7 @@ typedef struct dt_iop_module_t
   /** used to identify this module in the history stack. */
   int32_t instance;
   /** order of the module on the pipe. the pipe will be sorted by iop_order. */
-  double iop_order;
+  int iop_order;
   /** module sets this if the enable checkbox should be hidden. */
   int32_t hide_enable_button;
   /** set to DT_REQUEST_COLORPICK_MODULE if you want an input color picked during next eval. gui mode only. */
@@ -305,17 +266,12 @@ typedef struct dt_iop_module_t
   int request_mask_display;
   /** set to 1 if you want the blendif mask to be suppressed in the module in focus. gui mode only. */
   int32_t suppress_mask;
-  /** color picker proxys */
-  struct dt_iop_color_picker_t *picker;
-  struct dt_iop_color_picker_t *blend_picker;
-  /** bounding box in which the mean color is requested. */
-  float color_picker_box[4];
-  /** single point to pick if in point mode */
-  float color_picker_point[2];
+  /** set to 1 if the pipeline cache needs to be bypassed for downstream modules starting from this module*/
+  gboolean bypass_cache;
   /** place to store the picked color of module input. */
-  float picked_color[4], picked_color_min[4], picked_color_max[4];
+  dt_aligned_pixel_t picked_color, picked_color_min, picked_color_max;
   /** place to store the picked color of module output (before blending). */
-  float picked_output_color[4], picked_output_color_min[4], picked_output_color_max[4];
+  dt_aligned_pixel_t picked_output_color, picked_output_color_min, picked_output_color_max;
   /** pointer to pre-module histogram data; if available: histogram_bins_count bins with 4 channels each */
   uint32_t *histogram;
   /** stats of captured histogram */
@@ -323,24 +279,30 @@ typedef struct dt_iop_module_t
   /** maximum levels in histogram, one per channel */
   uint32_t histogram_max[4];
   /** requested colorspace for the histogram, valid options are:
-   * iop_cs_NONE: module colorspace
-   * iop_cs_LCh: for Lab modules
+   * IOP_CS_NONE: module colorspace
+   * IOP_CS_LCH: for Lab modules
    */
   dt_iop_colorspace_type_t histogram_cst;
   /** scale the histogram so the middle grey is at .5 */
   int histogram_middle_grey;
-  /** reference for dlopened libs. */
-  darktable_t *dt;
   /** the module is used in this develop module. */
   struct dt_develop_t *dev;
   /** non zero if this node should be processed. */
-  int32_t enabled, default_enabled;
+  gboolean enabled;
+  /** Legacy default-enabled modules that left no history if user didn't changed params, prior to Darktable 3.0
+   * These modules will be forced enabled even for existing histories, when initing new histories.
+   * Disabling them (if allowed) will require another history step.
+  */
+  gboolean default_enabled;
+
+  gboolean workflow_enabled;
   /** parameters for the operation. will be replaced by history revert. */
   dt_iop_params_t *params, *default_params;
   /** size of individual params struct. */
   int32_t params_size;
   /** parameters needed if a gui is attached. will be NULL if in export/batch mode. */
   dt_iop_gui_data_t *gui_data;
+  dt_pthread_mutex_t gui_lock;
   /** other stuff that may be needed by the module, not only in gui mode. */
   dt_iop_global_data_t *global_data;
   /** blending params */
@@ -353,7 +315,9 @@ typedef struct dt_iop_module_t
           maps dt_iop_module_t* -> id
       */
       GHashTable *users;
-      /** the masks this module has to offer. maps id -> name */
+      /** the masks this module has to offer. maps id -> name.
+       * So for there is only one mask per module and its id is always 0.
+      */
       GHashTable *masks;
     } source;
     struct {
@@ -368,7 +332,8 @@ typedef struct dt_iop_module_t
   GtkDarktableToggleButton *off;
   /** this is the module header, contains label and buttons */
   GtkWidget *header;
-
+  /** this is the module mask indicator, inside header */
+  GtkWidget *mask_indicator;
   /** expander containing the widget and flag to store expanded state */
   GtkWidget *expander;
   gboolean expanded;
@@ -378,10 +343,11 @@ typedef struct dt_iop_module_t
   GtkWidget *presets_button;
   /** fusion slider */
   GtkWidget *fusion_slider;
-  /** list of closures: show, enable/disable */
-  GSList *accel_closures;
-  GSList *accel_closures_local;
-  gboolean local_closures_connected;
+
+  /** show/hide guide button and combobox */
+  GtkWidget *guides_toggle;
+  GtkWidget *guides_combo;
+
   /** the corresponding SO object */
   dt_iop_module_so_t *so;
 
@@ -392,180 +358,66 @@ typedef struct dt_iop_module_t
   gboolean multi_show_up;
   gboolean multi_show_down;
   gboolean multi_show_new;
-  GtkWidget *duplicate_button;
   GtkWidget *multimenu_button;
 
-  /** version of the parameters in the database. */
-  int (*version)();
-  /** get name of the module, to be translated. */
-  const char *(*name)();
-  /** get the default group this module belongs to. */
-  int (*default_group)();
-  /** get the iop module flags. */
-  int (*flags)();
+  /** delayed-event handling */
+  guint timeout_handle;
 
-  /** get a descriptive text used for example in a tooltip in more modules */
-  const char *(*description)();
-
-  int (*operation_tags)();
-
-  int (*operation_tags_filter)();
-  void (*input_format)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_t *pipe,
-                       struct dt_dev_pixelpipe_iop_t *piece, struct dt_iop_buffer_dsc_t *dsc);
-  /** what will it output? */
-  void (*output_format)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_t *pipe,
-                        struct dt_dev_pixelpipe_iop_t *piece, struct dt_iop_buffer_dsc_t *dsc);
-
-  /** what default colorspace this iop use? */
-  int (*default_colorspace)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_t *pipe,
-                       struct dt_dev_pixelpipe_iop_t *piece);
-  /** what input colorspace it expects? */
-  int (*input_colorspace)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_t *pipe,
-                       struct dt_dev_pixelpipe_iop_t *piece);
-  /** what will it output? */
-  int (*output_colorspace)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_t *pipe,
-                        struct dt_dev_pixelpipe_iop_t *piece);
-  /** what colorspace the blend module operates with? */
-  int (*blend_colorspace)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_t *pipe,
-                        struct dt_dev_pixelpipe_iop_t *piece);
-
-  /** report back info for tiling: memory usage and overlap. Memory usage: factor * input_size + overhead */
-  void (*tiling_callback)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece,
-                          const struct dt_iop_roi_t *roi_in, const struct dt_iop_roi_t *roi_out,
-                          struct dt_develop_tiling_t *tiling);
-
-  /** callback methods for gui. */
-  /** synch gtk interface with gui params, if necessary. */
-  void (*gui_update)(struct dt_iop_module_t *self);
-  /** reset ui to defaults */
-  void (*gui_reset)(struct dt_iop_module_t *self);
-  /** construct widget. */
-  void (*gui_init)(struct dt_iop_module_t *self);
-  /** destroy widget. */
-  void (*gui_cleanup)(struct dt_iop_module_t *self);
-  /** optional method called after darkroom expose. */
-  void (*gui_post_expose)(struct dt_iop_module_t *self, cairo_t *cr, int32_t width, int32_t height,
-                          int32_t pointerx, int32_t pointery);
-  /** optional callback to be notified if the module acquires gui focus/loses it. */
-  void (*gui_focus)(struct dt_iop_module_t *self, gboolean in);
-
-  /** optional event callbacks */
-  int (*mouse_leave)(struct dt_iop_module_t *self);
-  int (*mouse_moved)(struct dt_iop_module_t *self, double x, double y, double pressure, int which);
-  int (*button_released)(struct dt_iop_module_t *self, double x, double y, int which, uint32_t state);
-  int (*button_pressed)(struct dt_iop_module_t *self, double x, double y, double pressure, int which,
-                        int type, uint32_t state);
-  int (*key_pressed)(struct dt_iop_module_t *self, uint16_t which);
-  int (*scrolled)(struct dt_iop_module_t *self, double x, double y, int up, uint32_t state);
-  void (*configure)(struct dt_iop_module_t *self, int width, int height);
-
-  void (*init)(struct dt_iop_module_t *self); // this MUST set params_size!
-  void (*original_init)(struct dt_iop_module_t *self);
-  void (*cleanup)(struct dt_iop_module_t *self);
-  /** this inits the piece of the pipe, allocing piece->data as necessary. */
-  void (*init_pipe)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_t *pipe,
-                    struct dt_dev_pixelpipe_iop_t *piece);
-  /** this resets the params to factory defaults. used at the beginning of each history synch. */
-  /** this commits (a mutex will be locked to synch pipe/gui) the given history params to the pixelpipe piece.
-   */
-  void (*commit_params)(struct dt_iop_module_t *self, dt_iop_params_t *params,
-                        struct dt_dev_pixelpipe_t *pipe, struct dt_dev_pixelpipe_iop_t *piece);
-  /** this is the chance to update default parameters, after the full raw is loaded. */
-  void (*reload_defaults)(struct dt_iop_module_t *self);
-  /** called after the image has changed in darkroom */
-  void (*change_image)(struct dt_iop_module_t *self);
-  /** this destroys all resources needed by the piece of the pixelpipe. */
-  void (*cleanup_pipe)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_t *pipe,
-                       struct dt_dev_pixelpipe_iop_t *piece);
-  void (*modify_roi_in)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece,
-                        const struct dt_iop_roi_t *roi_out, struct dt_iop_roi_t *roi_in);
-  void (*modify_roi_out)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece,
-                         struct dt_iop_roi_t *roi_out, const struct dt_iop_roi_t *roi_in);
-  int (*legacy_params)(struct dt_iop_module_t *self, const void *const old_params, const int old_version,
-                       void *new_params, const int new_version);
-  // allow to select a shape inside an iop
-  void (*masks_selection_changed)(struct dt_iop_module_t *self, const int form_selected_id);
-
-  /** this is the temp homebrew callback to operations.
-    * x,y, and scale are just given for orientation in the framebuffer. i and o are
-    * scaled to the same size width*height and contain a max of 3 floats. other color
-    * formats may be filled by this callback, if the pipeline can handle it. */
-  /** the simplest variant of process(). you can only use OpenMP SIMD here, no intrinsics */
-  void (*process)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece, const void *const i,
-                  void *const o, const struct dt_iop_roi_t *const roi_in,
-                  const struct dt_iop_roi_t *const roi_out);
-  /** a tiling variant of process(). */
-  void (*process_tiling)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece,
-                         const void *const i, void *const o, const struct dt_iop_roi_t *const roi_in,
-                         const struct dt_iop_roi_t *const roi_out, const int bpp);
-  /** WARNING: in IOP implementation, it is called process()!!! */
-  /** the simplest variant of process(). you can only use OpenMP SIMD here, no intrinsics */
-  void (*process_plain)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece,
-                        const void *const i, void *const o, const struct dt_iop_roi_t *const roi_in,
-                        const struct dt_iop_roi_t *const roi_out);
-  /** a variant process(), that can contain SSE2 intrinsics. */
-  void (*process_sse2)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece,
-                       const void *const i, void *const o, const struct dt_iop_roi_t *const roi_in,
-                       const struct dt_iop_roi_t *const roi_out);
-  /** the opencl equivalent of process(). */
-  int (*process_cl)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece, const void *const i,
-                    void *const o, const struct dt_iop_roi_t *const roi_in,
-                    const struct dt_iop_roi_t *const roi_out);
-  /** a tiling variant of process_cl(). */
-  int (*process_tiling_cl)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece,
-                           const void *const i, void *const o, const struct dt_iop_roi_t *const roi_in,
-                           const struct dt_iop_roi_t *const roi_out, const int bpp);
-
-  /** this functions are used for distort iop
-   * points is an array of float {x1,y1,x2,y2,...}
-   * size is 2*points_count */
-  /** points before the iop is applied => point after processed */
-  int (*distort_transform)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece, float *points,
-                           size_t points_count);
-  /** reverse points after the iop is applied => point before process */
-  int (*distort_backtransform)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece,
-                               float *points, size_t points_count);
-  /** apply the image distortion to a single channel float buffer. only needed by iops that distort the image */
-  void (*distort_mask)(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece, const float *const in,
-                       float *const out, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out);
-
-  /** Key accelerator registration callbacks */
-  void (*connect_key_accels)(struct dt_iop_module_t *self);
-  void (*original_connect_key_accels)(struct dt_iop_module_t *self);
-  void (*disconnect_key_accels)(struct dt_iop_module_t *self);
-  GSList *(*mouse_actions)(struct dt_iop_module_t *self);
+  int (*process_plain)(struct dt_iop_module_t *self, const struct dt_dev_pixelpipe_t *pipe,
+                       const struct dt_dev_pixelpipe_iop_t *piece, const void *const i, void *const o);
 
   // introspection related data
   gboolean have_introspection;
-  dt_introspection_t *(*get_introspection)();
-  dt_introspection_field_t *(*get_introspection_linear)();
-  void *(*get_p)(const void *param, const char *name);
-  dt_introspection_field_t *(*get_f)(const char *name);
+
+  // parameters hash
+  uint64_t hash;
+
+  // blendop hash
+  // Ideally, this would be added to struct dt_develop_blend_params_t *blendop
+  // but since blendops are dumped to DB as a memory blob, we can't change their length
+  // without updating version (aka breaking backwards compatibility), and this minor
+  // stuff is not worth it.
+  uint64_t blendop_hash;
 
 } dt_iop_module_t;
 
 /** loads and inits the modules in the plugins/ directory. */
-void dt_iop_load_modules_so();
+void dt_iop_load_modules_so(void);
 /** cleans up the dlopen refs. */
-void dt_iop_unload_modules_so();
+void dt_iop_unload_modules_so(void);
 /** load a module for a given .so */
 int dt_iop_load_module_by_so(dt_iop_module_t *module, dt_iop_module_so_t *so, struct dt_develop_t *dev);
-/** returns a list of instances referencing stuff loaded in load_modules_so. */
-GList *dt_iop_load_modules_ext(struct dt_develop_t *dev, gboolean no_image);
-GList *dt_iop_load_modules(struct dt_develop_t *dev);
 int dt_iop_load_module(dt_iop_module_t *module, dt_iop_module_so_t *module_so, struct dt_develop_t *dev);
 /** calls module->cleanup and closes the dl connection. */
 void dt_iop_cleanup_module(dt_iop_module_t *module);
 /** initialize pipe. */
 void dt_iop_init_pipe(struct dt_iop_module_t *module, struct dt_dev_pixelpipe_t *pipe,
                       struct dt_dev_pixelpipe_iop_t *piece);
+void dt_iop_cleanup_pipe(struct dt_iop_module_t *module, struct dt_dev_pixelpipe_t *pipe,
+                      struct dt_dev_pixelpipe_iop_t *piece);
 /** checks if iop do have an ui */
 gboolean dt_iop_so_is_hidden(dt_iop_module_so_t *module);
 gboolean dt_iop_is_hidden(dt_iop_module_t *module);
-/** checks whether iop is shown in specified group */
-gboolean dt_iop_shown_in_group(dt_iop_module_t *module, uint32_t group);
+
+/** Check if the module is currently visible in GUI */
+gboolean dt_iop_is_visible(dt_iop_module_t *module);
+
+/** enter a GUI critical section by acquiring gui_data->lock **/
+static inline void dt_iop_gui_enter_critical_section(dt_iop_module_t *const module)
+  ACQUIRE(&module->gui_lock)
+{
+  dt_pthread_mutex_lock(&module->gui_lock);
+}
+/** leave a GUI critical section by releasing gui_data->lock **/
+static inline void dt_iop_gui_leave_critical_section(dt_iop_module_t *const module)
+  RELEASE(&module->gui_lock)
+{
+  dt_pthread_mutex_unlock(&module->gui_lock);
+}
 /** cleans up gui of module and of blendops */
 void dt_iop_gui_cleanup_module(dt_iop_module_t *module);
+/** updates the enable button state. (take into account module->enabled and module->hide_enable_button  */
+void dt_iop_gui_set_enable_button(dt_iop_module_t *module);
 /** updates the gui params and the enabled switch. */
 void dt_iop_gui_update(dt_iop_module_t *module);
 /** reset the ui to its defaults */
@@ -574,9 +426,6 @@ void dt_iop_gui_reset(dt_iop_module_t *module);
 void dt_iop_gui_set_expanded(dt_iop_module_t *module, gboolean expanded, gboolean collapse_others);
 /** refresh iop according to set expanded state */
 void dt_iop_gui_update_expanded(dt_iop_module_t *module);
-/** change module state */
-void dt_iop_so_gui_set_state(dt_iop_module_so_t *module, dt_iop_module_state_t state);
-void dt_iop_gui_set_state(dt_iop_module_t *module, dt_iop_module_state_t state);
 /* duplicate module and return new instance */
 dt_iop_module_t *dt_iop_gui_duplicate(dt_iop_module_t *base, gboolean copy_params);
 
@@ -590,41 +439,61 @@ void dt_iop_commit_blend_params(dt_iop_module_t *module, const struct dt_develop
 /** make sure the raster mask is advertised if available */
 void dt_iop_set_mask_mode(dt_iop_module_t *module, int mask_mode);
 /** creates a label widget for the expander, with callback to enable/disable this module. */
-GtkWidget *dt_iop_gui_get_expander(dt_iop_module_t *module);
+void dt_iop_gui_set_expander(dt_iop_module_t *module);
 /** get the widget of plugin ui in expander */
 GtkWidget *dt_iop_gui_get_widget(dt_iop_module_t *module);
 /** get the eventbox of plugin ui in expander */
 GtkWidget *dt_iop_gui_get_pluginui(dt_iop_module_t *module);
 
-/** requests the focus for this plugin (to draw overlays over the center image) */
+/** requests the focus for this plugin (to draw overlays over the center image)
+ * NOTE: this sets the current module expander as the scroll reference,
+ * which is handled when the parent panel changes size, which happens when
+ * uncollapsing the module. So dt_iop_request_focus() needs to be called
+ * before expanding modules (dt_iop_set_expanded) for auto-scroll to work properly.
+ */
 void dt_iop_request_focus(dt_iop_module_t *module);
+/** allocate and load default settings from introspection. */
+void dt_iop_default_init(dt_iop_module_t *module);
 /** loads default settings from database. */
 void dt_iop_load_default_params(dt_iop_module_t *module);
+/** creates the module's gui widget */
+void dt_iop_gui_init(dt_iop_module_t *module);
 /** reloads certain gui/param defaults when the image was switched. */
 void dt_iop_reload_defaults(dt_iop_module_t *module);
-
-/*
- * must be called in dt_dev_change_image() to fix wrong histogram in levels
- * just after switching images and before full redraw
- */
-void dt_iop_cleanup_histogram(gpointer data, gpointer user_data);
-
-/** let plugins have breakpoints: */
-int dt_iop_breakpoint(struct dt_develop_t *dev, struct dt_dev_pixelpipe_t *pipe);
 
 /** allow plugins to relinquish CPU and go to sleep for some time */
 void dt_iop_nap(int32_t usec);
 
-dt_iop_module_t *get_colorout_module();
+/** get module by name and colorout, works only with a dev mode */
+dt_iop_module_t *dt_iop_get_colorout_module(void);
+/* returns the iop-module found in list with the given name */
+dt_iop_module_t *dt_iop_get_module_from_list(GList *iop_list, const char *op);
+dt_iop_module_t *dt_iop_get_module(const char *op);
+/** returns module with op + multi_priority or NULL if not found on the list,
+    if multi_priority == -1 do not check for it */
+dt_iop_module_t *dt_iop_get_module_by_op_priority(GList *modules, const char *operation, const int multi_priority);
+/** returns module with op + multi_name or NULL if not found on the list,
+    if IS_NULL_PTR(multi_name) do not check for it */
+dt_iop_module_t *dt_iop_get_module_by_instance_name(GList *modules, const char *operation, const char *multi_name);
+
+/** returns true if module is the first instance of this operation in the pipe */
+gboolean dt_iop_is_first_instance(GList *modules, dt_iop_module_t *module);
+
+
+/** get module flags, works in dev and lt mode */
+int dt_iop_get_module_flags(const char *op);
 
 /** returns the localized plugin name for a given op name. must not be freed. */
-gchar *dt_iop_get_localized_name(const gchar *op);
-
-/** Connects common accelerators to an iop module */
-void dt_iop_connect_common_accels(dt_iop_module_t *module);
+const gchar *dt_iop_get_localized_name(const gchar *op);
+const gchar *dt_iop_get_localized_aliases(const gchar *op);
 
 /** set multi_priority and update raster mask links */
 void dt_iop_update_multi_priority(dt_iop_module_t *module, int new_priority);
+
+/** returns TRUE if module consumes a raster mask */
+gboolean dt_iop_module_has_raster_mask(const dt_iop_module_t *module);
+/** returns TRUE if module needs masks committed to history */
+gboolean dt_iop_module_needs_mask_history(const dt_iop_module_t *module);
 
 /** iterates over the users hash table and checks if a specific mask is being used */
 gboolean dt_iop_is_raster_mask_used(dt_iop_module_t *module, int id);
@@ -633,7 +502,190 @@ gboolean dt_iop_is_raster_mask_used(dt_iop_module_t *module, int id);
 dt_iop_module_t *dt_iop_gui_get_previous_visible_module(dt_iop_module_t *module);
 /** returns the next visible module on the module list */
 dt_iop_module_t *dt_iop_gui_get_next_visible_module(dt_iop_module_t *module);
+/** check if current module is visible **/
+gboolean dt_iop_gui_module_is_visible(dt_iop_module_t *module);
+/**
+ * @brief Move a module before another one and commit the GUI-side effects.
+ *
+ * This is the GUI boundary for module reordering: @ref dt_ioppr_move_iop_before
+ * only mutates the pipeline list and order list, while this function is
+ * responsible for updating visible headers, rebuilding the pipes, recording the
+ * history step and notifying GUI listeners.
+ *
+ * @param module Module being moved.
+ * @param module_next Module that should end up immediately after @p module.
+ * @param reason Debug string used in IOP-order checks.
+ * @return TRUE if the move was applied, FALSE otherwise.
+ */
+gboolean dt_iop_gui_move_module_before(dt_iop_module_t *module, dt_iop_module_t *module_next,
+                                       const char *reason);
+/**
+ * @brief Commit the GUI-side consequences of an IOP-order change.
+ *
+ * Order changes may come from drag-and-drop, context-menu move commands or
+ * preset application. The low-level order code only mutates @ref dt_develop_t::iop
+ * and the serialized order list; this function updates module headers, rebuilds
+ * the pipes, stores the history item when requested and broadcasts the GUI
+ * change signal.
+ *
+ * @param dev Develop instance owning the reordered modules.
+ * @param module Module to record in history, or NULL for whole-pipeline changes.
+ * @param enable History enable state passed to @ref dt_dev_add_history_item.
+ * @param write_history TRUE to record a history item, FALSE to skip it.
+ * @param reason Debug string used in IOP-order checks.
+ * @return TRUE when the GUI refresh completed, FALSE if @p dev was NULL.
+ */
+gboolean dt_iop_gui_commit_iop_order_change(struct dt_develop_t *dev, dt_iop_module_t *module,
+                                            gboolean enable, gboolean write_history, const char *reason);
+/**
+ * @brief Move a module after another one and commit the GUI-side effects.
+ *
+ * This is the GUI boundary for module reordering: @ref dt_ioppr_move_iop_after
+ * only mutates the pipeline list and order list, while this function is
+ * responsible for updating visible headers, rebuilding the pipes, recording the
+ * history step and notifying GUI listeners.
+ *
+ * @param module Module being moved.
+ * @param module_prev Module that should end up immediately before @p module.
+ * @param reason Debug string used in IOP-order checks.
+ * @return TRUE if the move was applied, FALSE otherwise.
+ */
+gboolean dt_iop_gui_move_module_after(dt_iop_module_t *module, dt_iop_module_t *module_prev,
+                                      const char *reason);
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// initializes memory.darktable_iop_names
+void dt_iop_set_darktable_iop_table();
+
+/** shared callback for throttled module history updates */
+void dt_iop_throttled_history_update(gpointer data);
+
+/** add/remove mask indicator to iop module header */
+void dt_iop_add_remove_mask_indicator(dt_iop_module_t *module);
+
+// format modules description going in tooltips
+const char **dt_iop_set_description(dt_iop_module_t *module, const char *main_text,
+                                    const char *purpose, const char *input,
+                                    const char *process, const char *output);
+
+static inline dt_iop_gui_data_t *_iop_gui_alloc(dt_iop_module_t *module, size_t size)
+{
+  // Align so that DT_ALIGNED_ARRAY may be used within gui_data struct
+  module->gui_data = (dt_iop_gui_data_t*)dt_calloc_align(size);
+  dt_pthread_mutex_init(&module->gui_lock,NULL);
+  return module->gui_data;
+}
+#define IOP_GUI_ALLOC(module) \
+  (dt_iop_##module##_gui_data_t *)_iop_gui_alloc(self,sizeof(dt_iop_##module##_gui_data_t))
+
+#define IOP_GUI_FREE \
+  dt_pthread_mutex_destroy(&self->gui_lock);       \
+  if(self->gui_data){                              \
+    dt_free_align(self->gui_data);                 \
+    self->gui_data = NULL;                         \
+  }                                                \
+  self->gui_data = NULL;
+
+/* bring up module rename dialog */
+void dt_iop_gui_rename_module(dt_iop_module_t *module);
+
+/* dispatch post-value-changed GUI events within module and commit changes to history */
+void dt_iop_gui_changed(dt_iop_module_t *module, GtkWidget *widget, gpointer data);
+
+// update all bauhaus widgets in an iop module from their params fields
+void dt_bauhaus_update_module(dt_iop_module_t *self);
+
+// default callback to connect to value-changed signal for bauhaus widgets
+// it will automatically call dt_iop_changed for the right module.
+void dt_bauhaus_value_changed_default_callback(GtkWidget *widget);
+
+
+/** Uniform way of getting the full state hash of user-defined parameters, including masks and blending.
+ * Writes the value in module->hash, also writes the module->blendop_hash for masking and blending.
+ *
+ * WARNING: doesn't take into account parameters dynamically set at runtime.
+ *
+ * WARNING: if computing module hash in HISTORY order, there is no guaranty that
+ * previous modules in PIPELINE are also previous modules in HISTORY,
+ * so their blendops & masks may not be inited yet, meaning the blendop_hash we compute here
+ * will be garbage. In particular, (legacy) history compression algo can mess with history order,
+ * such that history entries of raster mask providers can end up after history entries of raster mask consumers.
+ * Our current history compression does a pipeline snapshot in pipeline order, for user-changed modules.
+ * (Raster masks providers and consumers will all be user-changed modules).
+ *
+ * IF COMPUTING HASHES FOR PIPE CACHE INVALIDATION, that means we need to redo blendop/module hash recomputation
+ * at commit_params time, when pushing history to pipeline (but mandatorily in pipeline order).
+ *
+ * IF COMPUTING HASHES FOR HISTORY CONSISTENCY (auto-saving when needed), since all we care is user params,
+ * it doesn't matter.
+ *
+*/
+void dt_iop_compute_module_hash(dt_iop_module_t *module, GList *masks);
+
+// Use module fingerprints to determine if two instances are actually the same
+gboolean dt_iop_check_modules_equal(dt_iop_module_t *mod_1, dt_iop_module_t *mod_2);
+
+
+/** Set bypass to TRUE if the pipeline cache should be bypassed temporarily for
+ * this module and the next, for example doing interactive GUI operations.
+ *
+ * Pipeline cache consistency is ensured by hashing the internal module params
+ * and comparing that hash with the previously-known one from the cache line.
+ * If something outside the module is making the cache temporarily invalid,
+ * this is the way to go. The previous module's output may be fetched from cache
+ * if available, which is faster than simply disabling cache at all.
+ *
+ * This is designed for mask previews, which have a special handling, in pipeline,
+ * where modules between the mask preview requesting module and the gamma.c
+ * module are bypassed, so the alpha channel is passed-through to be rendered by
+ * gamma.c without processing intermediate modules. This doesn't work if cache is
+ * enabled.
+ *
+ * The pixelpipe code will propagate the bypass state to downstream pipe->pieces,
+ * so all modules coming later than this one in the pipeline will also have their
+ * cache disabled. That's how mask preview can work, because the pipeline is called
+ * in a recursive way, starting from the end.
+ *
+ * Only one module from dev->iop list (modules tied to GUI) is allowed to bypass
+ * the cache at a time, other modules will lose their bypass flag if set.
+*/
+gboolean dt_iop_get_cache_bypass(dt_iop_module_t *module);
+void dt_iop_set_cache_bypass(dt_iop_module_t *module, gboolean state);
+
+// after writing data using copy_pixel_nontemporal, it is necessary to
+// ensure that the writes have completed before attempting reads from
+// a different core.  This function produces the required memory
+// fence to ensure proper visibility
+static inline void dt_sfence()
+{
+#if defined(__x86_64__) || defined(__i386__)
+  _mm_sfence();
+#else
+  // the following generates an MFENCE instruction on x86/x64.  We
+  // only really need SFENCE, which is less expensive, but none of the
+  // other memory orders generate *any* fence instructions on x64.
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
+// if the copy_pixel_nontemporal() writes were inside an OpenMP
+// parallel loop, the OpenMP parallelization will have performed a
+// memory fence before resuming single-threaded operation, so a
+// dt_sfence would be superfluous.  But if compiled without OpenMP
+// parallelization, we should play it safe and emit a memory fence.
+// This function should be used right after a parallelized for loop,
+// where it will produce a barrier only if needed.
+#ifdef _OPENMP
+#define dt_omploop_sfence()
+#else
+#define dt_omploop_sfence() dt_sfence()
+#endif
+
+#ifdef __cplusplus
+}
+#endif
+
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

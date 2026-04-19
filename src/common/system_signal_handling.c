@@ -1,21 +1,23 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2012 johannes hanika.
-    copyright (c) 2010--2012 henrik andersson.
-    copyright (c) 2010--2013 tobias ellinghaus.
-    copyright (c) 2012--2013 parafin
-    copyright (c) 2014,2016 Roman Lebedev.
-
+    Copyright (C) 2016-2018 Peter Budai.
+    Copyright (C) 2016 Roman Lebedev.
+    Copyright (C) 2017 luzpaz.
+    Copyright (C) 2017 Tobias Ellinghaus.
+    Copyright (C) 2020 Pascal Obry.
+    Copyright (C) 2022 Aurélien PIERRE.
+    Copyright (C) 2022 Martin Bařinka.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -25,12 +27,11 @@
 #endif
 
 #include "common/darktable.h"     // for darktable, darktable_t
-#include "common/file_location.h" // for dt_loc_get_datadir
 #include "common/system_signal_handling.h"
 #include <errno.h>       // for errno
+#include <fcntl.h>       // for O_APPEND, O_CREAT, O_WRONLY, open
 #include <glib.h>        // for g_free, g_printerr, g_strdup_printf
 #include <glib/gstdio.h> // for g_unlink
-#include <limits.h>      // for PATH_MAX
 #include <signal.h>      // for signal, SIGSEGV, SIG_ERR
 #include <stddef.h>      // for NULL
 #include <stdio.h>       // for dprintf, fprintf, stderr
@@ -93,19 +94,40 @@ static void _dt_sigsegv_handler(int param)
   gchar *name_used;
   int fout;
   gboolean delete_file = FALSE;
-  char datadir[PATH_MAX] = { 0 };
 
-  if((fout = g_file_open_tmp("darktable_bt_XXXXXX.txt", &name_used, NULL)) == -1)
+  if((fout = g_file_open_tmp("ansel_bt_XXXXXX.txt", &name_used, NULL)) == -1)
     fout = STDOUT_FILENO; // just print everything to stdout
 
   dprintf(fout, "this is %s reporting a segfault:\n\n", darktable_package_string);
 
   if(fout != STDOUT_FILENO) close(fout);
 
-  dt_loc_get_datadir(datadir, sizeof(datadir));
   gchar *pid_arg = g_strdup_printf("%d", (int)getpid());
-  gchar *comm_arg = g_strdup_printf("%s/gdb_commands", datadir);
-  gchar *log_arg = g_strdup_printf("set logging on %s", name_used);
+  gchar *exe_arg = g_strdup_printf("/proc/%s/exe", pid_arg);
+  gchar *log_file_arg = g_strdup_printf("set logging file %s", name_used);
+  const char *log_overwrite_arg = "set logging overwrite on";
+  const char *log_redirect_arg = "set logging redirect on";
+  const char *log_enabled_arg = "set logging enabled on";
+  const char *pagination_arg = "set pagination off";
+  const char *confirm_arg = "set confirm off";
+  const char *where_arg = "where";
+  const char *current_bt_arg = "bt full";
+  const char *current_thread_arg = "thread";
+  const char *info_registers_arg = "info registers";
+  const char *disassemble_pc_arg = "x/16i $pc";
+  const char *stack_words_arg = "x/16gx $sp";
+  const char *sharedlibrary_arg = "info sharedlibrary";
+  const char *mappings_arg = "info proc mappings";
+  const char *info_threads_arg = "info threads";
+  const char *thread_bt_arg = "thread apply all bt full";
+  const char *separator_a_arg = "echo \\n=========\\n\\n";
+  const char *separator_b_arg = "echo \\n=========\\n";
+  const char *separator_c_arg = "echo \\n========= current thread =========\\n";
+  const char *separator_d_arg = "echo \\n========= registers =========\\n";
+  const char *separator_e_arg = "echo \\n========= disassembly =========\\n";
+  const char *separator_f_arg = "echo \\n========= stack =========\\n";
+  const char *separator_g_arg = "echo \\n========= shared libraries =========\\n";
+  const char *separator_h_arg = "echo \\n========= mappings =========\\n";
 
   if((pid = fork()) != -1)
   {
@@ -120,7 +142,24 @@ static void _dt_sigsegv_handler(int param)
     }
     else
     {
-      if(execlp("gdb", "gdb", darktable.progname, pid_arg, "-batch", "-ex", log_arg, "-x", comm_arg, NULL))
+      if(fout != STDOUT_FILENO)
+      {
+        const int log_fd = open(name_used, O_WRONLY | O_APPEND);
+        if(log_fd != -1)
+        {
+          dup2(log_fd, STDOUT_FILENO);
+          dup2(log_fd, STDERR_FILENO);
+          close(log_fd);
+        }
+      }
+
+      if(execlp("gdb", "gdb", exe_arg, pid_arg, "-batch", "-ex", pagination_arg, "-ex", confirm_arg, "-ex",
+                log_file_arg, "-ex", log_overwrite_arg, "-ex", log_redirect_arg, "-ex", log_enabled_arg, "-ex",
+                where_arg, "-ex", separator_c_arg, "-ex", current_thread_arg, "-ex", current_bt_arg, "-ex",
+                separator_d_arg, "-ex", info_registers_arg, "-ex", separator_e_arg, "-ex", disassemble_pc_arg,
+                "-ex", separator_f_arg, "-ex", stack_words_arg, "-ex", separator_g_arg, "-ex",
+                sharedlibrary_arg, "-ex", separator_h_arg, "-ex", mappings_arg, "-ex", separator_a_arg, "-ex",
+                info_threads_arg, "-ex", separator_b_arg, "-ex", thread_bt_arg, NULL))
       {
         delete_file = TRUE;
         g_printerr("an error occurred while trying to execute gdb. please check if gdb is installed on your "
@@ -135,10 +174,10 @@ static void _dt_sigsegv_handler(int param)
   }
 
   if(delete_file) g_unlink(name_used);
-  g_free(pid_arg);
-  g_free(comm_arg);
-  g_free(log_arg);
-  g_free(name_used);
+  dt_free(pid_arg);
+  dt_free(exe_arg);
+  dt_free(log_file_arg);
+  dt_free(name_used);
 
   /* pass it further to the old handler*/
   _dt_sigsegv_old_handler(param);
@@ -156,7 +195,7 @@ static LONG WINAPI dt_toplevel_exception_handler(PEXCEPTION_POINTERS pExceptionI
   BOOL ok;
 
   // Find a filename for the backtrace file
-  if((fout = g_file_open_tmp("darktable_bt_XXXXXX.txt", &name_used, NULL)) == -1)
+  if((fout = g_file_open_tmp("ansel_bt_XXXXXX.txt", &name_used, NULL)) == -1)
     fout = STDOUT_FILENO; // just print everything to stdout
 
   FILE *fd = fdopen(fout, "wb");
@@ -180,11 +219,11 @@ static LONG WINAPI dt_toplevel_exception_handler(PEXCEPTION_POINTERS pExceptionI
                                                name_used);
     wchar_t *wexception_message = g_utf8_to_utf16(exception_message, -1, NULL, NULL, NULL);
     MessageBoxW(0, wexception_message, L"Error!", MB_OK);
-    g_free(exception_message);
-    g_free(wexception_message);
+    dt_free(exception_message);
+    dt_free(wexception_message);
   }
 
-  g_free(name_used);
+  dt_free(name_used);
 
   // finally call the original exception handler (which should be drmingw's exception handler)
   return _dt_exceptionfilter_old_handler(pExceptionInfo);
@@ -266,6 +305,8 @@ void dt_set_signal_handlers()
 #endif //!defined(__APPLE__) && !defined(_WIN32)
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

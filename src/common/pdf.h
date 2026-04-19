@@ -1,17 +1,22 @@
 /*
  *    This file is part of darktable,
- *    copyright (c) 2015 tobias ellinghaus.
- *
+ *    Copyright (C) 2015, 2020-2021 Pascal Obry.
+ *    Copyright (C) 2015-2016, 2018 Tobias Ellinghaus.
+ *    Copyright (C) 2016 Roman Lebedev.
+ *    Copyright (C) 2017 luzpaz.
+ *    Copyright (C) 2020 Heiko Bauke.
+ *    Copyright (C) 2022 Martin Bařinka.
+ *    
  *    darktable is free software: you can redistribute it and/or modify
  *    it under the terms of the GNU General Public License as published by
  *    the Free Software Foundation, either version 3 of the License, or
  *    (at your option) any later version.
- *
+ *    
  *    darktable is distributed in the hope that it will be useful,
  *    but WITHOUT ANY WARRANTY; without even the implied warranty of
  *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  *    GNU General Public License for more details.
- *
+ *    
  *    You should have received a copy of the GNU General Public License
  *    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
  */
@@ -81,8 +86,8 @@ typedef struct dt_pdf_page_t
 
 static const struct
 {
-  char  *name;
-  float  factor;
+  const char  *name;
+  const float  factor;
 } dt_pdf_units[] =
 {
   {N_("mm"),   dt_pdf_mm_to_point(1.0)},
@@ -96,9 +101,9 @@ static const int dt_pdf_units_n = sizeof(dt_pdf_units) / sizeof(dt_pdf_units[0])
 
 static const struct
 {
-  char  *name;
-  float  width;
-  float  height;
+  const char  *name;
+  const float  width;
+  const float  height;
 } dt_pdf_paper_sizes[] =
 {
   {N_("a4"),     dt_pdf_mm_to_point(210),   dt_pdf_mm_to_point(297)},
@@ -116,7 +121,7 @@ static const int dt_pdf_paper_sizes_n = sizeof(dt_pdf_paper_sizes) / sizeof(dt_p
 dt_pdf_t *dt_pdf_start(const char *filename, float width, float height, float dpi, dt_pdf_stream_encoder_t default_encoder);
 int dt_pdf_add_icc(dt_pdf_t *pdf, const char *filename);
 int dt_pdf_add_icc_from_data(dt_pdf_t *pdf, const unsigned char *data, size_t size);
-dt_pdf_image_t *dt_pdf_add_image(dt_pdf_t *pdf, const unsigned char *image, int bpp, int width, int height, int icc_id, float border);
+dt_pdf_image_t *dt_pdf_add_image(dt_pdf_t *pdf, const unsigned char *image, int width, int height, int bpp, int icc_id, float border);
 dt_pdf_page_t *dt_pdf_add_page(dt_pdf_t *pdf, dt_pdf_image_t **images, int n_images);
 void dt_pdf_finish(dt_pdf_t *pdf, dt_pdf_page_t **pages, int n_pages);
 
@@ -124,6 +129,9 @@ void dt_pdf_finish(dt_pdf_t *pdf, dt_pdf_page_t **pages, int n_pages);
 int dt_pdf_parse_length(const char *str, float *length);
 int dt_pdf_parse_paper_size(const char *str, float *width, float *height);
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on
+

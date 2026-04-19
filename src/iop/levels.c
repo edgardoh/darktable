@@ -1,18 +1,52 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2011 johannes hanika.
-    copyright (c) 2014-2016 Roman Lebedev.
-
+    Copyright (C) 2009-2013, 2016, 2018 johannes hanika.
+    Copyright (C) 2010 Alexandre Prokoudine.
+    Copyright (C) 2010-2011 Bruce Guenter.
+    Copyright (C) 2010-2012 Henrik Andersson.
+    Copyright (C) 2010, 2012-2016, 2018-2019 Tobias Ellinghaus.
+    Copyright (C) 2011 Jochen Schroeder.
+    Copyright (C) 2011 Olivier Tribout.
+    Copyright (C) 2011 Robert Bieber.
+    Copyright (C) 2011 Rostyslav Pidgornyi.
+    Copyright (C) 2011-2014, 2016-2017 Ulrich Pegelow.
+    Copyright (C) 2012 Christian Tellefsen.
+    Copyright (C) 2012 José Carlos García Sogo.
+    Copyright (C) 2012, 2014 parafin.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2013 Dennis Gnad.
+    Copyright (C) 2013-2016 Roman Lebedev.
+    Copyright (C) 2014, 2018-2022 Pascal Obry.
+    Copyright (C) 2015 Pedro Côrte-Real.
+    Copyright (C) 2017-2018, 2020-2021 Dan Torop.
+    Copyright (C) 2017 Heiko Bauke.
+    Copyright (C) 2018-2019, 2022-2026 Aurélien PIERRE.
+    Copyright (C) 2018-2019 Edgardo Hoszowski.
+    Copyright (C) 2018 Maurizio Paglia.
+    Copyright (C) 2018 rawfiner.
+    Copyright (C) 2019 Andreas Schneider.
+    Copyright (C) 2019-2020, 2022 Diederik Ter Rahe.
+    Copyright (C) 2019 Diederik ter Rahe.
+    Copyright (C) 2019 emeikei.
+    Copyright (C) 2020 Aldric Renaudin.
+    Copyright (C) 2020-2021 Chris Elston.
+    Copyright (C) 2020-2021 Ralf Brown.
+    Copyright (C) 2021 Hubert Kowalski.
+    Copyright (C) 2021 lhietal.
+    Copyright (C) 2022 Hanno Schwalm.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 Philipp Lutz.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -32,12 +66,15 @@
 #include "develop/develop.h"
 #include "develop/imageop.h"
 #include "develop/imageop_math.h"
+#include "develop/imageop_gui.h"
+#include "develop/openmp_maths.h"
 #include "dtgtk/drawingarea.h"
 #include "gui/draw.h"
-#include "gui/color_picker_proxy.h"
 #include "gui/gtk.h"
+
 #include "gui/presets.h"
 #include "iop/iop_api.h"
+#include "libs/colorpicker.h"
 
 #define DT_GUI_CURVE_EDITOR_INSET DT_PIXEL_APPLY_DPI(5)
 #define DT_GUI_CURVE_INFL .3f
@@ -51,29 +88,23 @@ static gboolean dt_iop_levels_button_release(GtkWidget *widget, GdkEventButton *
 static gboolean dt_iop_levels_leave_notify(GtkWidget *widget, GdkEventCrossing *event, gpointer user_data);
 static gboolean dt_iop_levels_scroll(GtkWidget *widget, GdkEventScroll *event, gpointer user_data);
 static void dt_iop_levels_autoadjust_callback(GtkRange *range, dt_iop_module_t *self);
-static void dt_iop_levels_mode_callback(GtkWidget *combo, gpointer user_data);
-static void dt_iop_levels_percentiles_callback(GtkWidget *slider, gpointer user_data);
+//static void dt_iop_levels_mode_callback(GtkWidget *combo, gpointer user_data);
+//static void dt_iop_levels_percentiles_callback(GtkWidget *slider, gpointer user_data);
 
 typedef enum dt_iop_levels_mode_t
 {
-  LEVELS_MODE_MANUAL,
-  LEVELS_MODE_AUTOMATIC
+  LEVELS_MODE_MANUAL,   // $DESCRIPTION: "manual"
+  LEVELS_MODE_AUTOMATIC // $DESCRIPTION: "automatic"
 } dt_iop_levels_mode_t;
 
 typedef struct dt_iop_levels_params_t
 {
-  dt_iop_levels_mode_t mode;
-  float percentiles[3];
+  dt_iop_levels_mode_t mode; // $DEFAULT: LEVELS_MODE_MANUAL
+  float black; // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 0.0
+  float gray;  // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 50.0
+  float white; // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 100.0
   float levels[3];
 } dt_iop_levels_params_t;
-
-typedef enum dt_iop_levels_pick_t
-{
-  NONE,
-  BLACK,
-  GREY,
-  WHITE
-} dt_iop_levels_pick_t;
 
 typedef struct dt_iop_levels_gui_data_t
 {
@@ -84,7 +115,6 @@ typedef struct dt_iop_levels_gui_data_t
   double mouse_x, mouse_y;
   int dragging, handle_move;
   float drag_start_percentage;
-  dt_iop_color_picker_t color_picker;
   GtkToggleButton *activeToggleButton;
   float last_picked_color;
   GtkWidget *percentile_black;
@@ -92,7 +122,6 @@ typedef struct dt_iop_levels_gui_data_t
   GtkWidget *percentile_white;
   float auto_levels[3];
   uint64_t hash;
-  dt_pthread_mutex_t lock;
   GtkWidget *blackpick, *greypick, *whitepick;
 } dt_iop_levels_gui_data_t;
 
@@ -105,12 +134,6 @@ typedef struct dt_iop_levels_data_t
   float lut[0x10000];
 } dt_iop_levels_data_t;
 
-typedef struct dt_iop_levels_global_data_t
-{
-  int kernel_levels;
-} dt_iop_levels_global_data_t;
-
-
 const char *name()
 {
   return _("levels");
@@ -118,17 +141,34 @@ const char *name()
 
 int default_group()
 {
-  return IOP_GROUP_TONE;
+  return IOP_GROUP_TONES;
 }
 
 int flags()
 {
-  return IOP_FLAGS_SUPPORTS_BLENDING;
+  return IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_DEPRECATED;
 }
 
-int default_colorspace(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
+int default_colorspace(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece)
 {
-  return iop_cs_Lab;
+  return IOP_CS_LAB;
+}
+
+void input_format(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece,
+                  dt_iop_buffer_dsc_t *dsc)
+{
+  default_input_format(self, pipe, piece, dsc);
+  dsc->channels = 4;
+  dsc->datatype = TYPE_FLOAT;
+}
+
+const char **description(struct dt_iop_module_t *self)
+{
+  return dt_iop_set_description(self, _("adjust black, white and mid-gray points"),
+                                      _("creative"),
+                                      _("linear or non-linear, Lab, display-referred"),
+                                      _("non-linear, Lab"),
+                                      _("non-linear, Lab, display-referred"));
 }
 
 int legacy_params(dt_iop_module_t *self, const void *const old_params, const int old_version,
@@ -158,7 +198,7 @@ int legacy_params(dt_iop_module_t *self, const void *const old_params, const int
 
 static void dt_iop_levels_compute_levels_manual(const uint32_t *histogram, float *levels)
 {
-  if(!histogram) return;
+  if(IS_NULL_PTR(histogram)) return;
 
   // search histogram for min (search from bottom)
   for(int k = 0; k <= 4 * 255; k += 4)
@@ -181,35 +221,52 @@ static void dt_iop_levels_compute_levels_manual(const uint32_t *histogram, float
   levels[1] = levels[0] / 2 + levels[2] / 2;
 }
 
-static void dt_iop_levels_compute_levels_automatic(dt_dev_pixelpipe_iop_t *piece)
+__DT_CLONE_TARGETS__
+static void dt_iop_levels_compute_levels_automatic(dt_iop_module_t *self,
+                                                   const dt_dev_pixelpipe_iop_t *piece)
 {
   dt_iop_levels_data_t *d = (dt_iop_levels_data_t *)piece->data;
+  dt_dev_histogram_stats_t histogram_stats = { 0 };
+  uint32_t *histogram = NULL;
 
-  uint32_t total = piece->histogram_stats.pixels;
+  dt_iop_gui_enter_critical_section(self);
+  histogram_stats = self->histogram_stats;
+  if(self->histogram && histogram_stats.bins_count > 0)
+  {
+    const size_t histogram_size = 4 * histogram_stats.bins_count * sizeof(uint32_t);
+    histogram = dt_alloc_align(histogram_size);
+    if(!IS_NULL_PTR(histogram)) memcpy(histogram, self->histogram, histogram_size);
+  }
+  dt_iop_gui_leave_critical_section(self);
 
-  float thr[3];
+  uint32_t total = histogram_stats.pixels;
+
+  dt_aligned_pixel_t thr;
   for(int k = 0; k < 3; k++)
   {
     thr[k] = (float)total * d->percentiles[k] / 100.0f;
     d->levels[k] = NAN;
   }
 
-  if(piece->histogram == NULL) return;
+  if(IS_NULL_PTR(histogram)) return;
 
   // find min and max levels
   size_t n = 0;
-  for(uint32_t i = 0; i < piece->histogram_stats.bins_count; i++)
+  for(uint32_t i = 0; i < histogram_stats.bins_count; i++)
   {
-    n += piece->histogram[4 * i];
+    n += histogram[4 * i];
 
     for(int k = 0; k < 3; k++)
     {
       if(isnan(d->levels[k]) && (n >= thr[k]))
       {
-        d->levels[k] = (float)i / (float)(piece->histogram_stats.bins_count - 1);
+        d->levels[k] = (float)i / (float)(histogram_stats.bins_count - 1);
       }
     }
   }
+
+  dt_free_align(histogram);
+
   // for numerical reasons sometimes the threshold is sharp but in float and n is size_t.
   // in this case we want to make sure we don't keep nan:
   if(isnan(d->levels[2])) d->levels[2] = 1.0f;
@@ -220,7 +277,8 @@ static void dt_iop_levels_compute_levels_automatic(dt_dev_pixelpipe_iop_t *piece
     d->levels[1] = (1.0f - center) * d->levels[0] + center * d->levels[2];
 }
 
-static void compute_lut(dt_dev_pixelpipe_iop_t *piece)
+__DT_CLONE_TARGETS__
+static void compute_lut(const dt_dev_pixelpipe_iop_t *piece)
 {
   dt_iop_levels_data_t *d = (dt_iop_levels_data_t *)piece->data;
 
@@ -233,33 +291,14 @@ static void compute_lut(dt_dev_pixelpipe_iop_t *piece)
   for(unsigned int i = 0; i < 0x10000; i++)
   {
     float percentage = (float)i / (float)0x10000ul;
-    d->lut[i] = 100.0f * pow(percentage, d->in_inv_gamma);
+    d->lut[i] = 100.0f * powf(percentage, d->in_inv_gamma);
   }
 }
 
-static int _iop_color_picker_get_set(dt_iop_module_t *self, GtkWidget *button)
+void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_levels_gui_data_t *g = (dt_iop_levels_gui_data_t *)self->gui_data;
-
-  const dt_iop_levels_pick_t current_picker = g->color_picker.current_picker;
-
-  g->color_picker.current_picker = NONE;
-
-  if(button == GTK_WIDGET(g->blackpick))
-    g->color_picker.current_picker = BLACK;
-  else if(button == GTK_WIDGET(g->greypick))
-    g->color_picker.current_picker = GREY;
-  else if(button == GTK_WIDGET(g->whitepick))
-    g->color_picker.current_picker = WHITE;
-
-  if (current_picker == g->color_picker.current_picker)
-    return DT_COLOR_PICKER_ALREADY_SELECTED;
-  else
-    return g->color_picker.current_picker;
-}
-
-static void _iop_color_picker_apply(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece)
-{
+  (void)pipe;
+  (void)piece;
   dt_iop_levels_gui_data_t *c = (dt_iop_levels_gui_data_t *)self->gui_data;
   dt_iop_levels_params_t *p = (dt_iop_levels_params_t *)self->params;
 
@@ -269,19 +308,16 @@ static void _iop_color_picker_apply(struct dt_iop_module_t *self, dt_dev_pixelpi
 
   float mean_picked_color = *self->picked_color / 100.0;
 
-  if(self->color_picker_point[0] >= 0.0f
-     && self->color_picker_point[1] >= 0.0f
-     && self->picked_color_max[0] >= 0.0f
-     && mean_picked_color != c->last_picked_color)
+  if(mean_picked_color != c->last_picked_color)
   {
-    float previous_color[3];
+    dt_aligned_pixel_t previous_color;
     previous_color[0] = p->levels[0];
     previous_color[1] = p->levels[1];
     previous_color[2] = p->levels[2];
 
     c->last_picked_color = mean_picked_color;
 
-    if(BLACK == c->color_picker.current_picker)
+    if(picker == c->blackpick)
     {
       if(mean_picked_color > p->levels[1])
       {
@@ -292,7 +328,7 @@ static void _iop_color_picker_apply(struct dt_iop_module_t *self, dt_dev_pixelpi
         p->levels[0] = mean_picked_color;
       }
     }
-    else if(GREY == c->color_picker.current_picker)
+    else if(picker == c->greypick)
     {
       if(mean_picked_color < p->levels[0] || mean_picked_color > p->levels[2])
       {
@@ -303,7 +339,7 @@ static void _iop_color_picker_apply(struct dt_iop_module_t *self, dt_dev_pixelpi
         p->levels[1] = mean_picked_color;
       }
     }
-    else if(WHITE == c->color_picker.current_picker)
+    else if(picker == c->whitepick)
     {
       if(mean_picked_color < p->levels[1])
       {
@@ -319,180 +355,112 @@ static void _iop_color_picker_apply(struct dt_iop_module_t *self, dt_dev_pixelpi
        || previous_color[1] != p->levels[1]
        || previous_color[2] != p->levels[2])
     {
-      dt_dev_add_history_item(darktable.develop, self, TRUE);
+      dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
     }
   }
-
-}
-
-static void _iop_color_picker_update(dt_iop_module_t *self)
-{
-  dt_iop_levels_gui_data_t *g = (dt_iop_levels_gui_data_t *)self->gui_data;
-  const dt_iop_levels_pick_t which_colorpicker = g->color_picker.current_picker;
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->blackpick), which_colorpicker == BLACK);
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->greypick), which_colorpicker == GREY);
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->whitepick), which_colorpicker == WHITE);
-  darktable.gui->reset = reset;
 }
 
 /*
  * WARNING: unlike commit_params, which is thread safe wrt gui thread and
  * pipes, this function lives in the pipeline thread, and NOT thread safe!
  */
-static void commit_params_late(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece)
+static inline __attribute__((always_inline)) void commit_params_late(dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe,
+                               const dt_dev_pixelpipe_iop_t *piece)
 {
   dt_iop_levels_data_t *d = (dt_iop_levels_data_t *)piece->data;
   dt_iop_levels_gui_data_t *g = (dt_iop_levels_gui_data_t *)self->gui_data;
 
   if(d->mode == LEVELS_MODE_AUTOMATIC)
   {
-    if(g && piece->pipe->type == DT_DEV_PIXELPIPE_FULL)
+    if(!IS_NULL_PTR(g) && !dt_dev_pixelpipe_has_preview_output(self->dev, pipe, &piece->roi_out))
     {
-      dt_pthread_mutex_lock(&g->lock);
+      dt_iop_gui_enter_critical_section(self);
       const uint64_t hash = g->hash;
-      dt_pthread_mutex_unlock(&g->lock);
+      dt_iop_gui_leave_critical_section(self);
 
       // note that the case 'hash == 0' on first invocation in a session implies that d->levels[]
       // contains NANs which initiates special handling below to avoid inconsistent results. in all
       // other cases we make sure that the preview pipe has left us with proper readings for
       // g->auto_levels[]. if data are not yet there we need to wait (with timeout).
-      if(hash != 0 && !dt_dev_sync_pixelpipe_hash(self->dev, piece->pipe, self->iop_order, DT_DEV_TRANSFORM_DIR_BACK_INCL, &g->lock, &g->hash))
+      if(hash != piece->global_hash)
         dt_control_log(_("inconsistent output"));
 
-      dt_pthread_mutex_lock(&g->lock);
+      dt_iop_gui_enter_critical_section(self);
       d->levels[0] = g->auto_levels[0];
       d->levels[1] = g->auto_levels[1];
       d->levels[2] = g->auto_levels[2];
-      dt_pthread_mutex_unlock(&g->lock);
+      dt_iop_gui_leave_critical_section(self);
 
       compute_lut(piece);
     }
 
-    if(piece->pipe->type == DT_DEV_PIXELPIPE_PREVIEW || isnan(d->levels[0]) || isnan(d->levels[1])
+    if(dt_dev_pixelpipe_has_preview_output(self->dev, pipe, &piece->roi_out)
+       || isnan(d->levels[0]) || isnan(d->levels[1])
        || isnan(d->levels[2]))
     {
-      dt_iop_levels_compute_levels_automatic(piece);
+      dt_iop_levels_compute_levels_automatic(self, piece);
       compute_lut(piece);
     }
 
-    if(g && piece->pipe->type == DT_DEV_PIXELPIPE_PREVIEW && d->mode == LEVELS_MODE_AUTOMATIC)
+    if(!IS_NULL_PTR(g) && dt_dev_pixelpipe_has_preview_output(self->dev, pipe, &piece->roi_out)
+       && d->mode == LEVELS_MODE_AUTOMATIC)
     {
-      uint64_t hash = dt_dev_hash_plus(self->dev, piece->pipe, self->iop_order, DT_DEV_TRANSFORM_DIR_BACK_INCL);
-      dt_pthread_mutex_lock(&g->lock);
+      uint64_t hash = piece->global_hash;
+      dt_iop_gui_enter_critical_section(self);
       g->auto_levels[0] = d->levels[0];
       g->auto_levels[1] = d->levels[1];
       g->auto_levels[2] = d->levels[2];
       g->hash = hash;
-      dt_pthread_mutex_unlock(&g->lock);
+      dt_iop_gui_leave_critical_section(self);
     }
   }
 }
 
-void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid, void *const ovoid,
-             const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+__DT_CLONE_TARGETS__
+int process(dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece,
+            const void *const ivoid, void *const ovoid)
 {
-  const int ch = piece->colors;
+  const dt_iop_roi_t *const roi_out = &piece->roi_out;
+  const int ch = 4;
   const dt_iop_levels_data_t *const d = (dt_iop_levels_data_t *)piece->data;
+  (void)pipe;
 
   if(d->mode == LEVELS_MODE_AUTOMATIC)
   {
-    commit_params_late(self, piece);
+    commit_params_late(self, pipe, piece);
   }
 
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(ch, d, ivoid, ovoid, roi_out) \
-  schedule(static)
-#endif
-  for(int k = 0; k < roi_out->height; k++)
+  const float *const restrict in = (float*)ivoid;
+  float *const restrict out = (float*)ovoid;
+  const size_t npixels = (size_t)roi_out->width * roi_out->height;
+  __OMP_PARALLEL_FOR__()
+  for(int i = 0; i < ch * npixels; i += ch)
   {
-    float *in = (float *)ivoid + (size_t)k * ch * roi_out->width;
-    float *out = (float *)ovoid + (size_t)k * ch * roi_out->width;
-    for(int j = 0; j < roi_out->width; j++, in += ch, out += ch)
+    const float L_in = in[i] / 100.0f;
+    float L_out;
+    if(L_in <= d->levels[0])
     {
-      float L_in = in[0] / 100.0f;
-
-      if(L_in <= d->levels[0])
-      {
-        // Anything below the lower threshold just clips to zero
-        out[0] = 0.0f;
-      }
-      else if(L_in >= d->levels[2])
-      {
-        float percentage = (L_in - d->levels[0]) / (d->levels[2] - d->levels[0]);
-        out[0] = 100.0f * pow(percentage, d->in_inv_gamma);
-      }
-      else
-      {
-        // Within the expected input range we can use the lookup table
-        float percentage = (L_in - d->levels[0]) / (d->levels[2] - d->levels[0]);
-        // out[0] = 100.0 * pow(percentage, d->in_inv_gamma);
-        out[0] = d->lut[CLAMP((int)(percentage * 0x10000ul), 0, 0xffff)];
-      }
-
-      // Preserving contrast
-      if(in[0] > 0.01f)
-      {
-        out[1] = in[1] * out[0] / in[0];
-        out[2] = in[2] * out[0] / in[0];
-      }
-      else
-      {
-        out[1] = in[1] * out[0] / 0.01f;
-        out[2] = in[2] * out[0] / 0.01f;
-      }
+      // Anything below the lower threshold just clips to zero
+      L_out = 0.0f;
     }
+    else
+    {
+      const float percentage = (L_in - d->levels[0]) / (d->levels[2] - d->levels[0]);
+      // Within the expected input range we can use the lookup table, else we need to compute from scratch
+      L_out = percentage < 1.0f ? d->lut[(int)(percentage * 0x10000ul)] : 100.0f * powf(percentage, d->in_inv_gamma);
+    }
+
+    // Preserving contrast
+    const float denom = (in[i] > 0.01f) ? in[i] : 0.01f;
+    out[i] = L_out;
+    out[i+1] = in[i+1] * L_out / denom;
+    out[i+2] = in[i+2] * L_out / denom;
   }
 
-  if(piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK) dt_iop_alpha_copy(ivoid, ovoid, roi_out->width, roi_out->height);
+  if(pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK)
+    dt_iop_alpha_copy(ivoid, ovoid, roi_out->width, roi_out->height);
+  return 0;
 }
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_levels_data_t *d = (dt_iop_levels_data_t *)piece->data;
-  dt_iop_levels_global_data_t *gd = (dt_iop_levels_global_data_t *)self->global_data;
-
-  if(d->mode == LEVELS_MODE_AUTOMATIC)
-  {
-    commit_params_late(self, piece);
-  }
-
-  cl_mem dev_lut = NULL;
-  cl_int err = -999;
-  const int devid = piece->pipe->devid;
-
-  const int width = roi_out->width;
-  const int height = roi_out->height;
-
-  dev_lut = dt_opencl_copy_host_to_device(devid, d->lut, 256, 256, sizeof(float));
-  if(dev_lut == NULL) goto error;
-
-  size_t sizes[2] = { ROUNDUPWD(width), ROUNDUPHT(height) };
-  dt_opencl_set_kernel_arg(devid, gd->kernel_levels, 0, sizeof(cl_mem), &dev_in);
-  dt_opencl_set_kernel_arg(devid, gd->kernel_levels, 1, sizeof(cl_mem), &dev_out);
-  dt_opencl_set_kernel_arg(devid, gd->kernel_levels, 2, sizeof(int), &width);
-  dt_opencl_set_kernel_arg(devid, gd->kernel_levels, 3, sizeof(int), &height);
-  dt_opencl_set_kernel_arg(devid, gd->kernel_levels, 4, sizeof(cl_mem), &dev_lut);
-  dt_opencl_set_kernel_arg(devid, gd->kernel_levels, 5, sizeof(float), &d->levels[0]);
-  dt_opencl_set_kernel_arg(devid, gd->kernel_levels, 6, sizeof(float), &d->levels[2]);
-  dt_opencl_set_kernel_arg(devid, gd->kernel_levels, 7, sizeof(float), &d->in_inv_gamma);
-  err = dt_opencl_enqueue_kernel_2d(devid, gd->kernel_levels, sizes);
-  if(err != CL_SUCCESS) goto error;
-
-  dt_opencl_release_mem_object(dev_lut);
-
-  return TRUE;
-
-error:
-  dt_opencl_release_mem_object(dev_lut);
-  dt_print(DT_DEBUG_OPENCL, "[opencl_levels] couldn't enqueue kernel! %d\n", err);
-  return FALSE;
-}
-#endif
 
 // void init_presets (dt_iop_module_so_t *self)
 //{
@@ -511,7 +479,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   dt_iop_levels_data_t *d = (dt_iop_levels_data_t *)piece->data;
   dt_iop_levels_params_t *p = (dt_iop_levels_params_t *)p1;
 
-  if(pipe->type == DT_DEV_PIXELPIPE_PREVIEW)
+  if(dt_dev_pixelpipe_has_preview_output(self->dev, pipe, NULL))
     piece->request_histogram |= (DT_REQUEST_ON);
   else
     piece->request_histogram &= ~(DT_REQUEST_ON);
@@ -539,11 +507,13 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
      * (just after setting mode to automatic)
      */
 
-    for(int k = 0; k < 3; k++)
-    {
-      d->levels[k] = NAN;
-      d->percentiles[k] = p->percentiles[k];
-    }
+    d->percentiles[0] = p->black;
+    d->percentiles[1] = p->gray;
+    d->percentiles[2] = p->white;
+
+    d->levels[0] = NAN;
+    d->levels[1] = NAN;
+    d->levels[2] = NAN;
 
     // commit_params_late() will compute LUT later
   }
@@ -562,14 +532,29 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = malloc(sizeof(dt_iop_levels_data_t));
+  piece->data = dt_calloc_align(sizeof(dt_iop_levels_data_t));
+  piece->data_size = sizeof(dt_iop_levels_data_t);
 }
 
 void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
   // clean up everything again.
-  free(piece->data);
+  dt_free_align(piece->data);
   piece->data = NULL;
+}
+
+void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
+{
+  dt_iop_levels_gui_data_t *g = (dt_iop_levels_gui_data_t *)self->gui_data;
+  dt_iop_levels_params_t *p = (dt_iop_levels_params_t *)self->params;
+
+  if(w == g->mode)
+  {
+    if(p->mode == LEVELS_MODE_AUTOMATIC)
+      gtk_stack_set_visible_child_name(GTK_STACK(g->mode_stack), "automatic");
+    else
+      gtk_stack_set_visible_child_name(GTK_STACK(g->mode_stack), "manual");
+  }
 }
 
 void gui_update(dt_iop_module_t *self)
@@ -577,87 +562,43 @@ void gui_update(dt_iop_module_t *self)
   dt_iop_levels_gui_data_t *g = (dt_iop_levels_gui_data_t *)self->gui_data;
   dt_iop_levels_params_t *p = (dt_iop_levels_params_t *)self->params;
 
-  dt_bauhaus_combobox_set(g->mode, g_list_index(g->modes, GUINT_TO_POINTER(p->mode)));
-  dt_bauhaus_slider_set(g->percentile_black, p->percentiles[0]);
-  dt_bauhaus_slider_set(g->percentile_grey, p->percentiles[1]);
-  dt_bauhaus_slider_set(g->percentile_white, p->percentiles[2]);
+  dt_bauhaus_combobox_set(g->mode, p->mode);
 
-  switch(p->mode)
-  {
-    case LEVELS_MODE_AUTOMATIC:
-      gtk_stack_set_visible_child_name(GTK_STACK(g->mode_stack), "automatic");
-      break;
-    case LEVELS_MODE_MANUAL:
-    default:
-      gtk_stack_set_visible_child_name(GTK_STACK(g->mode_stack), "manual");
-      break;
-  }
+  gui_changed(self, g->mode, 0);
 
-  dt_pthread_mutex_lock(&g->lock);
+  dt_iop_gui_enter_critical_section(self);
   g->auto_levels[0] = NAN;
   g->auto_levels[1] = NAN;
   g->auto_levels[2] = NAN;
   g->hash = 0;
-  dt_pthread_mutex_unlock(&g->lock);
+  dt_iop_gui_leave_critical_section(self);
 
   gtk_widget_queue_draw(self->widget);
 }
 
-void reload_defaults(dt_iop_module_t *self)
+void init(dt_iop_module_t *module)
 {
-  dt_iop_levels_params_t tmp
-      = (dt_iop_levels_params_t){ LEVELS_MODE_MANUAL, { 0.0f, 50.0f, 100.0f }, { 0.0f, 0.5f, 1.0f } };
-  memcpy(self->params, &tmp, sizeof(dt_iop_levels_params_t));
-  memcpy(self->default_params, &tmp, sizeof(dt_iop_levels_params_t));
-}
+  dt_iop_default_init(module);
 
-void init(dt_iop_module_t *self)
-{
-  self->params = calloc(1, sizeof(dt_iop_levels_params_t));
-  self->default_params = calloc(1, sizeof(dt_iop_levels_params_t));
-  self->default_enabled = 0;
-  self->request_histogram |= (DT_REQUEST_ON);
-  self->params_size = sizeof(dt_iop_levels_params_t);
-  self->gui_data = NULL;
-}
+  module->request_histogram |= (DT_REQUEST_ON);
 
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 2; // basic.cl, from programs.conf
-  dt_iop_levels_global_data_t *gd
-      = (dt_iop_levels_global_data_t *)malloc(sizeof(dt_iop_levels_global_data_t));
-  self->data = gd;
-  gd->kernel_levels = dt_opencl_create_kernel(program, "levels");
-}
+  dt_iop_levels_params_t *d = module->default_params;
 
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_levels_global_data_t *gd = (dt_iop_levels_global_data_t *)self->data;
-  dt_opencl_free_kernel(gd->kernel_levels);
-  free(self->data);
-  self->data = NULL;
-}
-
-void cleanup(dt_iop_module_t *self)
-{
-  free(self->params);
-  self->params = NULL;
+  d->levels[0] = 0.0f;
+  d->levels[1] = 0.5f;
+  d->levels[2] = 1.0f;
 }
 
 void gui_init(dt_iop_module_t *self)
 {
-  self->gui_data = malloc(sizeof(dt_iop_levels_gui_data_t));
-  dt_iop_levels_gui_data_t *c = (dt_iop_levels_gui_data_t *)self->gui_data;
-  dt_iop_levels_params_t *p = (dt_iop_levels_params_t *)self->params;
+  dt_iop_levels_gui_data_t *c = IOP_GUI_ALLOC(levels);
 
-  dt_pthread_mutex_init(&c->lock, NULL);
-
-  dt_pthread_mutex_lock(&c->lock);
+  dt_iop_gui_enter_critical_section(self);
   c->auto_levels[0] = NAN;
   c->auto_levels[1] = NAN;
   c->auto_levels[2] = NAN;
   c->hash = 0;
-  dt_pthread_mutex_unlock(&c->lock);
+  dt_iop_gui_leave_critical_section(self);
 
   c->modes = NULL;
 
@@ -665,34 +606,19 @@ void gui_init(dt_iop_module_t *self)
   c->dragging = 0;
   c->activeToggleButton = NULL;
   c->last_picked_color = -1;
-  self->widget = GTK_WIDGET(gtk_box_new(GTK_ORIENTATION_VERTICAL, 5));
-  dt_gui_add_help_link(self->widget, dt_get_help_url(self->op));
-
-  c->mode = dt_bauhaus_combobox_new(self);
-  dt_bauhaus_widget_set_label(c->mode, NULL, _("mode"));
-
-  dt_bauhaus_combobox_add(c->mode, C_("mode", "manual"));
-  c->modes = g_list_append(c->modes, GUINT_TO_POINTER(LEVELS_MODE_MANUAL));
-
-  dt_bauhaus_combobox_add(c->mode, _("automatic"));
-  c->modes = g_list_append(c->modes, GUINT_TO_POINTER(LEVELS_MODE_AUTOMATIC));
-
-  dt_bauhaus_combobox_set_default(c->mode, LEVELS_MODE_MANUAL);
-  dt_bauhaus_combobox_set(c->mode, g_list_index(c->modes, GUINT_TO_POINTER(p->mode)));
-  gtk_box_pack_start(GTK_BOX(self->widget), c->mode, TRUE, TRUE, 0);
 
   c->mode_stack = gtk_stack_new();
   gtk_stack_set_homogeneous(GTK_STACK(c->mode_stack),FALSE);
-  gtk_box_pack_start(GTK_BOX(self->widget), c->mode_stack, TRUE, TRUE, 0);
 
-  c->area = GTK_DRAWING_AREA(dtgtk_drawing_area_new_with_aspect_ratio(9.0 / 16.0));
+  const float aspect = dt_conf_get_int("plugins/darkroom/levels/aspect_percent") / 100.0;
+  c->area = GTK_DRAWING_AREA(dtgtk_drawing_area_new_with_aspect_ratio(aspect));
   GtkWidget *vbox_manual = GTK_WIDGET(gtk_box_new(GTK_ORIENTATION_VERTICAL, 0));
   gtk_box_pack_start(GTK_BOX(vbox_manual), GTK_WIDGET(c->area), TRUE, TRUE, 0);
 
   gtk_widget_set_tooltip_text(GTK_WIDGET(c->area),_("drag handles to set black, gray, and white points. "
                                                     "operates on L channel."));
 
-  gtk_widget_add_events(GTK_WIDGET(c->area), GDK_POINTER_MOTION_MASK | GDK_POINTER_MOTION_HINT_MASK
+  gtk_widget_add_events(GTK_WIDGET(c->area), GDK_POINTER_MOTION_MASK
                                              | GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK
                                              | GDK_LEAVE_NOTIFY_MASK | darktable.gui->scroll_mask);
   g_signal_connect(G_OBJECT(c->area), "draw", G_CALLBACK(dt_iop_levels_area_draw), self);
@@ -702,102 +628,63 @@ void gui_init(dt_iop_module_t *self)
   g_signal_connect(G_OBJECT(c->area), "leave-notify-event", G_CALLBACK(dt_iop_levels_leave_notify), self);
   g_signal_connect(G_OBJECT(c->area), "scroll-event", G_CALLBACK(dt_iop_levels_scroll), self);
 
+  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+
   GtkWidget *autobutton = gtk_button_new_with_label(_("auto"));
   gtk_widget_set_tooltip_text(autobutton, _("apply auto levels"));
+  g_signal_connect(G_OBJECT(autobutton), "clicked", G_CALLBACK(dt_iop_levels_autoadjust_callback), self);
 
-  c->blackpick = dtgtk_togglebutton_new(dtgtk_cairo_paint_colorpicker, CPF_STYLE_FLAT, NULL);
+  c->blackpick = dt_color_picker_new(self, DT_COLOR_PICKER_POINT, NULL);
   gtk_widget_set_tooltip_text(c->blackpick, _("pick black point from image"));
+  gtk_widget_set_name(GTK_WIDGET(c->blackpick), "picker-black");
 
-  c->greypick = dtgtk_togglebutton_new(dtgtk_cairo_paint_colorpicker, CPF_STYLE_FLAT, NULL);
+  c->greypick = dt_color_picker_new(self, DT_COLOR_PICKER_POINT, NULL);
   gtk_widget_set_tooltip_text(c->greypick, _("pick medium gray point from image"));
+  gtk_widget_set_name(GTK_WIDGET(c->greypick), "picker-grey");
 
-  c->whitepick = dtgtk_togglebutton_new(dtgtk_cairo_paint_colorpicker, CPF_STYLE_FLAT, NULL);
+  c->whitepick = dt_color_picker_new(self, DT_COLOR_PICKER_POINT, NULL);
   gtk_widget_set_tooltip_text(c->whitepick, _("pick white point from image"));
+  gtk_widget_set_name(GTK_WIDGET(c->whitepick), "picker-white");
 
-  GdkRGBA color = { 0 };
-  color.alpha = 1.0;
-  dtgtk_togglebutton_override_color(DTGTK_TOGGLEBUTTON(c->blackpick), &color);
-  color.red = color.green = color.blue = 0.5;
-  dtgtk_togglebutton_override_color(DTGTK_TOGGLEBUTTON(c->greypick), &color);
-  color.red = color.green = color.blue = 1.0;
-  dtgtk_togglebutton_override_color(DTGTK_TOGGLEBUTTON(c->whitepick), &color);
-
-  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-  gtk_box_pack_start(GTK_BOX(box), GTK_WIDGET(autobutton), TRUE, TRUE, 0);
+  gtk_box_pack_start(GTK_BOX(box), GTK_WIDGET(autobutton  ), TRUE, TRUE, 0);
   gtk_box_pack_start(GTK_BOX(box), GTK_WIDGET(c->blackpick), TRUE, TRUE, 0);
-  gtk_box_pack_start(GTK_BOX(box), GTK_WIDGET(c->greypick), TRUE, TRUE, 0);
-  gtk_box_pack_end(GTK_BOX(box), GTK_WIDGET(c->whitepick), TRUE, TRUE, 0);
-
+  gtk_box_pack_start(GTK_BOX(box), GTK_WIDGET(c->greypick ), TRUE, TRUE, 0);
+  gtk_box_pack_start(GTK_BOX(box), GTK_WIDGET(c->whitepick), TRUE, TRUE, 0);
   gtk_box_pack_start(GTK_BOX(vbox_manual), box, TRUE, TRUE, 0);
 
-  gtk_widget_show_all(vbox_manual);
   gtk_stack_add_named(GTK_STACK(c->mode_stack), vbox_manual, "manual");
 
-  c->percentile_black = dt_bauhaus_slider_new_with_range(self, 0.0f, 100.0f, .1f, p->percentiles[0], 3);
+  GtkWidget *vbox_automatic = self->widget = GTK_WIDGET(gtk_box_new(GTK_ORIENTATION_VERTICAL, 0));
+
+  c->percentile_black = dt_bauhaus_slider_from_params(self, N_("black"));
   gtk_widget_set_tooltip_text(c->percentile_black, _("black percentile"));
-  dt_bauhaus_slider_set_format(c->percentile_black, "%.1f%%");
-  dt_bauhaus_widget_set_label(c->percentile_black, NULL, _("black"));
+  dt_bauhaus_slider_set_format(c->percentile_black, "%");
 
-  c->percentile_grey = dt_bauhaus_slider_new_with_range(self, 0.0f, 100.0f, .1f, p->percentiles[1], 3);
+  c->percentile_grey = dt_bauhaus_slider_from_params(self, N_("gray"));
   gtk_widget_set_tooltip_text(c->percentile_grey, _("gray percentile"));
-  dt_bauhaus_slider_set_format(c->percentile_grey, "%.1f%%");
-  dt_bauhaus_widget_set_label(c->percentile_grey, NULL, _("gray"));
+  dt_bauhaus_slider_set_format(c->percentile_grey, "%");
 
-  c->percentile_white = dt_bauhaus_slider_new_with_range(self, 0.0f, 100.0f, .1f, p->percentiles[2], 3);
+  c->percentile_white = dt_bauhaus_slider_from_params(self, N_("white"));
   gtk_widget_set_tooltip_text(c->percentile_white, _("white percentile"));
-  dt_bauhaus_slider_set_format(c->percentile_white, "%.1f%%");
-  dt_bauhaus_widget_set_label(c->percentile_white, NULL, _("white"));
+  dt_bauhaus_slider_set_format(c->percentile_white, "%");
 
-  GtkWidget *vbox_automatic = GTK_WIDGET(gtk_box_new(GTK_ORIENTATION_VERTICAL, 0));
-  gtk_box_pack_start(GTK_BOX(vbox_automatic), GTK_WIDGET(c->percentile_black), FALSE, FALSE, 0);
-  gtk_box_pack_start(GTK_BOX(vbox_automatic), GTK_WIDGET(c->percentile_grey), FALSE, FALSE, 0);
-  gtk_box_pack_start(GTK_BOX(vbox_automatic), GTK_WIDGET(c->percentile_white), FALSE, FALSE, 0);
-
-  gtk_widget_show_all(vbox_automatic);
   gtk_stack_add_named(GTK_STACK(c->mode_stack), vbox_automatic, "automatic");
 
-  switch(p->mode)
-  {
-    case LEVELS_MODE_AUTOMATIC:
-      gtk_stack_set_visible_child_name(GTK_STACK(c->mode_stack), "automatic");
-      break;
-    case LEVELS_MODE_MANUAL:
-    default:
-      gtk_stack_set_visible_child_name(GTK_STACK(c->mode_stack), "manual");
-      break;
-  }
+  // start building top level widget
+  self->widget = GTK_WIDGET(gtk_box_new(GTK_ORIENTATION_VERTICAL, 5));
 
-  g_signal_connect(G_OBJECT(c->mode), "value-changed", G_CALLBACK(dt_iop_levels_mode_callback), self);
-  g_signal_connect(G_OBJECT(c->percentile_black), "value-changed",
-                   G_CALLBACK(dt_iop_levels_percentiles_callback), self);
-  g_signal_connect(G_OBJECT(c->percentile_grey), "value-changed",
-                   G_CALLBACK(dt_iop_levels_percentiles_callback), self);
-  g_signal_connect(G_OBJECT(c->percentile_white), "value-changed",
-                   G_CALLBACK(dt_iop_levels_percentiles_callback), self);
+  c->mode = dt_bauhaus_combobox_from_params(self, N_("mode"));
 
-  g_signal_connect(G_OBJECT(autobutton), "clicked", G_CALLBACK(dt_iop_levels_autoadjust_callback),
-                   (gpointer)self);
-  g_signal_connect(G_OBJECT(c->blackpick), "toggled", G_CALLBACK(dt_iop_color_picker_callback), &c->color_picker);
-  g_signal_connect(G_OBJECT(c->greypick), "toggled", G_CALLBACK(dt_iop_color_picker_callback), &c->color_picker);
-  g_signal_connect(G_OBJECT(c->whitepick), "toggled", G_CALLBACK(dt_iop_color_picker_callback), &c->color_picker);
-
-  dt_iop_init_picker(&c->color_picker,
-              self,
-              DT_COLOR_PICKER_POINT,
-              _iop_color_picker_get_set,
-              _iop_color_picker_apply,
-              _iop_color_picker_update);
+  gtk_box_pack_start(GTK_BOX(self->widget), c->mode_stack, TRUE, TRUE, 0);
 }
 
 void gui_cleanup(dt_iop_module_t *self)
 {
   dt_iop_levels_gui_data_t *g = (dt_iop_levels_gui_data_t *)self->gui_data;
   g_list_free(g->modes);
+  g->modes = NULL;
 
-  dt_pthread_mutex_destroy(&g->lock);
-
-  free(self->gui_data);
-  self->gui_data = NULL;
+  IOP_GUI_FREE;
 }
 
 static gboolean dt_iop_levels_leave_notify(GtkWidget *widget, GdkEventCrossing *event, gpointer user_data)
@@ -815,7 +702,6 @@ static gboolean dt_iop_levels_area_draw(GtkWidget *widget, cairo_t *crf, gpointe
   dt_iop_levels_gui_data_t *c = (dt_iop_levels_gui_data_t *)self->gui_data;
   dt_iop_levels_params_t *p = (dt_iop_levels_params_t *)self->params;
 
-  dt_develop_t *dev = darktable.develop;
   const int inset = DT_GUI_CURVE_EDITOR_INSET;
   GtkAllocation allocation;
   gtk_widget_get_allocation(GTK_WIDGET(c->area), &allocation);
@@ -843,10 +729,7 @@ static gboolean dt_iop_levels_area_draw(GtkWidget *widget, cairo_t *crf, gpointe
   // draw grid
   cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(.4));
   cairo_set_source_rgb(cr, .1, .1, .1);
-  if(dev->histogram_type == DT_DEV_HISTOGRAM_WAVEFORM)
-    dt_draw_waveform_lines(cr, 0, 0, width, height);
-  else
-    dt_draw_vertical_lines(cr, 4, 0, 0, width, height);
+  dt_draw_vertical_lines(cr, 4, 0, 0, width, height);
 
   // Drawing the vertical line indicators
   cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(2.));
@@ -901,16 +784,14 @@ static gboolean dt_iop_levels_area_draw(GtkWidget *widget, cairo_t *crf, gpointe
   if(self->enabled)
   {
     uint32_t *hist = self->histogram;
-    float hist_max = dev->histogram_type == DT_DEV_HISTOGRAM_LINEAR ? self->histogram_max[0]
-                                                                    : logf(1.0 + self->histogram_max[0]);
-    if(hist && hist_max > 0.0f)
+    const gboolean is_linear = FALSE;
+    float hist_max = is_linear ? self->histogram_max[0] : logf(1.0 + self->histogram_max[0]);
+    if(!IS_NULL_PTR(hist) && hist_max > 0.0f)
     {
       cairo_save(cr);
       cairo_scale(cr, width / 255.0, -(height - DT_PIXEL_APPLY_DPI(5)) / hist_max);
       cairo_set_source_rgba(cr, .2, .2, .2, 0.5);
-      dt_draw_histogram_8(cr, hist, 4, 0, dev->histogram_type == DT_DEV_HISTOGRAM_LINEAR); // TODO: make draw
-                                                                                        // handle waveform
-                                                                                        // histograms
+      dt_draw_histogram_8(cr, hist, 4, 0, is_linear);
       cairo_restore(cr);
     }
   }
@@ -945,7 +826,7 @@ static void dt_iop_levels_move_handle(dt_iop_module_t *self, int handle_move, fl
 
   if((handle_move < 0) || handle_move > 2) return;
 
-  if(levels == NULL) return;
+  if(IS_NULL_PTR(levels)) return;
 
   // Determining the minimum and maximum bounds for the drag handles
   switch(handle_move)
@@ -970,7 +851,7 @@ static void dt_iop_levels_move_handle(dt_iop_module_t *self, int handle_move, fl
 
   if(handle_move != 1) levels[1] = levels[0] + (drag_start_percentage * (levels[2] - levels[0]));
 
-  if(c->activeToggleButton != NULL) gtk_toggle_button_set_active(c->activeToggleButton, FALSE);
+  if(!IS_NULL_PTR(c->activeToggleButton)) gtk_toggle_button_set_active(c->activeToggleButton, FALSE);
   c->last_picked_color = -1;
 }
 
@@ -998,7 +879,7 @@ static gboolean dt_iop_levels_motion_notify(GtkWidget *widget, GdkEventMotion *e
 
       dt_iop_levels_move_handle(self, c->handle_move, mx, p->levels, c->drag_start_percentage);
     }
-    dt_dev_add_history_item(darktable.develop, self, TRUE);
+    dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
   }
   else
   {
@@ -1017,17 +898,6 @@ static gboolean dt_iop_levels_motion_notify(GtkWidget *widget, GdkEventMotion *e
   }
   gtk_widget_queue_draw(widget);
 
-  gint x, y;
-#if GTK_CHECK_VERSION(3, 20, 0)
-  gdk_window_get_device_position(event->window,
-      gdk_seat_get_pointer(gdk_display_get_default_seat(gtk_widget_get_display(widget))),
-      &x, &y, 0);
-#else
-  gdk_window_get_device_position(event->window,
-                                 gdk_device_manager_get_client_pointer(
-                                     gdk_display_get_device_manager(gdk_window_get_display(event->window))),
-                                 &x, &y, NULL);
-#endif
   return TRUE;
 }
 
@@ -1038,7 +908,7 @@ static gboolean dt_iop_levels_button_press(GtkWidget *widget, GdkEventButton *ev
   {
     dt_iop_module_t *self = (dt_iop_module_t *)user_data;
 
-    if(darktable.develop->gui_module != self) dt_iop_request_focus(self);
+    if(self->dev->gui_module != self) dt_iop_request_focus(self);
 
     if(event->type == GDK_2BUTTON_PRESS)
     {
@@ -1049,7 +919,7 @@ static gboolean dt_iop_levels_button_press(GtkWidget *widget, GdkEventButton *ev
       // Needed in case the user scrolls or drags immediately after a reset,
       // as drag_start_percentage is only updated when the mouse is moved.
       c->drag_start_percentage = 0.5;
-      dt_dev_add_history_item(darktable.develop, self, TRUE);
+      dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
       gtk_widget_queue_draw(self->widget);
     }
     else
@@ -1080,7 +950,20 @@ static gboolean dt_iop_levels_scroll(GtkWidget *widget, GdkEventScroll *event, g
   dt_iop_levels_gui_data_t *c = (dt_iop_levels_gui_data_t *)self->gui_data;
   dt_iop_levels_params_t *p = (dt_iop_levels_params_t *)self->params;
 
-  if(((event->state & gtk_accelerator_get_default_mod_mask()) == darktable.gui->sidebar_scroll_mask) != dt_conf_get_bool("darkroom/ui/sidebar_scroll_default")) return FALSE;
+  int delta_y;
+  if(dt_gui_get_scroll_unit_deltas(event, NULL, &delta_y))
+  {
+    if(dt_modifier_is(event->state, GDK_CONTROL_MASK))
+    {
+      //adjust aspect
+      const int aspect = dt_conf_get_int("plugins/darkroom/levels/aspect_percent");
+      dt_conf_set_int("plugins/darkroom/levels/aspect_percent", aspect + delta_y);
+      dtgtk_drawing_area_set_aspect_ratio(widget, aspect / 100.0);
+
+      return TRUE;
+    }
+  }
+
   dt_iop_color_picker_reset(self, TRUE);
 
   if(c->dragging)
@@ -1088,19 +971,18 @@ static gboolean dt_iop_levels_scroll(GtkWidget *widget, GdkEventScroll *event, g
     return FALSE;
   }
 
-  if(darktable.develop->gui_module != self) dt_iop_request_focus(self);
+  if(self->dev->gui_module != self) dt_iop_request_focus(self);
 
   const float interval = 0.002; // Distance moved for each scroll event
-  gdouble delta_y;
-  if(dt_gui_get_scroll_deltas(event, NULL, &delta_y))
+  if(dt_gui_get_scroll_unit_deltas(event, NULL, &delta_y))
   {
     float new_position = p->levels[c->handle_move] - interval * delta_y;
     dt_iop_levels_move_handle(self, c->handle_move, new_position, p->levels, c->drag_start_percentage);
-    dt_dev_add_history_item(darktable.develop, self, TRUE);
+    dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
     return TRUE;
   }
 
-  return FALSE;
+  return TRUE; // Ensure that scrolling the widget cannot move side panel
 }
 
 static void dt_iop_levels_autoadjust_callback(GtkRange *range, dt_iop_module_t *self)
@@ -1113,57 +995,14 @@ static void dt_iop_levels_autoadjust_callback(GtkRange *range, dt_iop_module_t *
 
   dt_iop_levels_compute_levels_manual(self->histogram, p->levels);
 
-  if(c->activeToggleButton != NULL) gtk_toggle_button_set_active(c->activeToggleButton, FALSE);
+  if(!IS_NULL_PTR(c->activeToggleButton)) gtk_toggle_button_set_active(c->activeToggleButton, FALSE);
   c->last_picked_color = -1;
 
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
 }
 
-static void dt_iop_levels_mode_callback(GtkWidget *combo, gpointer user_data)
-{
-  dt_iop_module_t *self = (dt_iop_module_t *)user_data;
-
-  if(darktable.gui->reset) return;
-
-  dt_iop_levels_gui_data_t *g = (dt_iop_levels_gui_data_t *)self->gui_data;
-  dt_iop_levels_params_t *p = (dt_iop_levels_params_t *)self->params;
-
-  dt_iop_color_picker_reset(self, TRUE);
-
-  const dt_iop_levels_mode_t new_mode
-      = GPOINTER_TO_UINT(g_list_nth_data(g->modes, dt_bauhaus_combobox_get(combo)));
-
-  switch(new_mode)
-  {
-    case LEVELS_MODE_AUTOMATIC:
-      p->mode = LEVELS_MODE_AUTOMATIC;
-      gtk_stack_set_visible_child_name(GTK_STACK(g->mode_stack), "automatic");
-      break;
-    case LEVELS_MODE_MANUAL:
-    default:
-      p->mode = LEVELS_MODE_MANUAL;
-      gtk_stack_set_visible_child_name(GTK_STACK(g->mode_stack), "manual");
-      break;
-  }
-
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-static void dt_iop_levels_percentiles_callback(GtkWidget *slider, gpointer user_data)
-{
-  dt_iop_module_t *self = (dt_iop_module_t *)user_data;
-  if(self->dt->gui->reset) return;
-
-  dt_iop_levels_gui_data_t *g = (dt_iop_levels_gui_data_t *)self->gui_data;
-  dt_iop_levels_params_t *p = (dt_iop_levels_params_t *)self->params;
-
-  p->percentiles[0] = dt_bauhaus_slider_get(g->percentile_black);
-  p->percentiles[1] = dt_bauhaus_slider_get(g->percentile_grey);
-  p->percentiles[2] = dt_bauhaus_slider_get(g->percentile_white);
-
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

@@ -1,36 +1,94 @@
-
 /*
     This file is part of darktable,
-    copyright (c) 2009--2014 johannes hanika, henrik andersson
-
+    Copyright (C) 2009-2014, 2016 johannes hanika.
+    Copyright (C) 2010 Alexandre Prokoudine.
+    Copyright (C) 2010-2014 Henrik Andersson.
+    Copyright (C) 2010, 2013-2014, 2016 Pascal de Bruijn.
+    Copyright (C) 2010 Richard Hughes.
+    Copyright (C) 2010 Stuart Henderson.
+    Copyright (C) 2010-2019 Tobias Ellinghaus.
+    Copyright (C) 2011 Antony Dovgal.
+    Copyright (C) 2011-2012, 2015 Jérémy Rosen.
+    Copyright (C) 2011 Moritz Lipp.
+    Copyright (C) 2011 Olivier Tribout.
+    Copyright (C) 2011 Robert Bieber.
+    Copyright (C) 2011-2013 Simon Spannagel.
+    Copyright (C) 2012, 2014, 2019-2022 Aldric Renaudin.
+    Copyright (C) 2012-2017, 2019-2020 parafin.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2013 Jochem Kossen.
+    Copyright (C) 2013, 2015, 2017-2022 Pascal Obry.
+    Copyright (C) 2013-2016, 2019-2020 Roman Lebedev.
+    Copyright (C) 2014 Mikhail Trishchenkov.
+    Copyright (C) 2015 Edouard Gomez.
+    Copyright (C) 2015 Pedro Côrte-Real.
+    Copyright (C) 2015, 2019 Ulrich Pegelow.
+    Copyright (C) 2016-2017 Peter Budai.
+    Copyright (C) 2017-2018, 2021 Dan Torop.
+    Copyright (C) 2017-2018 Matthieu Moy.
+    Copyright (C) 2017-2018 Rikard Öxler.
+    Copyright (C) 2018-2019 Edgardo Hoszowski.
+    Copyright (C) 2018 Mario Lueder.
+    Copyright (C) 2019-2020, 2022-2023, 2025-2026 Aurélien PIERRE.
+    Copyright (C) 2019 emeikei.
+    Copyright (C) 2019 Heiko Bauke.
+    Copyright (C) 2019 jakubfi.
+    Copyright (C) 2019 vacaboja.
+    Copyright (C) 2020 Bill Ferguson.
+    Copyright (C) 2020-2022 Chris Elston.
+    Copyright (C) 2020-2021 David-Tillmann Schaefer.
+    Copyright (C) 2020-2022 Diederik Ter Rahe.
+    Copyright (C) 2020 Hanno Schwalm.
+    Copyright (C) 2020 Harold le Clément de Saint-Marcq.
+    Copyright (C) 2020-2021 Hubert Kowalski.
+    Copyright (C) 2020 Marco.
+    Copyright (C) 2020, 2022 Miloš Komarčević.
+    Copyright (C) 2020-2021 Philippe Weyland.
+    Copyright (C) 2020 quovadit.
+    Copyright (C) 2020-2021 Ralf Brown.
+    Copyright (C) 2021 darkelectron.
+    Copyright (C) 2021 lhietal.
+    Copyright (C) 2021 luzpaz.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 Nicolas Auffray.
+    Copyright (C) 2022 Roman Neuhauser.
+    Copyright (C) 2022 Victor Forsiuk.
+    Copyright (C) 2023 Luca Zulberti.
+    Copyright (C) 2023 Maurizio Paglia.
+    Copyright (C) 2025 Alynx Zhou.
+    Copyright (C) 2025 Guillaume Stutin.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 #include "common/darktable.h"
-#ifdef HAVE_GPHOTO2
-#include "common/camera_control.h"
-#endif
 #include "common/collection.h"
 #include "common/colorspaces.h"
+#include "common/l10n.h"
 #include "common/file_location.h"
+#include "common/ratings.h"
 #include "common/image.h"
 #include "common/image_cache.h"
+#include "gui/guides.h"
+#include "bauhaus/bauhaus.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
 #include "dtgtk/button.h"
+#include "dtgtk/expander.h"
 #include "dtgtk/sidepanel.h"
-#include "gui/accelerators.h"
+
 #include "gui/gtk.h"
+#include "gui/splash.h"
 
 #include "common/styles.h"
 #include "control/conf.h"
@@ -61,389 +119,92 @@
  * NEW UI API
  */
 
-#define DT_UI_PANEL_MODULE_SPACING 0
-
-typedef enum dt_gui_view_switch_t
-{
-  DT_GUI_VIEW_SWITCH_TO_TETHERING = 1,
-  DT_GUI_VIEW_SWITCH_TO_LIGHTTABLE,
-  DT_GUI_VIEW_SWITCH_TO_DARKROOM,
-  DT_GUI_VIEW_SWITCH_TO_MAP,
-  DT_GUI_VIEW_SWITCH_TO_SLIDESHOW,
-  DT_GUI_VIEW_SWITCH_TO_PRINT
-} dt_gui_view_switch_to_t;
-
-const char *_ui_panel_config_names[]
-    = { "header", "toolbar_top", "toolbar_bottom", "left", "right", "bottom" };
-
-typedef struct dt_ui_t
-{
-  /* container widgets */
-  GtkWidget *containers[DT_UI_CONTAINER_SIZE];
-
-  /* border widgets */
-  GtkWidget *borders[DT_UI_BORDER_SIZE];
-
-  /* panel widgets */
-  GtkWidget *panels[DT_UI_PANEL_SIZE];
-
-  /* center widget */
-  GtkWidget *center;
-  /* main widget */
-  GtkWidget *main_window;
-} dt_ui_t;
-
-/* initialize the whole left panel */
-static void _ui_init_panel_left(struct dt_ui_t *ui, GtkWidget *container);
-/* initialize the whole right panel */
-static void _ui_init_panel_right(dt_ui_t *ui, GtkWidget *container);
-/* initialize the top container of panel */
-static GtkWidget *_ui_init_panel_container_top(GtkWidget *container);
-/* initialize the center container of panel */
-static GtkWidget *_ui_init_panel_container_center(GtkWidget *container, gboolean left);
-/* initialize the bottom container of panel */
-static GtkWidget *_ui_init_panel_container_bottom(GtkWidget *container);
-/* initialize the top container of panel */
-static void _ui_init_panel_top(dt_ui_t *ui, GtkWidget *container);
-/* initialize the center top panel */
-static void _ui_init_panel_center_top(dt_ui_t *ui, GtkWidget *container);
-/* initialize the center bottom panel */
-static void _ui_init_panel_center_bottom(dt_ui_t *ui, GtkWidget *container);
-/* initialize the bottom panel */
-static void _ui_init_panel_bottom(dt_ui_t *ui, GtkWidget *container);
 /* generic callback for redraw widget signals */
 static void _ui_widget_redraw_callback(gpointer instance, GtkWidget *widget);
+/* callback for redraw log signals */
+static void _ui_log_redraw_callback(gpointer instance, GtkWidget *widget);
+static void _ui_toast_redraw_callback(gpointer instance, GtkWidget *widget);
 
-/* Set the HiDPI stuff */
-static void configure_ppd_dpi(dt_gui_gtk_t *gui);
+// set class function to add CSS classes with just a simple line call
+void dt_gui_add_class(GtkWidget *widget, const gchar *class_name)
+{
+  GtkStyleContext *context = gtk_widget_get_style_context(widget);
+  if(!gtk_style_context_has_class(context, class_name))
+  {
+    gtk_style_context_add_class(context, class_name);
+    gtk_widget_queue_draw(widget);
+  }
+}
+
+void dt_gui_remove_class(GtkWidget *widget, const gchar *class_name)
+{
+  GtkStyleContext *context = gtk_widget_get_style_context(widget);
+  if(gtk_style_context_has_class(context, class_name))
+  {
+    gtk_style_context_remove_class(context, class_name);
+    gtk_widget_queue_draw(widget);
+  }
+}
 
 /*
  * OLD UI API
  */
-static void init_widgets(dt_gui_gtk_t *gui);
-
-static void init_main_table(GtkWidget *container);
-
-static void key_accel_changed(GtkAccelMap *object, gchar *accel_path, guint accel_key,
-                              GdkModifierType accel_mods, gpointer user_data)
-{
-  char path[256];
-
-  // Updating all the stored accelerator keys/mods for key_pressed shortcuts
-
-  dt_accel_path_view(path, sizeof(path), "filmstrip", "scroll forward");
-  gtk_accel_map_lookup_entry(path, &darktable.control->accels.filmstrip_forward);
-  dt_accel_path_view(path, sizeof(path), "filmstrip", "scroll back");
-  gtk_accel_map_lookup_entry(path, &darktable.control->accels.filmstrip_back);
-
-  // slideshow
-  dt_accel_path_view(path, sizeof(path), "slideshow", "start and stop");
-  gtk_accel_map_lookup_entry(path, &darktable.control->accels.slideshow_start);
-  // Lighttable
-  dt_accel_path_view(path, sizeof(path), "lighttable", "scroll up");
-  gtk_accel_map_lookup_entry(path, &darktable.control->accels.lighttable_up);
-  dt_accel_path_view(path, sizeof(path), "lighttable", "scroll down");
-  gtk_accel_map_lookup_entry(path, &darktable.control->accels.lighttable_down);
-  dt_accel_path_view(path, sizeof(path), "lighttable", "scroll left");
-  gtk_accel_map_lookup_entry(path, &darktable.control->accels.lighttable_left);
-  dt_accel_path_view(path, sizeof(path), "lighttable", "scroll right");
-  gtk_accel_map_lookup_entry(path, &darktable.control->accels.lighttable_right);
-  dt_accel_path_view(path, sizeof(path), "lighttable", "scroll center");
-  gtk_accel_map_lookup_entry(path, &darktable.control->accels.lighttable_center);
-  dt_accel_path_view(path, sizeof(path), "lighttable", "preview");
-  gtk_accel_map_lookup_entry(path, &darktable.control->accels.lighttable_preview);
-  dt_accel_path_view(path, sizeof(path), "lighttable", "preview with focus detection");
-  gtk_accel_map_lookup_entry(path, &darktable.control->accels.lighttable_preview_display_focus);
-  dt_accel_path_view(path, sizeof(path), "lighttable", "sticky preview");
-  gtk_accel_map_lookup_entry(path, &darktable.control->accels.lighttable_preview_sticky);
-  dt_accel_path_view(path, sizeof(path), "lighttable", "sticky preview with focus detection");
-  gtk_accel_map_lookup_entry(path, &darktable.control->accels.lighttable_preview_sticky_focus);
-  dt_accel_path_view(path, sizeof(path), "lighttable", "toggle timeline");
-  gtk_accel_map_lookup_entry(path, &darktable.control->accels.lighttable_timeline);
-  dt_accel_path_view(path, sizeof(path), "lighttable", "preview zoom 100%");
-  gtk_accel_map_lookup_entry(path, &darktable.control->accels.lighttable_preview_zoom_100);
-  dt_accel_path_view(path, sizeof(path), "lighttable", "preview zoom fit");
-  gtk_accel_map_lookup_entry(path, &darktable.control->accels.lighttable_preview_zoom_fit);
-  // darkroom
-  dt_accel_path_view(path, sizeof(path), "darkroom", "full preview");
-  gtk_accel_map_lookup_entry(path, &darktable.control->accels.darkroom_preview);
-  // add an option to allow skip mouse events while editing masks
-  dt_accel_path_view(path, sizeof(path), "darkroom", "allow to pan & zoom while editing masks");
-  gtk_accel_map_lookup_entry(path, &darktable.control->accels.darkroom_skip_mouse_events);
-  // set focus to the search module text box
-  dt_accel_path_view(path, sizeof(path), "darkroom", "search modules");
-  gtk_accel_map_lookup_entry(path, &darktable.control->accels.darkroom_search_modules_focus);
-
-  // Global
-  dt_accel_path_global(path, sizeof(path), "toggle side borders");
-  gtk_accel_map_lookup_entry(path, &darktable.control->accels.global_sideborders);
-
-  dt_accel_path_global(path, sizeof(path), "toggle header");
-  gtk_accel_map_lookup_entry(path, &darktable.control->accels.global_header);
-
-  dt_accel_path_global(path, sizeof(path), "zoom in");
-  gtk_accel_map_lookup_entry(path, &darktable.control->accels.global_zoom_in);
-
-  dt_accel_path_global(path, sizeof(path), "zoom out");
-  gtk_accel_map_lookup_entry(path, &darktable.control->accels.global_zoom_out);
-
-  dt_accel_path_global(path, sizeof(path), "show accels window");
-  gtk_accel_map_lookup_entry(path, &darktable.control->accels.global_accels_window);
-}
-
-static gboolean fullscreen_key_accel_callback(GtkAccelGroup *accel_group, GObject *acceleratable,
-                                              guint keyval, GdkModifierType modifier, gpointer data)
-{
-  GtkWidget *widget;
-  int fullscreen;
-
-  if(data)
-  {
-    widget = dt_ui_main_window(darktable.gui->ui);
-    fullscreen = gdk_window_get_state(gtk_widget_get_window(widget)) & GDK_WINDOW_STATE_FULLSCREEN;
-    if(fullscreen)
-      gtk_window_unfullscreen(GTK_WINDOW(widget));
-    else
-      gtk_window_fullscreen(GTK_WINDOW(widget));
-    dt_dev_invalidate(darktable.develop);
-  }
-  else
-  {
-    widget = dt_ui_main_window(darktable.gui->ui);
-    gtk_window_unfullscreen(GTK_WINDOW(widget));
-    dt_dev_invalidate(darktable.develop);
-  }
-
-  /* redraw center view */
-  gtk_widget_queue_draw(dt_ui_center(darktable.gui->ui));
-#ifdef __APPLE__
-  // workaround for GTK Quartz backend bug
-  gtk_window_set_title(GTK_WINDOW(widget), "Darktable");
-#endif
-  return TRUE;
-}
-
-static gboolean view_switch_key_accel_callback(GtkAccelGroup *accel_group, GObject *acceleratable,
-                                               guint keyval, GdkModifierType modifier, gpointer data)
-{
-  dt_ctl_switch_mode();
-  gtk_widget_queue_draw(dt_ui_center(darktable.gui->ui));
-  return TRUE;
-}
-
-static gboolean _panels_controls_accel_callback(GtkAccelGroup *accel_group,
-                                                GObject *acceleratable, guint keyval,
-                                                GdkModifierType modifier, gpointer data)
-{
-
-  const dt_view_t *cv = dt_view_manager_get_current_view(darktable.view_manager);
-
-  // Set the controls accel visible by default
-  gint visible = TRUE;
-
-  // Get the current parameter if defined
-  char key[512];
-  g_snprintf(key, sizeof(key), "%s/ui/panels_collapse_controls", cv->module_name);
-  if(dt_conf_key_exists(key)) visible = dt_conf_get_bool(key);
-
-  // Inverse the current parameter and save it
-  visible = !visible;
-  dt_conf_set_bool(key, visible);
-
-  // Show/hide the collapsing controls in the borders
-  gtk_widget_set_visible(GTK_WIDGET(darktable.gui->widgets.right_border), visible);
-  gtk_widget_set_visible(GTK_WIDGET(darktable.gui->widgets.left_border), visible);
-  gtk_widget_set_visible(GTK_WIDGET(darktable.gui->widgets.top_border), visible);
-  gtk_widget_set_visible(GTK_WIDGET(darktable.gui->widgets.bottom_border), visible);
-
-  dt_view_lighttable_force_expose_all(darktable.view_manager);
-
-  return TRUE;
-}
-
-static gboolean _toggle_left_panel_accel_callback(GtkAccelGroup *accel_group,
-                                                GObject *acceleratable, guint keyval,
-                                                GdkModifierType modifier, gpointer data)
-{
-  dt_ui_t *ui = (dt_ui_t *)darktable.gui->ui;
-  const dt_view_t *cv = dt_view_manager_get_current_view(darktable.view_manager);
-  char key[512];
-
-  g_snprintf(key, sizeof(key), "%s/ui/%s_visible", cv->module_name,
-           _ui_panel_config_names[DT_UI_PANEL_LEFT]);
-  const gboolean state = dt_conf_get_bool(key);
-  dt_ui_panel_show(ui, DT_UI_PANEL_LEFT, !state, TRUE);
-  dt_conf_set_bool(key, !state);
-
-  dt_view_lighttable_force_expose_all(darktable.view_manager);
-
-  return TRUE;
-}
-
-static gboolean _toggle_right_panel_accel_callback(GtkAccelGroup *accel_group,
-                                                GObject *acceleratable, guint keyval,
-                                                GdkModifierType modifier, gpointer data)
-{
-  dt_ui_t *ui = (dt_ui_t *)darktable.gui->ui;
-  const dt_view_t *cv = dt_view_manager_get_current_view(darktable.view_manager);
-  char key[512];
-
-  g_snprintf(key, sizeof(key), "%s/ui/%s_visible", cv->module_name,
-             _ui_panel_config_names[DT_UI_PANEL_RIGHT]);
-  const gboolean state = dt_conf_get_bool(key);
-  dt_ui_panel_show(ui, DT_UI_PANEL_RIGHT, !state, TRUE);
-  dt_conf_set_bool(key, !state);
-
-  dt_view_lighttable_force_expose_all(darktable.view_manager);
-
-  return TRUE;
-}
-
-static gboolean _toggle_top_panel_accel_callback(GtkAccelGroup *accel_group,
-                                                GObject *acceleratable, guint keyval,
-                                                GdkModifierType modifier, gpointer data)
-{
-  dt_ui_t *ui = (dt_ui_t *)darktable.gui->ui;
-  const dt_view_t *cv = dt_view_manager_get_current_view(darktable.view_manager);
-  char key[512];
-
-  g_snprintf(key, sizeof(key), "%s/ui/%s_visible", cv->module_name,
-             _ui_panel_config_names[DT_UI_PANEL_CENTER_TOP]);
-  const gboolean state = dt_conf_get_bool(key);
-  dt_ui_panel_show(ui, DT_UI_PANEL_CENTER_TOP, !state, TRUE);
-  dt_conf_set_bool(key, !state);
-
-  dt_view_lighttable_force_expose_all(darktable.view_manager);
-
-  return TRUE;
-}
-
-static gboolean _toggle_bottom_panel_accel_callback(GtkAccelGroup *accel_group,
-                                                GObject *acceleratable, guint keyval,
-                                                GdkModifierType modifier, gpointer data)
-{
-  dt_ui_t *ui = (dt_ui_t *)darktable.gui->ui;
-  const dt_view_t *cv = dt_view_manager_get_current_view(darktable.view_manager);
-  char key[512];
-
-  g_snprintf(key, sizeof(key), "%s/ui/%s_visible", cv->module_name,
-             _ui_panel_config_names[DT_UI_PANEL_CENTER_BOTTOM]);
-  const gboolean state = dt_conf_get_bool(key);
-  dt_ui_panel_show(ui, DT_UI_PANEL_CENTER_BOTTOM, !state, TRUE);
-  dt_conf_set_bool(key, !state);
-
-  dt_view_lighttable_force_expose_all(darktable.view_manager);
-
-  return TRUE;
-}
-
-
-static gboolean borders_button_pressed(GtkWidget *w, GdkEventButton *event, gpointer user_data)
-{
-  dt_ui_t *ui = (dt_ui_t *)user_data;
-  const dt_view_t *cv = dt_view_manager_get_current_view(darktable.view_manager);
-  char key[512];
-  // in lighttable, we store panels states per layout
-  char lay[32] = "";
-  if(g_strcmp0(cv->module_name, "lighttable") == 0)
-  {
-    if(dt_view_lighttable_preview_state(darktable.view_manager))
-      g_snprintf(lay, sizeof(lay), "preview/");
-    else
-      g_snprintf(lay, sizeof(lay), "%d/", dt_view_lighttable_get_layout(darktable.view_manager));
-  }
-
-  int which = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(w), "border"));
-  switch(which)
-  {
-    case 0: // left border
-    {
-      g_snprintf(key, sizeof(key), "%s/ui/%s%s_visible", cv->module_name, lay,
-                 _ui_panel_config_names[DT_UI_PANEL_LEFT]);
-      dt_ui_panel_show(ui, DT_UI_PANEL_LEFT, !dt_conf_get_bool(key), TRUE);
-    }
-    break;
-
-    case 1: // right border
-    {
-      g_snprintf(key, sizeof(key), "%s/ui/%s%s_visible", cv->module_name, lay,
-                 _ui_panel_config_names[DT_UI_PANEL_RIGHT]);
-      dt_ui_panel_show(ui, DT_UI_PANEL_RIGHT, !dt_conf_get_bool(key), TRUE);
-    }
-    break;
-
-    case 2: // top border
-    {
-      g_snprintf(key, sizeof(key), "%s/ui/%s%s_visible", cv->module_name, lay,
-                 _ui_panel_config_names[DT_UI_PANEL_CENTER_TOP]);
-      gboolean show = !dt_conf_get_bool(key);
-      dt_ui_panel_show(ui, DT_UI_PANEL_CENTER_TOP, show, TRUE);
-
-      /* special case show header */
-      g_snprintf(key, sizeof(key), "%s/ui/%sshow_header", cv->module_name, lay);
-      if(dt_conf_get_bool(key)) dt_ui_panel_show(ui, DT_UI_PANEL_TOP, show, TRUE);
-    }
-    break;
-
-    case 4: // bottom border
-    default:
-    {
-      g_snprintf(key, sizeof(key), "%s/ui/%s%s_visible", cv->module_name, lay,
-                 _ui_panel_config_names[DT_UI_PANEL_CENTER_BOTTOM]);
-      const gboolean show_cb = dt_conf_get_bool(key);
-      g_snprintf(key, sizeof(key), "%s/ui/%s%s_visible", cv->module_name, lay,
-                 _ui_panel_config_names[DT_UI_PANEL_BOTTOM]);
-      const gboolean show_b = dt_conf_get_bool(key);
-      // all visible => toolbar hidden => all hidden => all visible
-      if(show_cb && show_b)
-        dt_ui_panel_show(ui, DT_UI_PANEL_CENTER_BOTTOM, FALSE, TRUE);
-      else if(!show_cb && show_b)
-        dt_ui_panel_show(ui, DT_UI_PANEL_BOTTOM, FALSE, TRUE);
-      else
-      {
-        dt_ui_panel_show(ui, DT_UI_PANEL_CENTER_BOTTOM, TRUE, TRUE);
-        dt_ui_panel_show(ui, DT_UI_PANEL_BOTTOM, TRUE, TRUE);
-      }
-    }
-    break;
-  }
-
-  gtk_widget_queue_draw(w);
-
-  return TRUE;
-}
+static void _init_widgets(dt_gui_gtk_t *gui);
 
 gboolean dt_gui_get_scroll_deltas(const GdkEventScroll *event, gdouble *delta_x, gdouble *delta_y)
 {
+  // avoid double counting real and emulated events when receiving smooth scrolls
+  if(gdk_event_get_pointer_emulated((GdkEvent*)event)) return FALSE;
+
   gboolean handled = FALSE;
   switch(event->direction)
   {
     // is one-unit cardinal, e.g. from a mouse scroll wheel
     case GDK_SCROLL_LEFT:
-      if(delta_x) *delta_x = -1.0;
-      if(delta_y) *delta_y = 0.0;
-      handled = TRUE;
+      if(delta_x)
+      {
+        *delta_x = dt_conf_get_bool("scroll/reverse_x") ? 1.0 : -1.0;
+        if(delta_y) *delta_y = 0.0;
+        handled = TRUE;
+      }
       break;
     case GDK_SCROLL_RIGHT:
-      if(delta_x) *delta_x = 1.0;
-      if(delta_y) *delta_y = 0.0;
-      handled = TRUE;
+      if(delta_x)
+      {
+        *delta_x = dt_conf_get_bool("scroll/reverse_x") ? -1.0 : 1.0;
+        if(delta_y) *delta_y = 0.0;
+        handled = TRUE;
+      }
       break;
     case GDK_SCROLL_UP:
-      if(delta_x) *delta_x = 0.0;
-      if(delta_y) *delta_y = -1.0;
-      handled = TRUE;
+      if(delta_y)
+      {
+        if(delta_x) *delta_x = 0.0;
+        *delta_y = dt_conf_get_bool("scroll/reverse_y") ? 1.0 : -1.0;
+        handled = TRUE;
+      }
       break;
     case GDK_SCROLL_DOWN:
-      if(delta_x) *delta_x = 0.0;
-      if(delta_y) *delta_y = 1.0;
-      handled = TRUE;
+      if(delta_y)
+      {
+        if(delta_x) *delta_x = 0.0;
+        *delta_y = dt_conf_get_bool("scroll/reverse_y") ? -1.0 : 1.0;
+        handled = TRUE;
+      }
       break;
     // is trackpad (or touch) scroll
     case GDK_SCROLL_SMOOTH:
-      if(delta_x) *delta_x = event->delta_x;
-      if(delta_y) *delta_y = event->delta_y;
-      handled = TRUE;
+      if((delta_x && event->delta_x != 0) || (delta_y && event->delta_y != 0))
+      {
+#ifdef GDK_WINDOWING_QUARTZ // on macOS deltas need to be scaled
+        if(delta_x) *delta_x = dt_conf_get_bool("scroll/reverse_x") ? -event->delta_x / 50. : event->delta_x / 50.;
+        if(delta_y) *delta_y = dt_conf_get_bool("scroll/reverse_y") ? -event->delta_y / 50. : event->delta_y / 50.;
+#else
+        if(delta_x) *delta_x = dt_conf_get_bool("scroll/reverse_x") ? -event->delta_x : event->delta_x;
+        if(delta_y) *delta_y = dt_conf_get_bool("scroll/reverse_y") ? -event->delta_y : event->delta_y;
+#endif
+        handled = TRUE;
+      }
     default:
       break;
     }
@@ -452,63 +213,79 @@ gboolean dt_gui_get_scroll_deltas(const GdkEventScroll *event, gdouble *delta_x,
 
 gboolean dt_gui_get_scroll_unit_deltas(const GdkEventScroll *event, int *delta_x, int *delta_y)
 {
+  // avoid double counting real and emulated events when receiving smooth scrolls
+  if(gdk_event_get_pointer_emulated((GdkEvent*)event)) return FALSE;
+
   // accumulates scrolling regardless of source or the widget being scrolled
   static gdouble acc_x = 0.0, acc_y = 0.0;
+
   gboolean handled = FALSE;
 
   switch(event->direction)
   {
     // is one-unit cardinal, e.g. from a mouse scroll wheel
     case GDK_SCROLL_LEFT:
-      if(delta_x) *delta_x = -1;
-      if(delta_y) *delta_y = 0;
-      handled = TRUE;
+      if(delta_x)
+      {
+        *delta_x = dt_conf_get_bool("scroll/reverse_x") ? 1 : -1;
+        if(delta_y) *delta_y = 0;
+        handled = TRUE;
+      }
       break;
     case GDK_SCROLL_RIGHT:
-      if(delta_x) *delta_x = 1;
-      if(delta_y) *delta_y = 0;
-      handled = TRUE;
+      if(delta_x)
+      {
+        *delta_x = dt_conf_get_bool("scroll/reverse_x") ? -1 : 1;
+        if(delta_y) *delta_y = 0;
+        handled = TRUE;
+      }
       break;
     case GDK_SCROLL_UP:
-      if(delta_x) *delta_x = 0;
-      if(delta_y) *delta_y = -1;
-      handled = TRUE;
+      if(delta_y)
+      {
+        if(delta_x) *delta_x = 0;
+        *delta_y = dt_conf_get_bool("scroll/reverse_y") ? 1 : -1;
+        handled = TRUE;
+      }
       break;
     case GDK_SCROLL_DOWN:
-      if(delta_x) *delta_x = 0;
-      if(delta_y) *delta_y = 1;
-      handled = TRUE;
+      if(delta_y)
+      {
+        if(delta_x) *delta_x = 0;
+        *delta_y = dt_conf_get_bool("scroll/reverse_y") ? -1 : 1;
+        handled = TRUE;
+      }
       break;
     // is trackpad (or touch) scroll
     case GDK_SCROLL_SMOOTH:
-#if GTK_CHECK_VERSION(3, 20, 0)
       // stop events reset accumulated delta
       if(event->is_stop)
       {
         acc_x = acc_y = 0.0;
         break;
       }
-#endif
       // accumulate trackpad/touch scrolls until they make a unit
       // scroll, and only then tell caller that there is a scroll to
       // handle
-      acc_x += event->delta_x;
-      acc_y += event->delta_y;
-      if(fabs(acc_x) >= 1.0)
+#ifdef GDK_WINDOWING_QUARTZ // on macOS deltas need to be scaled
+      acc_x += dt_conf_get_bool("scroll/reverse_x") ? -event->delta_x / 50. : event->delta_x / 50.;
+      acc_y += dt_conf_get_bool("scroll/reverse_y") ? -event->delta_y / 50. : event->delta_y / 50.;
+#else
+      acc_x += dt_conf_get_bool("scroll/reverse_x") ? -event->delta_x : event->delta_x;
+      acc_y += dt_conf_get_bool("scroll/reverse_y") ? -event->delta_y : event->delta_y;
+#endif
+      const gdouble amt_x = trunc(acc_x);
+      const gdouble amt_y = trunc(acc_y);
+      if(amt_x != 0 || amt_y != 0)
       {
-        gdouble amt = trunc(acc_x);
-        acc_x -= amt;
-        if(delta_x) *delta_x = (int)amt;
-        if(delta_y) *delta_y = 0;
-        handled = TRUE;
-      }
-      if(fabs(acc_y) >= 1.0)
-      {
-        gdouble amt = trunc(acc_y);
-        acc_y -= amt;
-        if(delta_x && !handled) *delta_x = 0;
-        if(delta_y) *delta_y = (int)amt;
-        handled = TRUE;
+        acc_x -= amt_x;
+        acc_y -= amt_y;
+        if((delta_x && amt_x != 0) || (delta_y && amt_y != 0))
+        {
+          if(delta_x) *delta_x = (int)amt_x;
+          if(delta_y) *delta_y = (int)amt_y;
+          handled = TRUE;
+        }
       }
       break;
     default:
@@ -517,127 +294,30 @@ gboolean dt_gui_get_scroll_unit_deltas(const GdkEventScroll *event, int *delta_x
   return handled;
 }
 
-static gboolean _widget_focus_in_block_key_accelerators(GtkWidget *widget, GdkEventFocus *event, gpointer data)
+gboolean dt_gui_get_scroll_delta(const GdkEventScroll *event, gdouble *delta)
 {
-  dt_control_key_accelerators_off(darktable.control);
-  return FALSE;
-}
-
-static gboolean _widget_focus_out_unblock_key_accelerators(GtkWidget *widget, GdkEventFocus *event,
-                                                           gpointer data)
-{
-  dt_control_key_accelerators_on(darktable.control);
-  return FALSE;
-}
-
-void dt_gui_key_accel_block_on_focus_disconnect(GtkWidget *w)
-{
-  g_signal_handlers_disconnect_by_func(G_OBJECT(w), _widget_focus_in_block_key_accelerators, (gpointer)w);
-  g_signal_handlers_disconnect_by_func(G_OBJECT(w), _widget_focus_out_unblock_key_accelerators, (gpointer)w);
-}
-
-void dt_gui_key_accel_block_on_focus_connect(GtkWidget *w)
-{
-  /* first off add focus change event mask */
-  gtk_widget_add_events(w, GDK_FOCUS_CHANGE_MASK);
-
-  /* connect the signals */
-  g_signal_connect(G_OBJECT(w), "focus-in-event", G_CALLBACK(_widget_focus_in_block_key_accelerators),
-                   (gpointer)w);
-  g_signal_connect(G_OBJECT(w), "focus-out-event", G_CALLBACK(_widget_focus_out_unblock_key_accelerators),
-                   (gpointer)w);
-}
-
-static gboolean draw_borders(GtkWidget *widget, cairo_t *crf, gpointer user_data)
-{
-  // draw arrows on borders
-  if(!dt_control_running()) return TRUE;
-  int which = GPOINTER_TO_INT(user_data);
-  GtkAllocation allocation;
-  gtk_widget_get_allocation(widget, &allocation);
-  float width = allocation.width, height = allocation.height;
-  cairo_surface_t *cst = dt_cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
-  cairo_t *cr = cairo_create(cst);
-
-  GdkRGBA color;
-  GtkStyleContext *context = gtk_widget_get_style_context(widget);
-  gtk_render_background(context, cr, 0, 0, width, height);
-  gtk_style_context_get_color(context, gtk_widget_get_state_flags(widget), &color);
-
-  // draw gui arrows.
-  gdk_cairo_set_source_rgba(cr, &color);
-
-  switch(which)
+  gdouble delta_x, delta_y;
+  if(dt_gui_get_scroll_deltas(event, &delta_x, &delta_y))
   {
-    case 0: // left
-      if(dt_ui_panel_visible(darktable.gui->ui, DT_UI_PANEL_LEFT))
-      {
-        cairo_move_to(cr, width, height / 2 - width);
-        cairo_rel_line_to(cr, 0.0, 2 * width);
-        cairo_rel_line_to(cr, -width, -width);
-      }
-      else
-      {
-        cairo_move_to(cr, 0.0, height / 2 - width);
-        cairo_rel_line_to(cr, 0.0, 2 * width);
-        cairo_rel_line_to(cr, width, -width);
-      }
-      break;
-    case 1: // right
-      if(dt_ui_panel_visible(darktable.gui->ui, DT_UI_PANEL_RIGHT))
-      {
-        cairo_move_to(cr, 0.0, height / 2 - width);
-        cairo_rel_line_to(cr, 0.0, 2 * width);
-        cairo_rel_line_to(cr, width, -width);
-      }
-      else
-      {
-        cairo_move_to(cr, width, height / 2 - width);
-        cairo_rel_line_to(cr, 0.0, 2 * width);
-        cairo_rel_line_to(cr, -width, -width);
-      }
-      break;
-    case 2: // top
-      if(dt_ui_panel_visible(darktable.gui->ui, DT_UI_PANEL_CENTER_TOP))
-      {
-        cairo_move_to(cr, width / 2 - height, height);
-        cairo_rel_line_to(cr, 2 * height, 0.0);
-        cairo_rel_line_to(cr, -height, -height);
-      }
-      else
-      {
-        cairo_move_to(cr, width / 2 - height, 0.0);
-        cairo_rel_line_to(cr, 2 * height, 0.0);
-        cairo_rel_line_to(cr, -height, height);
-      }
-      break;
-    default: // bottom
-      if(dt_ui_panel_visible(darktable.gui->ui, DT_UI_PANEL_CENTER_BOTTOM)
-         || dt_ui_panel_visible(darktable.gui->ui, DT_UI_PANEL_BOTTOM))
-      {
-        cairo_move_to(cr, width / 2 - height, 0.0);
-        cairo_rel_line_to(cr, 2 * height, 0.0);
-        cairo_rel_line_to(cr, -height, height);
-      }
-      else
-      {
-        cairo_move_to(cr, width / 2 - height, height);
-        cairo_rel_line_to(cr, 2 * height, 0.0);
-        cairo_rel_line_to(cr, -height, -height);
-      }
-      break;
+    *delta = delta_x + delta_y;
+    return TRUE;
   }
-  cairo_close_path(cr);
-  cairo_fill(cr);
-
-  cairo_destroy(cr);
-  cairo_set_source_surface(crf, cst, 0, 0);
-  cairo_paint(crf);
-  cairo_surface_destroy(cst);
-  return TRUE;
+  return FALSE;
 }
 
-static gboolean draw(GtkWidget *da, cairo_t *cr, gpointer user_data)
+gboolean dt_gui_get_scroll_unit_delta(const GdkEventScroll *event, int *delta)
+{
+  int delta_x, delta_y;
+  if(dt_gui_get_scroll_unit_deltas(event, &delta_x, &delta_y))
+  {
+    *delta = delta_x + delta_y;
+    return TRUE;
+  }
+  return FALSE;
+}
+
+
+static gboolean _draw(GtkWidget *da, cairo_t *cr, gpointer user_data)
 {
   dt_control_expose(NULL);
   if(darktable.gui->surface)
@@ -646,111 +326,43 @@ static gboolean draw(GtkWidget *da, cairo_t *cr, gpointer user_data)
     cairo_paint(cr);
   }
 
-  if(darktable.lib->proxy.colorpicker.module)
-  {
-    darktable.lib->proxy.colorpicker.update_panel(darktable.lib->proxy.colorpicker.module);
-    darktable.lib->proxy.colorpicker.update_samples(darktable.lib->proxy.colorpicker.module);
-  }
-
   return TRUE;
 }
 
-static gboolean scrolled(GtkWidget *widget, GdkEventScroll *event, gpointer user_data)
+static gboolean _scrolled(GtkWidget *widget, GdkEventScroll *event, gpointer user_data)
 {
+  if(!gtk_window_is_active(GTK_WINDOW(darktable.gui->ui->main_window))) return FALSE;
+
   int delta_y;
-  if(dt_gui_get_scroll_unit_deltas(event, NULL, &delta_y))
+  if(dt_gui_get_scroll_unit_delta(event, &delta_y))
   {
-    dt_view_manager_scrolled(darktable.view_manager, event->x, event->y,
-                             delta_y < 0,
-                             event->state & 0xf);
-    gtk_widget_queue_draw(widget);
+    return dt_view_manager_scrolled(darktable.view_manager, event->x, event->y,
+                                    delta_y < 0,
+                                    event->state, delta_y);
   }
 
-  return TRUE;
-}
-
-static gboolean borders_scrolled(GtkWidget *widget, GdkEventScroll *event, gpointer user_data)
-{
-  // pass the scroll event to the matching side panel
-  gboolean res;
-  g_signal_emit_by_name(G_OBJECT(user_data), "scroll-event", event, &res);
-
-  return TRUE;
-}
-
-static gboolean scrollbar_changed(GtkWidget *widget, gpointer user_data)
-{
-  gdouble value_x, value_y;
-
-  GtkAdjustment *adjustment_x = gtk_range_get_adjustment(GTK_RANGE(darktable.gui->scrollbars.hscrollbar));
-  GtkAdjustment *adjustment_y = gtk_range_get_adjustment(GTK_RANGE(darktable.gui->scrollbars.vscrollbar));
-
-  value_x = gtk_adjustment_get_value (adjustment_x);
-  value_y = gtk_adjustment_get_value (adjustment_y);
-
-  dt_view_manager_scrollbar_changed(darktable.view_manager, value_x, value_y);
-
-  return TRUE;
-}
-
-static gboolean scrollbar_press_event(GtkWidget *widget, gpointer user_data)
-{
-  darktable.gui->scrollbars.dragging = TRUE;
   return FALSE;
 }
 
-static gboolean scrollbar_release_event(GtkWidget *widget, gpointer user_data)
-{
-  darktable.gui->scrollbars.dragging = FALSE;
-  return FALSE;
-}
-
-int dt_gui_gtk_load_config()
-{
-  GtkWidget *widget = dt_ui_main_window(darktable.gui->ui);
-  int width = dt_conf_get_int("ui_last/window_w");
-  int height = dt_conf_get_int("ui_last/window_h");
-  gint x = MAX(0, dt_conf_get_int("ui_last/window_x"));
-  gint y = MAX(0, dt_conf_get_int("ui_last/window_y"));
-  gtk_window_move(GTK_WINDOW(widget), x, y);
-  gtk_window_resize(GTK_WINDOW(widget), width, height);
-  int fullscreen = dt_conf_get_bool("ui_last/fullscreen");
-  if(fullscreen)
-    gtk_window_fullscreen(GTK_WINDOW(widget));
-  else
-  {
-    gtk_window_unfullscreen(GTK_WINDOW(widget));
-    int maximized = dt_conf_get_bool("ui_last/maximized");
-    if(maximized)
-      gtk_window_maximize(GTK_WINDOW(widget));
-    else
-      gtk_window_unmaximize(GTK_WINDOW(widget));
-  }
-  return 0;
-}
 
 int dt_gui_gtk_write_config()
 {
+  dt_pthread_mutex_lock(&darktable.gui->mutex);
   GtkWidget *widget = dt_ui_main_window(darktable.gui->ui);
-  GtkAllocation allocation;
-  gtk_widget_get_allocation(widget, &allocation);
-  gint x, y;
-  gtk_window_get_position(GTK_WINDOW(widget), &x, &y);
-  dt_conf_set_int("ui_last/window_x", x);
-  dt_conf_set_int("ui_last/window_y", y);
-  dt_conf_set_int("ui_last/window_w", allocation.width);
-  dt_conf_set_int("ui_last/window_h", allocation.height);
   dt_conf_set_bool("ui_last/maximized",
                    (gdk_window_get_state(gtk_widget_get_window(widget)) & GDK_WINDOW_STATE_MAXIMIZED));
-  dt_conf_set_bool("ui_last/fullscreen",
-                   (gdk_window_get_state(gtk_widget_get_window(widget)) & GDK_WINDOW_STATE_FULLSCREEN));
+  int width, height;
+  gtk_window_get_size(GTK_WINDOW(widget), &width, &height);
+  dt_conf_set_int("ui_last/window_width", width);
+  dt_conf_set_int("ui_last/window_height", height);
+  dt_pthread_mutex_unlock(&darktable.gui->mutex);
 
   return 0;
 }
 
 void dt_gui_gtk_set_source_rgb(cairo_t *cr, dt_gui_color_t color)
 {
-  GdkRGBA bc = darktable.gui->colors[color];
+  const GdkRGBA bc = darktable.gui->colors[color];
   cairo_set_source_rgb(cr, bc.red, bc.green, bc.blue);
 }
 
@@ -762,21 +374,17 @@ void dt_gui_gtk_set_source_rgba(cairo_t *cr, dt_gui_color_t color, float opacity
 
 void dt_gui_gtk_quit()
 {
-  GtkWindow *win = GTK_WINDOW(dt_ui_main_window(darktable.gui->ui));
+  GtkWidget *win = dt_ui_main_window(darktable.gui->ui);
+  dt_gui_add_class(win, "dt_gui_quit");
+  gtk_window_set_title(GTK_WINDOW(win), _("closing Ansel..."));
 
-  // Write out windows dimension before miminizing
+  dt_ui_cleanup_titlebar(darktable.gui->ui);
+
+  // Write out windows dimension
   dt_gui_gtk_write_config();
-  gtk_window_iconify(win);
 
-  GtkWidget *widget;
-  widget = darktable.gui->widgets.left_border;
-  g_signal_handlers_block_by_func(widget, draw_borders, GINT_TO_POINTER(0));
-  widget = darktable.gui->widgets.right_border;
-  g_signal_handlers_block_by_func(widget, draw_borders, GINT_TO_POINTER(1));
-  widget = darktable.gui->widgets.top_border;
-  g_signal_handlers_block_by_func(widget, draw_borders, GINT_TO_POINTER(2));
-  widget = darktable.gui->widgets.bottom_border;
-  g_signal_handlers_block_by_func(widget, draw_borders, GINT_TO_POINTER(3));
+  // hide main window
+  gtk_widget_hide(dt_ui_main_window(darktable.gui->ui));
 }
 
 gboolean dt_gui_quit_callback(GtkWidget *widget, GdkEvent *event, gpointer user_data)
@@ -787,83 +395,39 @@ gboolean dt_gui_quit_callback(GtkWidget *widget, GdkEvent *event, gpointer user_
 
 void dt_gui_store_last_preset(const char *name)
 {
-  g_free(darktable.gui->last_preset);
+  dt_free(darktable.gui->last_preset);
   darktable.gui->last_preset = g_strdup(name);
-}
-
-static gboolean _gui_switch_view_key_accel_callback(GtkAccelGroup *accel_group, GObject *acceleratable,
-                                                    guint keyval, GdkModifierType modifier, gpointer p)
-{
-  int view = GPOINTER_TO_INT(p);
-  const char *mode = "";
-  /* do some setup before switch view*/
-  switch(view)
-  {
-    case DT_GUI_VIEW_SWITCH_TO_TETHERING:
-      mode = "tethering";
-      break;
-
-    case DT_GUI_VIEW_SWITCH_TO_DARKROOM:
-      mode = "darkroom";
-      break;
-
-    case DT_GUI_VIEW_SWITCH_TO_LIGHTTABLE:
-      mode = "lighttable";
-      break;
-
-    case DT_GUI_VIEW_SWITCH_TO_MAP:
-      mode = "map";
-      break;
-
-    case DT_GUI_VIEW_SWITCH_TO_SLIDESHOW:
-      mode = "slideshow";
-      break;
-
-    case DT_GUI_VIEW_SWITCH_TO_PRINT:
-      mode = "print";
-      break;
-  }
-
-  /* try switch to mode */
-  if(*mode) dt_ctl_switch_mode_to(mode);
-  return TRUE;
-}
-
-static gboolean quit_callback(GtkAccelGroup *accel_group, GObject *acceleratable, guint keyval,
-                              GdkModifierType modifier)
-{
-  dt_control_quit();
-  return TRUE; // for the sake of completeness ...
 }
 
 #ifdef MAC_INTEGRATION
 #ifdef GTK_TYPE_OSX_APPLICATION
-static gboolean osx_quit_callback(GtkOSXApplication *OSXapp, gpointer user_data)
+static gboolean _osx_quit_callback(GtkOSXApplication *OSXapp, gpointer user_data)
 #else
-static gboolean osx_quit_callback(GtkosxApplication *OSXapp, gpointer user_data)
+static gboolean _osx_quit_callback(GtkosxApplication *OSXapp, gpointer user_data)
 #endif
 {
   GList *windows, *window;
   windows = gtk_window_list_toplevels();
-  for(window = g_list_first(windows); window != NULL; window = g_list_next(window))
+  for(window = windows; !IS_NULL_PTR(window); window = g_list_next(window))
     if(gtk_window_get_modal(GTK_WINDOW(window->data)) && gtk_widget_get_visible(GTK_WIDGET(window->data)))
       break;
-  if(window == NULL) dt_control_quit();
+  if(IS_NULL_PTR(window)) dt_control_quit();
   g_list_free(windows);
+  windows = NULL;
   return TRUE;
 }
 
 #ifdef GTK_TYPE_OSX_APPLICATION
-static gboolean osx_openfile_callback(GtkOSXApplication *OSXapp, gchar *path, gpointer user_data)
+static gboolean _osx_openfile_callback(GtkOSXApplication *OSXapp, gchar *path, gpointer user_data)
 #else
-static gboolean osx_openfile_callback(GtkosxApplication *OSXapp, gchar *path, gpointer user_data)
+static gboolean _osx_openfile_callback(GtkosxApplication *OSXapp, gchar *path, gpointer user_data)
 #endif
 {
   return dt_load_from_string(path, TRUE, NULL) > 0;
 }
 #endif
 
-static gboolean configure(GtkWidget *da, GdkEventConfigure *event, gpointer user_data)
+static gboolean _configure(GtkWidget *da, GdkEventConfigure *event, gpointer user_data)
 {
   static int oldw = 0;
   static int oldh = 0;
@@ -894,13 +458,13 @@ static gboolean configure(GtkWidget *da, GdkEventConfigure *event, gpointer user
   oldh = event->height;
 
 #ifndef GDK_WINDOWING_QUARTZ
-  configure_ppd_dpi((dt_gui_gtk_t *) user_data);
+  dt_configure_ppd_dpi((dt_gui_gtk_t *) user_data);
 #endif
 
   return dt_control_configure(da, event, user_data);
 }
 
-static gboolean window_configure(GtkWidget *da, GdkEvent *event, gpointer user_data)
+static gboolean _window_configure(GtkWidget *da, GdkEvent *event, gpointer user_data)
 {
   static int oldx = 0;
   static int oldy = 0;
@@ -914,75 +478,486 @@ static gboolean window_configure(GtkWidget *da, GdkEvent *event, gpointer user_d
   return FALSE;
 }
 
-static gboolean key_pressed_override(GtkWidget *w, GdkEventKey *event, gpointer user_data)
+typedef struct dt_tablet_motion_state_t
 {
-  return dt_control_key_pressed_override(event->keyval, event->state & KEY_STATE_MASK);
+  gboolean valid;
+  double x;
+  double y;
+  guint32 time_ms;
+  double speed_px_s;
+  gboolean have_pressure;
+  double pressure;
+  gboolean have_tilt;
+  double tilt_x;
+  double tilt_y;
+} dt_tablet_motion_state_t;
+
+static dt_tablet_motion_state_t _tablet_motion_state = { 0 };
+
+static inline double _clamp01d(const double value)
+{
+  return MIN(1.0, MAX(0.0, value));
 }
 
-static gboolean key_pressed(GtkWidget *w, GdkEventKey *event, gpointer user_data)
+static const gdouble *_event_axes(const GdkEvent *event)
 {
-  return dt_control_key_pressed(gdk_keyval_to_lower(event->keyval), event->state & KEY_STATE_MASK);
-}
-
-static gboolean key_released(GtkWidget *w, GdkEventKey *event, gpointer user_data)
-{
-  return dt_control_key_released(gdk_keyval_to_lower(event->keyval), event->state & KEY_STATE_MASK);
-}
-
-static gboolean button_pressed(GtkWidget *w, GdkEventButton *event, gpointer user_data)
-{
-  double pressure = 1.0;
-  GdkDevice *device = gdk_event_get_source_device((GdkEvent *)event);
-
-  if(device && gdk_device_get_source(device) == GDK_SOURCE_PEN)
+  if(IS_NULL_PTR(event)) return NULL;
+  switch(event->type)
   {
-    gdk_event_get_axis ((GdkEvent *)event, GDK_AXIS_PRESSURE, &pressure);
+    case GDK_MOTION_NOTIFY:
+      return ((const GdkEventMotion *)event)->axes;
+    case GDK_BUTTON_PRESS:
+    case GDK_2BUTTON_PRESS:
+    case GDK_3BUTTON_PRESS:
+    case GDK_BUTTON_RELEASE:
+      return ((const GdkEventButton *)event)->axes;
+    default:
+      return NULL;
   }
-  dt_control_button_pressed(event->x, event->y, pressure, event->button, event->type, event->state & 0xf);
-  gtk_widget_grab_focus(w);
-  gtk_widget_queue_draw(w);
-  return FALSE;
 }
 
-static gboolean button_released(GtkWidget *w, GdkEventButton *event, gpointer user_data)
+static gboolean _get_axis_value_for_source(const GdkEvent *event, GdkDevice *source_device,
+                                           const GdkAxisUse axis, double *value, gboolean *from_source_map)
 {
-  dt_control_button_released(event->x, event->y, event->button, event->state & 0xf);
-  gtk_widget_queue_draw(w);
+  if(from_source_map) *from_source_map = FALSE;
+  if(IS_NULL_PTR(value)) return FALSE;
+
+  const gdouble *axes = _event_axes(event);
+  if(source_device && axes)
+  {
+    double source_value = 0.0;
+    if(gdk_device_get_axis(source_device, (gdouble *)axes, axis, &source_value))
+    {
+      *value = source_value;
+      if(from_source_map) *from_source_map = TRUE;
+      return TRUE;
+    }
+  }
+
+  return gdk_event_get_axis((GdkEvent *)event, axis, value);
+}
+
+static gboolean _sample_axis_from_device_state(GdkWindow *window, GdkDevice *device,
+                                                const GdkAxisUse axis, double *value)
+{
+  if(IS_NULL_PTR(window) || IS_NULL_PTR(device) || IS_NULL_PTR(value)) return FALSE;
+  if(gdk_device_get_source(device) == GDK_SOURCE_KEYBOARD) return FALSE;
+  if(gdk_device_get_device_type(device) == GDK_DEVICE_TYPE_SLAVE)
+  {
+    GdkDisplay *display = gdk_device_get_display(device);
+    if(!display || !gdk_display_device_is_grabbed(display, device)) return FALSE;
+  }
+
+  const int n_axes = gdk_device_get_n_axes(device);
+  if(n_axes <= 0) return FALSE;
+
+  double *axes = g_newa(double, n_axes);
+  memset(axes, 0, sizeof(double) * n_axes);
+  GdkModifierType modifiers = 0;
+  gdk_device_get_state(device, window, axes, &modifiers);
+  return gdk_device_get_axis(device, axes, axis, value);
+}
+
+static gboolean _sample_tablet_state_from_devices(const GdkEvent *event,
+                                                  double *pressure, gboolean *have_pressure,
+                                                  double *tilt_x, double *tilt_y, gboolean *have_tilt,
+                                                  const char **picked_device_name)
+{
+  if(pressure) *pressure = 0.0;
+  if(have_pressure) *have_pressure = FALSE;
+  if(tilt_x) *tilt_x = 0.0;
+  if(tilt_y) *tilt_y = 0.0;
+  if(have_tilt) *have_tilt = FALSE;
+  if(picked_device_name) *picked_device_name = NULL;
+
+  if(IS_NULL_PTR(darktable.gui)) return FALSE;
+  GdkWindow *window = gdk_event_get_window((GdkEvent *)event);
+  if(IS_NULL_PTR(window)) window = gtk_widget_get_window(dt_ui_center(darktable.gui->ui));
+  if(IS_NULL_PTR(window)) return FALSE;
+
+  int best_score = -1;
+  double best_p = 0.0;
+  gboolean best_have_p = FALSE;
+  double best_tx = 0.0;
+  double best_ty = 0.0;
+  gboolean best_have_t = FALSE;
+  const char *best_name = NULL;
+
+  GdkSeat *seat = gdk_display_get_default() ? gdk_display_get_default_seat(gdk_display_get_default()) : NULL;
+  GList *runtime_devices = seat ? gdk_seat_get_slaves(seat, GDK_SEAT_CAPABILITY_ALL_POINTING) : NULL;
+
+  for(GList *l = runtime_devices; l; l = g_list_next(l))
+  {
+    GdkDevice *device = (GdkDevice *)l->data;
+    if(IS_NULL_PTR(device)) continue;
+    const GdkInputSource source = gdk_device_get_source(device);
+    if(source == GDK_SOURCE_KEYBOARD) continue;
+    if(gdk_device_get_device_type(device) == GDK_DEVICE_TYPE_SLAVE)
+    {
+      GdkDisplay *display = gdk_device_get_display(device);
+      /* gdk_device_get_state() requires slave devices to be grabbed.
+       * Skip non-grabbed slaves to avoid GTK/GDK criticals. */
+      if(!display || !gdk_display_device_is_grabbed(display, device)) continue;
+    }
+
+    const GdkAxisFlags axis_flags = gdk_device_get_axes(device);
+    const gboolean supports_pressure = (axis_flags & GDK_AXIS_FLAG_PRESSURE) != 0;
+    const gboolean supports_x_tilt = (axis_flags & GDK_AXIS_FLAG_XTILT) != 0;
+    const gboolean supports_y_tilt = (axis_flags & GDK_AXIS_FLAG_YTILT) != 0;
+    const gboolean pen_like = (source == GDK_SOURCE_PEN || source == GDK_SOURCE_ERASER || source == GDK_SOURCE_CURSOR);
+    if(!supports_pressure && !supports_x_tilt && !supports_y_tilt && !pen_like) continue;
+
+    const int n_axes = gdk_device_get_n_axes(device);
+    if(n_axes <= 0) continue;
+    double *axes = g_newa(double, n_axes);
+    memset(axes, 0, sizeof(double) * n_axes);
+    GdkModifierType modifiers = 0;
+    gdk_device_get_state(device, window, axes, &modifiers);
+
+    double p = 0.0;
+    gboolean have_p = FALSE;
+    double tx = 0.0;
+    double ty = 0.0;
+    gboolean have_tx = FALSE;
+    gboolean have_ty = FALSE;
+
+    for(int i = 0; i < n_axes; i++)
+    {
+      const GdkAxisUse use = gdk_device_get_axis_use(device, i);
+      if(use == GDK_AXIS_PRESSURE)
+      {
+        p = axes[i];
+        have_p = TRUE;
+      }
+      else if(use == GDK_AXIS_XTILT)
+      {
+        tx = axes[i];
+        have_tx = TRUE;
+      }
+      else if(use == GDK_AXIS_YTILT)
+      {
+        ty = axes[i];
+        have_ty = TRUE;
+      }
+    }
+
+    const gboolean have_t = have_tx || have_ty;
+    const int score = (have_p ? 2 : 0) + (have_t ? 2 : 0) + (p > 1e-4 ? 4 : 0)
+                      + ((hypot(tx, ty) > 1e-4) ? 3 : 0) + (pen_like ? 1 : 0);
+    if(score <= best_score) continue;
+
+    best_score = score;
+    best_p = p;
+    best_have_p = have_p;
+    best_tx = tx;
+    best_ty = ty;
+    best_have_t = have_t;
+    best_name = gdk_device_get_name(device);
+  }
+  if(runtime_devices)
+  {
+    g_list_free(runtime_devices);
+    runtime_devices = NULL;
+  }
+
+  if(best_score < 0) return FALSE;
+  if(pressure) *pressure = best_p;
+  if(have_pressure) *have_pressure = best_have_p;
+  if(tilt_x) *tilt_x = best_tx;
+  if(tilt_y) *tilt_y = best_ty;
+  if(have_tilt) *have_tilt = best_have_t;
+  if(picked_device_name) *picked_device_name = best_name;
   return TRUE;
 }
 
-static gboolean mouse_moved(GtkWidget *w, GdkEventMotion *event, gpointer user_data)
+static dt_control_pointer_input_t _extract_pointer_input(const GdkEvent *event, const double x, const double y,
+                                                         const guint32 time_ms, const gboolean reset_kinematics,
+                                                         const char *tag)
 {
-  double pressure = 1.0;
-  GdkDevice *device = gdk_event_get_source_device((GdkEvent *)event);
+  dt_control_pointer_input_t input = { 0 };
+  input.x = x;
+  input.y = y;
+  input.time_ms = time_ms;
+  GdkDevice *source_device = gdk_event_get_source_device((GdkEvent *)event);
+  GdkDevice *event_device = gdk_event_get_device((GdkEvent *)event);
+  GdkDevice *device = source_device ? source_device : event_device;
+  const GdkInputSource source = device ? gdk_device_get_source(device) : GDK_SOURCE_MOUSE;
+  const GdkAxisFlags axis_flags = device ? gdk_device_get_axes(device) : 0;
+  const gboolean supports_pressure = (axis_flags & GDK_AXIS_FLAG_PRESSURE) != 0;
+  const gboolean supports_x_tilt = (axis_flags & GDK_AXIS_FLAG_XTILT) != 0;
+  const gboolean supports_y_tilt = (axis_flags & GDK_AXIS_FLAG_YTILT) != 0;
+  gboolean read_pressure = FALSE;
+  gboolean read_x_tilt = FALSE;
+  gboolean read_y_tilt = FALSE;
+  gboolean map_pressure_source = FALSE;
+  gboolean map_xtilt_source = FALSE;
+  gboolean map_ytilt_source = FALSE;
+  gboolean state_pressure_source = FALSE;
+  gboolean state_pressure_event = FALSE;
+  gboolean state_xtilt_source = FALSE;
+  gboolean state_ytilt_source = FALSE;
+  gboolean fallback_pressure = FALSE;
+  gboolean fallback_tilt = FALSE;
+  const char *fallback_device_name = NULL;
+  GdkDeviceTool *tool = gdk_event_get_device_tool((GdkEvent *)event);
+  const int tool_type = tool ? (int)gdk_device_tool_get_tool_type(tool) : -1;
+  const gboolean tool_is_stylus
+      = tool && (tool_type == GDK_DEVICE_TOOL_TYPE_PEN || tool_type == GDK_DEVICE_TOOL_TYPE_ERASER
+                 || tool_type == GDK_DEVICE_TOOL_TYPE_BRUSH || tool_type == GDK_DEVICE_TOOL_TYPE_PENCIL
+                 || tool_type == GDK_DEVICE_TOOL_TYPE_AIRBRUSH);
+  gboolean is_tablet_like = supports_pressure || supports_x_tilt || supports_y_tilt || tool_is_stylus;
+  GdkWindow *window = gdk_event_get_window((GdkEvent *)event);
+  if(IS_NULL_PTR(window) && darktable.gui) window = gtk_widget_get_window(dt_ui_center(darktable.gui->ui));
 
-  if(device && gdk_device_get_source(device) == GDK_SOURCE_PEN)
   {
-    gdk_event_get_axis ((GdkEvent *)event, GDK_AXIS_PRESSURE, &pressure);
+    double pressure = 0.0;
+    if(_get_axis_value_for_source(event, source_device, GDK_AXIS_PRESSURE, &pressure, &map_pressure_source))
+    {
+      read_pressure = TRUE;
+      input.pressure = _clamp01d(pressure);
+      input.has_pressure = TRUE;
+      _tablet_motion_state.have_pressure = TRUE;
+      _tablet_motion_state.pressure = input.pressure;
+    }
+    else if(is_tablet_like && _tablet_motion_state.have_pressure)
+    {
+      input.pressure = _tablet_motion_state.pressure;
+      input.has_pressure = TRUE;
+    }
+    else if(!is_tablet_like)
+    {
+      _tablet_motion_state.have_pressure = FALSE;
+    }
   }
-  dt_control_mouse_moved(event->x, event->y, pressure, event->state & 0xf);
+
+  if(input.has_pressure && input.pressure <= 0.0 && window)
+  {
+    double p_state = 0.0;
+    if(source_device && _sample_axis_from_device_state(window, source_device, GDK_AXIS_PRESSURE, &p_state))
+    {
+      input.pressure = _clamp01d(p_state);
+      state_pressure_source = TRUE;
+    }
+    else if(event_device
+            && _sample_axis_from_device_state(window, event_device, GDK_AXIS_PRESSURE, &p_state))
+    {
+      input.pressure = _clamp01d(p_state);
+      state_pressure_event = TRUE;
+    }
+  }
+
+  {
+    double x_tilt = 0.0;
+    double y_tilt = 0.0;
+    const gboolean has_x_tilt
+        = _get_axis_value_for_source(event, source_device, GDK_AXIS_XTILT, &x_tilt, &map_xtilt_source);
+    const gboolean has_y_tilt
+        = _get_axis_value_for_source(event, source_device, GDK_AXIS_YTILT, &y_tilt, &map_ytilt_source);
+    read_x_tilt = has_x_tilt;
+    read_y_tilt = has_y_tilt;
+    if(has_x_tilt || has_y_tilt)
+    {
+      input.tilt_x = CLAMP(x_tilt, -1.0, 1.0);
+      input.tilt_y = CLAMP(y_tilt, -1.0, 1.0);
+      input.has_tilt = TRUE;
+      _tablet_motion_state.have_tilt = TRUE;
+      _tablet_motion_state.tilt_x = input.tilt_x;
+      _tablet_motion_state.tilt_y = input.tilt_y;
+    }
+    else if(is_tablet_like && _tablet_motion_state.have_tilt)
+    {
+      input.tilt_x = _tablet_motion_state.tilt_x;
+      input.tilt_y = _tablet_motion_state.tilt_y;
+      input.has_tilt = TRUE;
+    }
+    else if(!is_tablet_like)
+    {
+      _tablet_motion_state.have_tilt = FALSE;
+    }
+  }
+
+  if(!input.has_tilt && window)
+  {
+    double tx_state = 0.0, ty_state = 0.0;
+    const gboolean has_tx = source_device && _sample_axis_from_device_state(window, source_device, GDK_AXIS_XTILT, &tx_state);
+    const gboolean has_ty = source_device && _sample_axis_from_device_state(window, source_device, GDK_AXIS_YTILT, &ty_state);
+    if(has_tx || has_ty)
+    {
+      input.tilt_x = CLAMP(tx_state, -1.0, 1.0);
+      input.tilt_y = CLAMP(ty_state, -1.0, 1.0);
+      input.has_tilt = TRUE;
+      _tablet_motion_state.have_tilt = TRUE;
+      _tablet_motion_state.tilt_x = input.tilt_x;
+      _tablet_motion_state.tilt_y = input.tilt_y;
+      state_xtilt_source = has_tx;
+      state_ytilt_source = has_ty;
+    }
+  }
+
+  if(input.has_tilt)
+    input.tilt = _clamp01d(hypot(input.tilt_x, input.tilt_y));
+  else
+    input.tilt = 0.0;
+
+  if(!input.has_pressure || !input.has_tilt)
+  {
+    double fb_pressure = 0.0;
+    gboolean fb_have_pressure = FALSE;
+    double fb_tilt_x = 0.0;
+    double fb_tilt_y = 0.0;
+    gboolean fb_have_tilt = FALSE;
+    if(_sample_tablet_state_from_devices(event, &fb_pressure, &fb_have_pressure,
+                                         &fb_tilt_x, &fb_tilt_y, &fb_have_tilt,
+                                         &fallback_device_name))
+    {
+      if(!input.has_pressure && fb_have_pressure)
+      {
+        input.pressure = _clamp01d(fb_pressure);
+        input.has_pressure = TRUE;
+        fallback_pressure = TRUE;
+      }
+      if(!input.has_tilt && fb_have_tilt)
+      {
+        input.tilt_x = CLAMP(fb_tilt_x, -1.0, 1.0);
+        input.tilt_y = CLAMP(fb_tilt_y, -1.0, 1.0);
+        input.tilt = _clamp01d(hypot(input.tilt_x, input.tilt_y));
+        input.has_tilt = TRUE;
+        fallback_tilt = TRUE;
+      }
+    }
+  }
+
+  if(input.has_pressure || input.has_tilt) is_tablet_like = TRUE;
+
+  if(reset_kinematics)
+  {
+    _tablet_motion_state.valid = TRUE;
+    _tablet_motion_state.x = x;
+    _tablet_motion_state.y = y;
+    _tablet_motion_state.time_ms = time_ms;
+    _tablet_motion_state.speed_px_s = 0.0;
+    input.acceleration = 0.0;
+    return input;
+  }
+
+  if(_tablet_motion_state.valid && time_ms > _tablet_motion_state.time_ms)
+  {
+    const double dt_s = MAX((double)(time_ms - _tablet_motion_state.time_ms), 1.0) * 1e-3;
+    const double dx = x - _tablet_motion_state.x;
+    const double dy = y - _tablet_motion_state.y;
+    const double speed_px_s = hypot(dx, dy) / dt_s;
+    const double accel_px_s2 = fabs(speed_px_s - _tablet_motion_state.speed_px_s) / dt_s;
+    /* Normalize acceleration for stylus mapping. 25000 px/s² keeps a useful
+     * dynamic range while clipping extreme event jitter. */
+    input.acceleration = _clamp01d(accel_px_s2 / 25000.0);
+    _tablet_motion_state.speed_px_s = speed_px_s;
+  }
+  else
+  {
+    input.acceleration = 0.0;
+    _tablet_motion_state.speed_px_s = 0.0;
+  }
+
+  _tablet_motion_state.valid = TRUE;
+  _tablet_motion_state.x = x;
+  _tablet_motion_state.y = y;
+  _tablet_motion_state.time_ms = time_ms;
+
+  dt_print(DT_DEBUG_INPUT,
+           "[tablet] %s dev='%s' src_dev='%s' evt_dev='%s' src=%d tablet=%d tool=%d supports[p=%d xt=%d yt=%d] read[p=%d xt=%d yt=%d] map_src[p=%d xt=%d yt=%d] state[p_src=%d p_evt=%d xt_src=%d yt_src=%d] fallback[p=%d t=%d dev='%s'] values[p=%.4f tx=%.4f ty=%.4f t=%.4f a=%.4f] xy=(%.1f, %.1f) t_ms=%u reset=%d\n",
+           tag ? tag : "event",
+           device ? gdk_device_get_name(device) : "<none>",
+           source_device ? gdk_device_get_name(source_device) : "<none>",
+           event_device ? gdk_device_get_name(event_device) : "<none>",
+           (int)source,
+           is_tablet_like ? 1 : 0,
+           tool_type,
+           supports_pressure ? 1 : 0,
+           supports_x_tilt ? 1 : 0,
+           supports_y_tilt ? 1 : 0,
+           read_pressure ? 1 : 0,
+           read_x_tilt ? 1 : 0,
+           read_y_tilt ? 1 : 0,
+           map_pressure_source ? 1 : 0,
+           map_xtilt_source ? 1 : 0,
+           map_ytilt_source ? 1 : 0,
+           state_pressure_source ? 1 : 0,
+           state_pressure_event ? 1 : 0,
+           state_xtilt_source ? 1 : 0,
+           state_ytilt_source ? 1 : 0,
+           fallback_pressure ? 1 : 0,
+           fallback_tilt ? 1 : 0,
+           fallback_device_name ? fallback_device_name : "<none>",
+           input.has_pressure ? input.pressure : -1.0,
+           input.has_tilt ? input.tilt_x : 0.0,
+           input.has_tilt ? input.tilt_y : 0.0,
+           input.has_tilt ? input.tilt : 0.0,
+           input.acceleration,
+           x, y,
+           time_ms,
+           reset_kinematics ? 1 : 0);
+
+  return input;
+}
+
+static gboolean _button_pressed(GtkWidget *w, GdkEventButton *event, gpointer user_data)
+{
+  if(!gtk_window_is_active(GTK_WINDOW(darktable.gui->ui->main_window))) return FALSE;
+
+  /* Reset Gtk focus */
+  darktable.gui->has_scroll_focus = NULL;
+  gtk_widget_grab_focus(w);
+
+  const dt_control_pointer_input_t input = _extract_pointer_input((const GdkEvent *)event, event->x, event->y,
+                                                                  event->time, TRUE, "button-press");
+  dt_control_set_pointer_input(&input);
+  const double pressure = input.has_pressure ? input.pressure : 1.0;
+  dt_control_button_pressed(event->x, event->y, pressure, event->button, event->type, event->state & 0xf);
   return FALSE;
 }
 
-static gboolean center_leave(GtkWidget *widget, GdkEventCrossing *event, gpointer user_data)
+static gboolean _button_released(GtkWidget *w, GdkEventButton *event, gpointer user_data)
+{
+  if(!gtk_window_is_active(GTK_WINDOW(darktable.gui->ui->main_window))) return FALSE;
+  const dt_control_pointer_input_t input = _extract_pointer_input((const GdkEvent *)event, event->x, event->y,
+                                                                  event->time, FALSE, "button-release");
+  dt_control_set_pointer_input(&input);
+  dt_control_button_released(event->x, event->y, event->button, event->state & 0xf);
+
+  return TRUE;
+}
+
+static gboolean _mouse_moved(GtkWidget *w, GdkEventMotion *event, gpointer user_data)
+{
+  if(!gtk_window_is_active(GTK_WINDOW(darktable.gui->ui->main_window))) return FALSE;
+
+  const dt_control_pointer_input_t input = _extract_pointer_input((const GdkEvent *)event, event->x, event->y,
+                                                                  event->time, FALSE, "motion");
+  dt_control_set_pointer_input(&input);
+  dt_control_mouse_moved(event->x, event->y, input.has_pressure ? input.pressure : 1.0, event->state & 0xf);
+  return FALSE;
+}
+
+static gboolean _key_pressed(GtkWidget *w, GdkEventKey *event)
+{
+  if(!gtk_window_is_active(GTK_WINDOW(darktable.gui->ui->main_window))) return FALSE;
+  dt_control_key_pressed(event);
+  return TRUE;
+}
+
+static gboolean _center_leave(GtkWidget *widget, GdkEventCrossing *event, gpointer user_data)
 {
   dt_control_mouse_leave();
   return TRUE;
 }
 
-static gboolean center_enter(GtkWidget *widget, GdkEventCrossing *event, gpointer user_data)
+static gboolean _center_enter(GtkWidget *widget, GdkEventCrossing *event, gpointer user_data)
 {
   dt_control_mouse_enter();
   return TRUE;
 }
 
-static gboolean _windows_state_changed(GtkWidget *window, GdkEventWindowState *event, GtkWidget *widget)
-{
-  dt_view_lighttable_force_expose_all(darktable.view_manager);
-  return TRUE;
-}
-
-static const char* get_source_name(int pos)
+static const char* _get_source_name(int pos)
 {
   static const gchar *SOURCE_NAMES[]
     = { "GDK_SOURCE_MOUSE",    "GDK_SOURCE_PEN",         "GDK_SOURCE_ERASER",   "GDK_SOURCE_CURSOR",
@@ -992,14 +967,14 @@ static const char* get_source_name(int pos)
   return SOURCE_NAMES[pos];
 }
 
-static const char* get_mode_name(int pos)
+static const char* _get_mode_name(int pos)
 {
   static const gchar *MODE_NAMES[] = { "GDK_MODE_DISABLED", "GDK_MODE_SCREEN", "GDK_MODE_WINDOW" };
   if(pos >= G_N_ELEMENTS(MODE_NAMES)) return "<UNKNOWN>";
   return MODE_NAMES[pos];
 }
 
-static const char* get_axis_name(int pos)
+static const char* _get_axis_name(int pos)
 {
   static const gchar *AXIS_NAMES[]
     = { "GDK_AXIS_IGNORE",   "GDK_AXIS_X",      "GDK_AXIS_Y",     "GDK_AXIS_PRESSURE",
@@ -1014,6 +989,8 @@ int dt_gui_gtk_init(dt_gui_gtk_t *gui)
   /* lets zero mem */
   memset(gui, 0, sizeof(dt_gui_gtk_t));
 
+  dt_pthread_mutex_init(&gui->mutex, NULL);
+
   // force gtk3 to use normal scroll bars instead of the popup thing. they get in the way of controls
   // the alternative would be to gtk_scrolled_window_set_overlay_scrolling(..., FALSE); every single widget
   // that might have scroll bars
@@ -1023,18 +1000,16 @@ int dt_gui_gtk_init(dt_gui_gtk_t *gui)
   g_setenv("LIBOVERLAY_SCROLLBAR", "0", 0);
 
   // unset gtk rc from kde:
-  char path[PATH_MAX] = { 0 }, datadir[PATH_MAX] = { 0 }, configdir[PATH_MAX] = { 0 };
+  char path[PATH_MAX] = { 0 }, datadir[PATH_MAX] = { 0 }, sharedir[PATH_MAX] = { 0 }, configdir[PATH_MAX] = { 0 };
   dt_loc_get_datadir(datadir, sizeof(datadir));
+  dt_loc_get_sharedir(sharedir, sizeof(sharedir));
   dt_loc_get_user_config_dir(configdir, sizeof(configdir));
 
-  gchar *css_theme = dt_conf_get_string("ui_last/theme");
+  const char *css_theme = dt_conf_get_string_const("ui_last/theme");
   if(css_theme)
-  {
-    g_snprintf(gui->gtkrc, sizeof(gui->gtkrc), "%s", css_theme);
-    g_free(css_theme);
-  }
+    g_strlcpy(gui->gtkrc, css_theme, sizeof(gui->gtkrc));
   else
-    g_snprintf(gui->gtkrc, sizeof(gui->gtkrc), "darktable");
+    g_snprintf(gui->gtkrc, sizeof(gui->gtkrc), "ansel");
 
 #ifdef MAC_INTEGRATION
 #ifdef GTK_TYPE_OSX_APPLICATION
@@ -1046,19 +1021,22 @@ int dt_gui_gtk_init(dt_gui_gtk_t *gui)
   gtkosx_application_set_menu_bar(
       OSXApp, GTK_MENU_SHELL(gtk_menu_bar_new())); // needed for default entries to show up
 #endif
-  g_signal_connect(G_OBJECT(OSXApp), "NSApplicationBlockTermination", G_CALLBACK(osx_quit_callback), NULL);
-  g_signal_connect(G_OBJECT(OSXApp), "NSApplicationOpenFile", G_CALLBACK(osx_openfile_callback), NULL);
+  g_signal_connect(G_OBJECT(OSXApp), "NSApplicationBlockTermination", G_CALLBACK(_osx_quit_callback), NULL);
+  g_signal_connect(G_OBJECT(OSXApp), "NSApplicationOpenFile", G_CALLBACK(_osx_openfile_callback), NULL);
 #endif
 
   GtkWidget *widget;
   gui->ui = g_malloc0(sizeof(dt_ui_t));
   gui->surface = NULL;
   gui->center_tooltip = 0;
-  gui->grouping = dt_conf_get_bool("ui_last/grouping");
-  gui->expanded_group_id = -1;
-  gui->show_overlays = dt_conf_get_bool("lighttable/ui/expose_statuses");
+  gui->culling_mode = FALSE;
+  gui->selection_stacked = FALSE;
   gui->presets_popup_menu = NULL;
   gui->last_preset = NULL;
+  gui->export_popup.window = NULL;
+  gui->export_popup.module = NULL;
+  gui->styles_popup.window = NULL;
+  gui->styles_popup.module = NULL;
 
   // load the style / theme
   GtkSettings *settings = gtk_settings_get_default();
@@ -1066,183 +1044,59 @@ int dt_gui_gtk_init(dt_gui_gtk_t *gui)
   g_object_set(G_OBJECT(settings), "gtk-theme-name", "Adwaita", (gchar *)0);
   g_object_unref(settings);
 
-  // Initializing the shortcut groups
-  darktable.control->accelerators = gtk_accel_group_new();
+  // smooth scrolling must be enabled to handle trackpad/touch events
+  gui->scroll_mask = GDK_SCROLL_MASK | GDK_SMOOTH_SCROLL_MASK;
 
-  darktable.control->accelerator_list = NULL;
-  darktable.control->dynamic_accelerator_list = NULL;
+  // Emulates the same feature as Gtk focus but for scrolling events
+  // The GtkWidget capturing scrolling events will write its address in this pointer
+  gui->has_scroll_focus = NULL;
 
-  // Connecting the callback to update keyboard accels for key_pressed
-  g_signal_connect(G_OBJECT(gtk_accel_map_get()), "changed", G_CALLBACK(key_accel_changed), NULL);
+  // Init global accels. We localize the config because accels pathes use translated GUI labels.
+  // User switching between languages may loose their custom shortcuts if we didn't localize them.
+  // NOTE: needs to be inited before widgets, more specifically before the global menu
+  gchar *keyboardrc = g_strdup_printf("keyboardrc.%s", dt_l10n_get_current_lang(darktable.l10n));
+  gchar *keyboardrc_path = g_build_filename(configdir, keyboardrc, NULL);
 
-  // smooth scrolling must be enabled for Wayland to handle
-  // trackpad/touch events, but due to problem reports for Quartz &
-  // X11, leave it off in other cases
-  gui->scroll_mask = GDK_SCROLL_MASK;
-#ifdef GDK_WINDOWING_WAYLAND
-  if (GDK_IS_WAYLAND_DISPLAY(gdk_display_get_default())) gui->scroll_mask |= GDK_SMOOTH_SCROLL_MASK;
-#endif
-
-  // key accelerator that enables scrolling of side panels
-  gui->sidebar_scroll_mask = GDK_MOD1_MASK | GDK_CONTROL_MASK;
+  GtkAccelFlags flags = 0;
+  if(dt_conf_get_bool("accels/mask")) flags |= GTK_ACCEL_MASK;
+  gui->accels = dt_accels_init(keyboardrc_path, flags);
+  dt_free(keyboardrc);
+  dt_free(keyboardrc_path);
 
   // Initializing widgets
-  init_widgets(gui);
+  _init_widgets(gui);
 
-  // Adding the global shortcut group to the main window
-  gtk_window_add_accel_group(GTK_WINDOW(dt_ui_main_window(darktable.gui->ui)),
-                             darktable.control->accelerators);
+  //init overlay colors
+  dt_guides_set_overlay_colors();
 
-  /* Have the delete event (window close) end the program */
   snprintf(path, sizeof(path), "%s/icons", datadir);
   gtk_icon_theme_append_search_path(gtk_icon_theme_get_default(), path);
-  snprintf(path, sizeof(path), "%s/icons", DARKTABLE_SHAREDIR);
+  snprintf(path, sizeof(path), "%s/icons", sharedir);
   gtk_icon_theme_append_search_path(gtk_icon_theme_get_default(), path);
 
-  widget = dt_ui_center(darktable.gui->ui);
+  GtkWidget *center = dt_ui_center(darktable.gui->ui);
+  widget = center;
 
-  g_signal_connect(G_OBJECT(widget), "key-press-event", G_CALLBACK(key_pressed), NULL);
-  g_signal_connect(G_OBJECT(widget), "configure-event", G_CALLBACK(configure), gui);
-  g_signal_connect(G_OBJECT(widget), "draw", G_CALLBACK(draw), NULL);
-  g_signal_connect(G_OBJECT(widget), "motion-notify-event", G_CALLBACK(mouse_moved), NULL);
-  g_signal_connect(G_OBJECT(widget), "leave-notify-event", G_CALLBACK(center_leave), NULL);
-  g_signal_connect(G_OBJECT(widget), "enter-notify-event", G_CALLBACK(center_enter), NULL);
-  g_signal_connect(G_OBJECT(widget), "button-press-event", G_CALLBACK(button_pressed), NULL);
-  g_signal_connect(G_OBJECT(widget), "button-release-event", G_CALLBACK(button_released), NULL);
-  g_signal_connect(G_OBJECT(widget), "scroll-event", G_CALLBACK(scrolled), NULL);
+  gtk_widget_set_can_focus(widget, TRUE);
+  gtk_widget_set_visible(widget, TRUE);
+  gtk_widget_grab_focus(widget);
+  gtk_widget_add_events(widget, GDK_PROXIMITY_IN_MASK | GDK_PROXIMITY_OUT_MASK | GDK_TABLET_PAD_MASK);
+  g_signal_connect(G_OBJECT(widget), "configure-event", G_CALLBACK(_configure), gui);
+  g_signal_connect(G_OBJECT(widget), "draw", G_CALLBACK(_draw), NULL);
+  g_signal_connect(G_OBJECT(widget), "motion-notify-event", G_CALLBACK(_mouse_moved), NULL);
+  g_signal_connect(G_OBJECT(widget), "key-press-event", G_CALLBACK(_key_pressed), NULL);
+  g_signal_connect(G_OBJECT(widget), "leave-notify-event", G_CALLBACK(_center_leave), NULL);
+  g_signal_connect(G_OBJECT(widget), "enter-notify-event", G_CALLBACK(_center_enter), NULL);
+  g_signal_connect(G_OBJECT(widget), "button-press-event", G_CALLBACK(_button_pressed), NULL);
+  g_signal_connect(G_OBJECT(widget), "button-release-event", G_CALLBACK(_button_released), NULL);
+  g_signal_connect(G_OBJECT(widget), "scroll-event", G_CALLBACK(_scrolled), NULL);
 
-  // TODO: left, right, top, bottom:
-  // leave-notify-event
-
-  widget = darktable.gui->scrollbars.vscrollbar;
-  g_signal_connect(G_OBJECT(widget), "value-changed", G_CALLBACK(scrollbar_changed), NULL);
-  g_signal_connect(G_OBJECT(widget), "button-press-event", G_CALLBACK(scrollbar_press_event), NULL);
-  g_signal_connect(G_OBJECT(widget), "button-release-event", G_CALLBACK(scrollbar_release_event), NULL);
-
-  widget = darktable.gui->scrollbars.hscrollbar;
-  g_signal_connect(G_OBJECT(widget), "value-changed", G_CALLBACK(scrollbar_changed), NULL);
-  g_signal_connect(G_OBJECT(widget), "button-press-event", G_CALLBACK(scrollbar_press_event), NULL);
-  g_signal_connect(G_OBJECT(widget), "button-release-event", G_CALLBACK(scrollbar_release_event), NULL);
-
-  widget = darktable.gui->widgets.left_border;
-  g_signal_connect(G_OBJECT(widget), "draw", G_CALLBACK(draw_borders), GINT_TO_POINTER(0));
-  g_signal_connect(G_OBJECT(widget), "button-press-event", G_CALLBACK(borders_button_pressed),
-                   darktable.gui->ui);
-  g_object_set_data(G_OBJECT(widget), "border", GINT_TO_POINTER(0));
-  widget = darktable.gui->widgets.right_border;
-  g_signal_connect(G_OBJECT(widget), "draw", G_CALLBACK(draw_borders), GINT_TO_POINTER(1));
-  g_signal_connect(G_OBJECT(widget), "button-press-event", G_CALLBACK(borders_button_pressed),
-                   darktable.gui->ui);
-  g_object_set_data(G_OBJECT(widget), "border", GINT_TO_POINTER(1));
-  widget = darktable.gui->widgets.top_border;
-  g_signal_connect(G_OBJECT(widget), "draw", G_CALLBACK(draw_borders), GINT_TO_POINTER(2));
-  g_signal_connect(G_OBJECT(widget), "button-press-event", G_CALLBACK(borders_button_pressed),
-                   darktable.gui->ui);
-  g_object_set_data(G_OBJECT(widget), "border", GINT_TO_POINTER(2));
-  widget = darktable.gui->widgets.bottom_border;
-  g_signal_connect(G_OBJECT(widget), "draw", G_CALLBACK(draw_borders), GINT_TO_POINTER(3));
-  g_signal_connect(G_OBJECT(widget), "button-press-event", G_CALLBACK(borders_button_pressed),
-                   darktable.gui->ui);
-  g_object_set_data(G_OBJECT(widget), "border", GINT_TO_POINTER(3));
   dt_gui_presets_init();
 
-  widget = dt_ui_center(darktable.gui->ui);
-  gtk_widget_set_app_paintable(widget, TRUE);
-
-  g_signal_connect(GTK_WINDOW(dt_ui_main_window(darktable.gui->ui)), "window-state-event",
-                   G_CALLBACK(_windows_state_changed), widget);
-
-  // TODO: make this work as: libgnomeui testgnome.c
-  /*  GtkContainer *box = GTK_CONTAINER(darktable.gui->widgets.plugins_vbox);
-  GtkScrolledWindow *swin = GTK_SCROLLED_WINDOW(darktable.gui->
-                                                widgets.right_scrolled_window);
-  gtk_container_set_focus_vadjustment (box, gtk_scrolled_window_get_vadjustment (swin));
-  */
   dt_colorspaces_set_display_profile(DT_COLORSPACE_DISPLAY);
   // update the profile when the window is moved. resize is already handled in configure()
   widget = dt_ui_main_window(darktable.gui->ui);
-  g_signal_connect(G_OBJECT(widget), "configure-event", G_CALLBACK(window_configure), NULL);
-
-  // register keys for view switching
-  dt_accel_register_global(NC_("accel", "tethering view"), GDK_KEY_t, 0);
-  dt_accel_register_global(NC_("accel", "lighttable view"), GDK_KEY_l, 0);
-  dt_accel_register_global(NC_("accel", "darkroom view"), GDK_KEY_d, 0);
-  dt_accel_register_global(NC_("accel", "map view"), GDK_KEY_m, 0);
-  dt_accel_register_global(NC_("accel", "slideshow view"), GDK_KEY_s, 0);
-  dt_accel_register_global(NC_("accel", "print view"), GDK_KEY_p, 0);
-
-  dt_accel_connect_global("tethering view",
-                          g_cclosure_new(G_CALLBACK(_gui_switch_view_key_accel_callback),
-                                         GINT_TO_POINTER(DT_GUI_VIEW_SWITCH_TO_TETHERING), NULL));
-  dt_accel_connect_global("lighttable view",
-                          g_cclosure_new(G_CALLBACK(_gui_switch_view_key_accel_callback),
-                                         GINT_TO_POINTER(DT_GUI_VIEW_SWITCH_TO_LIGHTTABLE), NULL));
-  dt_accel_connect_global("darkroom view",
-                          g_cclosure_new(G_CALLBACK(_gui_switch_view_key_accel_callback),
-                                         GINT_TO_POINTER(DT_GUI_VIEW_SWITCH_TO_DARKROOM), NULL));
-  dt_accel_connect_global("map view", g_cclosure_new(G_CALLBACK(_gui_switch_view_key_accel_callback),
-                                                     GINT_TO_POINTER(DT_GUI_VIEW_SWITCH_TO_MAP), NULL));
-  dt_accel_connect_global("slideshow view",
-                          g_cclosure_new(G_CALLBACK(_gui_switch_view_key_accel_callback),
-                                         GINT_TO_POINTER(DT_GUI_VIEW_SWITCH_TO_SLIDESHOW), NULL));
-  dt_accel_connect_global("print view", g_cclosure_new(G_CALLBACK(_gui_switch_view_key_accel_callback),
-                                                     GINT_TO_POINTER(DT_GUI_VIEW_SWITCH_TO_PRINT), NULL));
-
-  // register_keys for applying styles
-  init_styles_key_accels();
-  connect_styles_key_accels();
-  // register ctrl-q to quit:
-  dt_accel_register_global(NC_("accel", "quit"), GDK_KEY_q, GDK_CONTROL_MASK);
-
-  dt_accel_connect_global("quit", g_cclosure_new(G_CALLBACK(quit_callback), NULL, NULL));
-
-  // Full-screen accelerators
-  dt_accel_register_global(NC_("accel", "toggle fullscreen"), GDK_KEY_F11, 0);
-  dt_accel_register_global(NC_("accel", "leave fullscreen"), GDK_KEY_Escape, 0);
-
-  dt_accel_connect_global("toggle fullscreen", g_cclosure_new(G_CALLBACK(fullscreen_key_accel_callback),
-                                                              GINT_TO_POINTER(1), NULL));
-  dt_accel_connect_global("leave fullscreen", g_cclosure_new(G_CALLBACK(fullscreen_key_accel_callback),
-                                                             GINT_TO_POINTER(0), NULL));
-
-  // Side-border hide/show
-  dt_accel_register_global(NC_("accel", "toggle side borders"), GDK_KEY_Tab, 0);
-
-  dt_accel_register_global(NC_("accel", "toggle panels collapsing controls"), GDK_KEY_B, 0);
-  dt_accel_connect_global("toggle panels collapsing controls",
-                          g_cclosure_new(G_CALLBACK(_panels_controls_accel_callback), NULL, NULL));
-
-  dt_accel_register_global(NC_("accel", "toggle left panel"), GDK_KEY_L, GDK_CONTROL_MASK | GDK_SHIFT_MASK);
-  dt_accel_connect_global("toggle left panel",
-                          g_cclosure_new(G_CALLBACK(_toggle_left_panel_accel_callback), NULL, NULL));
-
-  dt_accel_register_global(NC_("accel", "toggle right panel"), GDK_KEY_R, GDK_CONTROL_MASK | GDK_SHIFT_MASK);
-  dt_accel_connect_global("toggle right panel",
-                          g_cclosure_new(G_CALLBACK(_toggle_right_panel_accel_callback), NULL, NULL));
-
-  dt_accel_register_global(NC_("accel", "toggle top panel"), GDK_KEY_T, GDK_CONTROL_MASK | GDK_SHIFT_MASK);
-  dt_accel_connect_global("toggle top panel",
-                          g_cclosure_new(G_CALLBACK(_toggle_top_panel_accel_callback), NULL, NULL));
-
-  dt_accel_register_global(NC_("accel", "toggle bottom panel"), GDK_KEY_B, GDK_CONTROL_MASK | GDK_SHIFT_MASK);
-  dt_accel_connect_global("toggle bottom panel",
-                          g_cclosure_new(G_CALLBACK(_toggle_bottom_panel_accel_callback), NULL, NULL));
-
-  // toggle view of header
-  dt_accel_register_global(NC_("accel", "toggle header"), GDK_KEY_h, GDK_CONTROL_MASK);
-
-  // View-switch
-  dt_accel_register_global(NC_("accel", "switch view"), GDK_KEY_period, 0);
-
-  dt_accel_connect_global("switch view",
-                          g_cclosure_new(G_CALLBACK(view_switch_key_accel_callback), NULL, NULL));
-
-  // Global zoom in & zoom out
-  dt_accel_register_global(NC_("accel", "zoom in"), GDK_KEY_plus, GDK_CONTROL_MASK);
-  dt_accel_register_global(NC_("accel", "zoom out"), GDK_KEY_minus, GDK_CONTROL_MASK);
-
-  // accels window
-  dt_accel_register_global(NC_("accel", "show accels window"), 0, 0);
+  g_signal_connect(G_OBJECT(widget), "configure-event", G_CALLBACK(_window_configure), NULL);
 
   darktable.gui->reset = 0;
 
@@ -1252,31 +1106,63 @@ int dt_gui_gtk_init(dt_gui_gtk_t *gui)
   // let's try to support pressure sensitive input devices like tablets for mask drawing
   dt_print(DT_DEBUG_INPUT, "[input device] Input devices found:\n\n");
 
-#if GTK_CHECK_VERSION(3, 20, 0)
   GList *input_devices
       = gdk_seat_get_slaves(gdk_display_get_default_seat(gdk_display_get_default()), GDK_SEAT_CAPABILITY_ALL);
-#else
-  GList *input_devices = gdk_device_manager_list_devices(gdk_display_get_device_manager(gdk_display_get_default()),
-                                                         GDK_DEVICE_TYPE_MASTER);
-#endif
-  for(GList *l = input_devices; l != NULL; l = g_list_next(l))
+  const int manager_slave_count = 0;
+  const int manager_floating_count = 0;
+  GList *stylus_devices
+      = gdk_seat_get_slaves(gdk_display_get_default_seat(gdk_display_get_default()), GDK_SEAT_CAPABILITY_TABLET_STYLUS);
+  dt_print(DT_DEBUG_INPUT, "[input device] seat capabilities bitmask: %u\n",
+           (unsigned int)gdk_seat_get_capabilities(gdk_display_get_default_seat(gdk_display_get_default())));
+  dt_print(DT_DEBUG_INPUT, "[input device] stylus-capable devices reported by seat: %d\n", g_list_length(stylus_devices));
+  dt_print(DT_DEBUG_INPUT, "[input device] manager fallback devices: slave=%d floating=%d merged_total=%d\n",
+           manager_slave_count, manager_floating_count, g_list_length(input_devices));
+  for(GList *l = stylus_devices; !IS_NULL_PTR(l); l = g_list_next(l))
   {
     GdkDevice *device = (GdkDevice *)l->data;
-    GdkInputSource source = gdk_device_get_source(device);
-    gint n_axes = (source == GDK_SOURCE_KEYBOARD ? 0 : gdk_device_get_n_axes(device));
+    if(IS_NULL_PTR(device)) continue;
+    dt_print(DT_DEBUG_INPUT, "  [tablet seat] %s source=%s axes_flags=%u n_axes=%d\n",
+             gdk_device_get_name(device), _get_source_name(gdk_device_get_source(device)),
+             (unsigned int)gdk_device_get_axes(device), gdk_device_get_n_axes(device));
+  }
+  if(stylus_devices)
+  {
+    g_list_free(stylus_devices);
+    stylus_devices = NULL;
+  }
+  for(GList *l = input_devices; !IS_NULL_PTR(l); l = g_list_next(l))
+  {
+    GdkDevice *device = (GdkDevice *)l->data;
+    if(IS_NULL_PTR(device)) continue;
+    const GdkInputSource source = gdk_device_get_source(device);
+    const gint n_axes = (source == GDK_SOURCE_KEYBOARD ? 0 : gdk_device_get_n_axes(device));
+
+    // force-enable everything we find in screen mode.
+    // TODO: make that an user param ?
+    gdk_device_set_mode(device, GDK_MODE_SCREEN);
 
     dt_print(DT_DEBUG_INPUT, "%s (%s), source: %s, mode: %s, %d axes, %d keys\n", gdk_device_get_name(device),
              (source != GDK_SOURCE_KEYBOARD) && gdk_device_get_has_cursor(device) ? "with cursor" : "no cursor",
-             get_source_name(source), get_mode_name(gdk_device_get_mode(device)), n_axes,
+             _get_source_name(source),
+             _get_mode_name(gdk_device_get_mode(device)), n_axes,
              source != GDK_SOURCE_KEYBOARD ? gdk_device_get_n_keys(device) : 0);
 
     for(int i = 0; i < n_axes; i++)
     {
-      dt_print(DT_DEBUG_INPUT, "  %s\n", get_axis_name(gdk_device_get_axis_use(device, i)));
+      dt_print(DT_DEBUG_INPUT, "  %s\n", _get_axis_name(gdk_device_get_axis_use(device, i)));
     }
     dt_print(DT_DEBUG_INPUT, "\n");
   }
-  g_list_free(input_devices);
+  if(input_devices)
+  {
+    g_list_free(input_devices);
+    input_devices = NULL;
+  }
+
+  // Gtk seems to capture some reserved shortcuts (Tab). We need to bypass it entirely
+  // by hacking all events.
+  gtk_widget_add_events(dt_ui_main_window(gui->ui), gui->scroll_mask);
+  g_signal_connect(G_OBJECT(dt_ui_main_window(gui->ui)), "event", G_CALLBACK(dt_accels_dispatch), gui->accels);
 
   // finally set the cursor to be the default.
   // for some reason this is needed on some systems to pick up the correctly themed cursor
@@ -1294,7 +1180,7 @@ void dt_gui_gtk_run(dt_gui_gtk_t *gui)
       = dt_cairo_image_surface_create(CAIRO_FORMAT_ARGB32, allocation.width, allocation.height);
   // need to pre-configure views to avoid crash caused by draw coming before configure-event
   darktable.control->tabborder = 8;
-  int tb = darktable.control->tabborder;
+  const int tb = darktable.control->tabborder;
   dt_view_manager_configure(darktable.view_manager, allocation.width - 2 * tb, allocation.height - 2 * tb);
 #ifdef MAC_INTEGRATION
 #ifdef GTK_TYPE_OSX_APPLICATION
@@ -1303,44 +1189,48 @@ void dt_gui_gtk_run(dt_gui_gtk_t *gui)
   gtkosx_application_ready(g_object_new(GTKOSX_TYPE_APPLICATION, NULL));
 #endif
 #endif
+#ifdef GDK_WINDOWING_QUARTZ
+  dt_osx_focus_window();
+#endif
   /* start the event loop */
   gtk_main();
 
+  if (darktable.gui->surface)
+  {
+    cairo_surface_destroy(darktable.gui->surface);
+    darktable.gui->surface = NULL;
+  }
   dt_cleanup();
 }
 
-static void configure_ppd_dpi(dt_gui_gtk_t *gui)
+// refactored function to read current ppd, because gtk for osx has been unreliable
+// we use the specific function here. Anyway, if nothing meaningful is found we default back to 1.0
+double dt_get_system_gui_ppd(GtkWidget *widget)
+{
+  double res = 0.0f;
+#ifdef GDK_WINDOWING_QUARTZ
+  res = dt_osx_get_ppd();
+#else
+  res = gtk_widget_get_scale_factor(widget);
+#endif
+  if((res < 1.0f) || (res > 4.0f))
+  {
+    dt_print(DT_DEBUG_CONTROL, "[dt_get_system_gui_ppd] can't detect system ppd\n");
+    return 1.0f;
+  }
+  dt_print(DT_DEBUG_CONTROL, "[dt_get_system_gui_ppd] system ppd is %f\n", res);
+  return res;
+}
+
+void dt_configure_ppd_dpi(dt_gui_gtk_t *gui)
 {
   GtkWidget *widget = gui->ui->main_window;
 
-  // check if in HiDPI mode
-#if (CAIRO_VERSION >= CAIRO_VERSION_ENCODE(1, 13, 1))
-  float screen_ppd_overwrite = dt_conf_get_float("screen_ppd_overwrite");
-  if(screen_ppd_overwrite > 0.0)
-  {
-    gui->ppd = screen_ppd_overwrite;
-    dt_print(DT_DEBUG_CONTROL, "[HiDPI] setting ppd to %f as specified in the configuration file\n", screen_ppd_overwrite);
-  }
-  else
-  {
-#ifndef GDK_WINDOWING_QUARTZ
-    gui->ppd = gtk_widget_get_scale_factor(widget);
-#else
-    gui->ppd = dt_osx_get_ppd();
-#endif
-    if(gui->ppd < 0.0)
-    {
-      gui->ppd = 1.0;
-      dt_print(DT_DEBUG_CONTROL, "[HiDPI] can't detect screen settings, switching off\n");
-    }
-    else
-      dt_print(DT_DEBUG_CONTROL, "[HiDPI] setting ppd to %f\n", gui->ppd);
-  }
-#else
-  gui->ppd = 1.0;
-#endif
+  gui->ppd = dt_get_system_gui_ppd(widget);
+  gui->filter_image = CAIRO_FILTER_GOOD;
+
   // get the screen resolution
-  float screen_dpi_overwrite = dt_conf_get_float("screen_dpi_overwrite");
+  const float screen_dpi_overwrite = dt_conf_get_float("screen_dpi_overwrite");
   if(screen_dpi_overwrite > 0.0)
   {
     gui->dpi = screen_dpi_overwrite;
@@ -1370,44 +1260,61 @@ static void configure_ppd_dpi(dt_gui_gtk_t *gui)
 
 static gboolean _focus_in_out_event(GtkWidget *widget, GdkEvent *event, gpointer user_data)
 {
-  gtk_window_set_urgency_hint(GTK_WINDOW(user_data), FALSE);
+  gtk_window_set_urgency_hint(GTK_WINDOW(widget), FALSE);
   return FALSE;
 }
 
-static void init_widgets(dt_gui_gtk_t *gui)
+static gboolean _ui_log_button_press_event(GtkWidget *widget, GdkEvent *event, gpointer user_data)
 {
+  gtk_widget_hide(GTK_WIDGET(user_data));
+  return TRUE;
+}
 
+static gboolean _ui_toast_button_press_event(GtkWidget *widget, GdkEvent *event, gpointer user_data)
+{
+  gtk_widget_hide(GTK_WIDGET(user_data));
+  return TRUE;
+}
+
+static void _init_widgets(dt_gui_gtk_t *gui)
+{
   GtkWidget *container;
   GtkWidget *widget;
 
   // Creating the main window
-  widget = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-  gtk_widget_set_name(widget, "main_window");
-  gui->ui->main_window = widget;
+  gui->ui->main_window  = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+  gtk_widget_set_name(gui->ui->main_window , "main_window");
+  gtk_window_set_role(GTK_WINDOW(gui->ui->main_window ), "main-app");
+  gtk_window_set_icon_name(GTK_WINDOW(gui->ui->main_window ), "ansel");
+  gtk_window_set_title(GTK_WINDOW(gui->ui->main_window ), "Ansel");
 
-  configure_ppd_dpi(gui);
+  // Init the titlebar ASAP because we replace the desktop titlebar & decoration with ours
+  dt_ui_init_titlebar(gui->ui);
 
-  // set constant width from conf key
-  int panel_width = dt_conf_get_int("panel_width");
-  if(panel_width < 20 || panel_width > 1000)
+  dt_configure_ppd_dpi(gui);
+
+  gtk_window_set_default_size(GTK_WINDOW(gui->ui->main_window), DT_PIXEL_APPLY_DPI(1200), DT_PIXEL_APPLY_DPI(800));
+
+  // NOTE: allowing full-screen on startup shits the bed with MacOS
+  if(dt_conf_get_bool("ui_last/maximized"))
   {
-    // fix for unset/insane values.
-    panel_width = 300 * gui->dpi_factor;
-    dt_conf_set_int("panel_width", panel_width);
+    gtk_window_maximize(GTK_WINDOW(gui->ui->main_window));
+  }
+  else
+  {
+    int width = dt_conf_get_int("ui_last/window_width");
+    int height = dt_conf_get_int("ui_last/window_height");
+    gtk_window_resize(GTK_WINDOW(gui->ui->main_window), width, height);
   }
 
-  gtk_window_set_default_size(GTK_WINDOW(widget), DT_PIXEL_APPLY_DPI(900), DT_PIXEL_APPLY_DPI(500));
+  dt_gui_splash_set_transient_for(gui->ui->main_window);
 
-  gtk_window_set_icon_name(GTK_WINDOW(widget), "darktable");
-  gtk_window_set_title(GTK_WINDOW(widget), "darktable");
+  g_signal_connect(G_OBJECT(gui->ui->main_window ), "delete_event", G_CALLBACK(dt_gui_quit_callback), NULL);
+  g_signal_connect(G_OBJECT(gui->ui->main_window ), "focus-in-event", G_CALLBACK(_focus_in_out_event), NULL);
+  g_signal_connect(G_OBJECT(gui->ui->main_window ), "focus-out-event", G_CALLBACK(_focus_in_out_event), NULL);
+  g_signal_connect_after(G_OBJECT(gui->ui->main_window ), "key-press-event", G_CALLBACK(_key_pressed), NULL);
 
-  g_signal_connect(G_OBJECT(widget), "delete_event", G_CALLBACK(dt_gui_quit_callback), NULL);
-  g_signal_connect(G_OBJECT(widget), "key-press-event", G_CALLBACK(key_pressed_override), NULL);
-  g_signal_connect(G_OBJECT(widget), "key-release-event", G_CALLBACK(key_released), NULL);
-  g_signal_connect(G_OBJECT(widget), "focus-in-event", G_CALLBACK(_focus_in_out_event), widget);
-  g_signal_connect(G_OBJECT(widget), "focus-out-event", G_CALLBACK(_focus_in_out_event), widget);
-
-  container = widget;
+  container = gui->ui->main_window;
 
   // Adding the outermost vbox
   widget = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
@@ -1415,189 +1322,63 @@ static void init_widgets(dt_gui_gtk_t *gui)
   gtk_widget_show(widget);
 
   /* connect to signal redraw all */
-  dt_control_signal_connect(darktable.signals, DT_SIGNAL_CONTROL_REDRAW_ALL,
+  DT_DEBUG_CONTROL_SIGNAL_CONNECT(darktable.signals, DT_SIGNAL_CONTROL_REDRAW_ALL,
                             G_CALLBACK(_ui_widget_redraw_callback), gui->ui->main_window);
 
   container = widget;
 
-  // Initializing the top border
-  widget = gtk_drawing_area_new();
-  gui->widgets.top_border = widget;
-  gtk_box_pack_start(GTK_BOX(container), widget, FALSE, TRUE, 0);
-  gtk_widget_set_size_request(widget, -1, DT_PIXEL_APPLY_DPI(10));
-  gtk_widget_set_app_paintable(widget, TRUE);
-  gtk_widget_set_events(widget, GDK_EXPOSURE_MASK | GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK
-                                | GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK | GDK_STRUCTURE_MASK
-                                | GDK_SCROLL_MASK);
-  gtk_widget_set_name(GTK_WIDGET(widget), "outer-border");
-  gtk_widget_show(widget);
-
   // Initializing the main table
-  init_main_table(container);
+  dt_ui_init_main_table(container, gui->ui);
 
-  // Initializing the bottom border
-  widget = gtk_drawing_area_new();
-  gui->widgets.bottom_border = widget;
-  gtk_box_pack_start(GTK_BOX(container), widget, FALSE, TRUE, 0);
-  gtk_widget_set_size_request(widget, -1, DT_PIXEL_APPLY_DPI(10));
-  gtk_widget_set_app_paintable(widget, TRUE);
-  gtk_widget_set_events(widget, GDK_EXPOSURE_MASK | GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK
-                                | GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK | GDK_STRUCTURE_MASK
-                                | GDK_SCROLL_MASK);
-  gtk_widget_set_name(GTK_WIDGET(widget), "outer-border");
-  gtk_widget_show(widget);
+  /* the log message */
+  GtkWidget *eb = gtk_event_box_new();
+  darktable.gui->ui->log_msg = gtk_label_new("");
+  g_signal_connect(G_OBJECT(eb), "button-press-event", G_CALLBACK(_ui_log_button_press_event),
+                   darktable.gui->ui->log_msg);
+  gtk_label_set_ellipsize(GTK_LABEL(darktable.gui->ui->log_msg), PANGO_ELLIPSIZE_MIDDLE);
+  dt_gui_add_class(darktable.gui->ui->log_msg, "dt_messages");
+  gtk_container_add(GTK_CONTAINER(eb), darktable.gui->ui->log_msg);
+  gtk_widget_set_valign(eb, GTK_ALIGN_CENTER);
+  gtk_widget_set_halign(eb, GTK_ALIGN_CENTER);
+  gtk_overlay_add_overlay(GTK_OVERLAY(darktable.gui->ui->center_base), eb);
+  //gtk_overlay_reorder_overlay(GTK_OVERLAY(darktable.gui->ui->center_base), eb, -1);
+
+  /* the toast message */
+  eb = gtk_event_box_new();
+  darktable.gui->ui->toast_msg = gtk_label_new("");
+  g_signal_connect(G_OBJECT(eb), "button-press-event", G_CALLBACK(_ui_toast_button_press_event),
+                   darktable.gui->ui->toast_msg);
+  gtk_widget_set_events(eb, GDK_BUTTON_PRESS_MASK | darktable.gui->scroll_mask);
+  g_signal_connect(G_OBJECT(eb), "scroll-event", G_CALLBACK(_scrolled), NULL);
+  gtk_label_set_ellipsize(GTK_LABEL(darktable.gui->ui->toast_msg), PANGO_ELLIPSIZE_MIDDLE);
+
+  PangoAttrList *attrlist = pango_attr_list_new();
+  PangoAttribute *attr = pango_attr_font_features_new("tnum");
+  pango_attr_list_insert(attrlist, attr);
+  gtk_label_set_attributes(GTK_LABEL(darktable.gui->ui->toast_msg), attrlist);
+  pango_attr_list_unref(attrlist);
+
+  dt_gui_add_class(darktable.gui->ui->toast_msg, "dt_messages");
+  gtk_container_add(GTK_CONTAINER(eb), darktable.gui->ui->toast_msg);
+  gtk_widget_set_valign(eb, GTK_ALIGN_START);
+  gtk_widget_set_halign(eb, GTK_ALIGN_CENTER);
+  gtk_overlay_add_overlay(GTK_OVERLAY(darktable.gui->ui->center_base), eb);
+  //gtk_overlay_reorder_overlay(GTK_OVERLAY(darktable.gui->ui->center_base), eb, -1);
+
+  /* update log message label */
+  DT_DEBUG_CONTROL_SIGNAL_CONNECT(darktable.signals, DT_SIGNAL_CONTROL_LOG_REDRAW, G_CALLBACK(_ui_log_redraw_callback),
+                            darktable.gui->ui->log_msg);
+
+  /* update toast message label */
+  DT_DEBUG_CONTROL_SIGNAL_CONNECT(darktable.signals, DT_SIGNAL_CONTROL_TOAST_REDRAW, G_CALLBACK(_ui_toast_redraw_callback),
+                            darktable.gui->ui->toast_msg);
+
 
   // Showing everything
   gtk_widget_show_all(dt_ui_main_window(gui->ui));
 
-  /* hide panels depending on last ui state */
-  for(int k = 0; k < DT_UI_PANEL_SIZE; k++)
-  {
-    /* prevent show all */
-    gtk_widget_set_no_show_all(GTK_WIDGET(gui->ui->containers[k]), TRUE);
-
-    /* check last visible state of panel */
-    char key[512];
-    g_snprintf(key, sizeof(key), "ui_last/%s/visible", _ui_panel_config_names[k]);
-
-    /* if no key, lets default to TRUE*/
-    if(!dt_conf_key_exists(key)) dt_conf_set_bool(key, TRUE);
-
-    if(!dt_conf_get_bool(key)) gtk_widget_set_visible(gui->ui->panels[k], FALSE);
-  }
-
-  gtk_widget_set_visible(gui->scrollbars.hscrollbar, FALSE);
-  gtk_widget_set_visible(gui->scrollbars.vscrollbar, FALSE);
-}
-
-static void init_main_table(GtkWidget *container)
-{
-  GtkWidget *widget;
-
-  // Creating the table
-  widget = gtk_grid_new();
-  gtk_box_pack_start(GTK_BOX(container), widget, TRUE, TRUE, 0);
-  gtk_widget_show(widget);
-
-  container = widget;
-
-  // Adding the left border
-  widget = gtk_drawing_area_new();
-  darktable.gui->widgets.left_border = widget;
-
-  gtk_widget_set_size_request(widget, DT_PIXEL_APPLY_DPI(10), -1);
-  gtk_widget_set_app_paintable(widget, TRUE);
-  gtk_widget_set_events(widget, GDK_EXPOSURE_MASK | GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK
-                                | GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK | GDK_STRUCTURE_MASK
-                                | GDK_SCROLL_MASK);
-  gtk_grid_attach(GTK_GRID(container), widget, 0, 0, 1, 2);
-  gtk_widget_set_name(GTK_WIDGET(widget), "outer-border");
-  gtk_widget_show(widget);
-
-  // Adding the right border
-  widget = gtk_drawing_area_new();
-  darktable.gui->widgets.right_border = widget;
-
-  gtk_widget_set_size_request(widget, DT_PIXEL_APPLY_DPI(10), -1);
-  gtk_widget_set_app_paintable(widget, TRUE);
-  gtk_widget_set_events(widget, GDK_EXPOSURE_MASK | GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK
-                                | GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK | GDK_STRUCTURE_MASK
-                                | GDK_SCROLL_MASK);
-  gtk_grid_attach(GTK_GRID(container), widget, 4, 0, 1, 2);
-  gtk_widget_set_name(GTK_WIDGET(widget), "outer-border");
-  gtk_widget_show(widget);
-
-  /* initialize the top container */
-  _ui_init_panel_top(darktable.gui->ui, container);
-
-  /*
-   * initialize the center top/center/bottom
-   */
-  widget = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-  gtk_widget_set_hexpand(GTK_WIDGET(widget), TRUE);
-  gtk_widget_set_vexpand(GTK_WIDGET(widget), TRUE);
-  gtk_grid_attach(GTK_GRID(container), widget, 2, 1, 1, 1);
-
-  /* initiialize the center top panel */
-  _ui_init_panel_center_top(darktable.gui->ui, widget);
-
-  GtkWidget *centergrid = gtk_grid_new();
-  gtk_box_pack_start(GTK_BOX(widget), centergrid, TRUE, TRUE, 0);
-
-  /* setup center drawing area */
-  GtkWidget *cda = gtk_drawing_area_new();
-  gtk_widget_set_size_request(cda, DT_PIXEL_APPLY_DPI(50), DT_PIXEL_APPLY_DPI(200));
-  gtk_widget_set_hexpand(cda, TRUE);
-  gtk_widget_set_vexpand(cda, TRUE);
-  gtk_widget_set_app_paintable(cda, TRUE);
-  gtk_widget_set_events(cda, GDK_POINTER_MOTION_MASK | GDK_POINTER_MOTION_HINT_MASK | GDK_BUTTON_PRESS_MASK
-                             | GDK_BUTTON_RELEASE_MASK | GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK
-                             | darktable.gui->scroll_mask);
-  gtk_widget_set_can_focus(cda, TRUE);
-  gtk_widget_set_visible(cda, TRUE);
-
-  gtk_grid_attach(GTK_GRID(centergrid), cda, 0, 0, 1, 1);
-  darktable.gui->ui->center = cda;
-
-  /* center should redraw when signal redraw center is raised*/
-  dt_control_signal_connect(darktable.signals, DT_SIGNAL_CONTROL_REDRAW_CENTER,
-                            G_CALLBACK(_ui_widget_redraw_callback), darktable.gui->ui->center);
-
-  // Adding the scrollbars
-  GtkWidget *vscrollBar = gtk_scrollbar_new(GTK_ORIENTATION_VERTICAL, NULL);
-  GtkWidget *hscrollBar = gtk_scrollbar_new(GTK_ORIENTATION_HORIZONTAL, NULL);
-
-  gtk_grid_attach_next_to(GTK_GRID(centergrid), vscrollBar, cda, GTK_POS_RIGHT, 1, 1);
-  gtk_grid_attach_next_to(GTK_GRID(centergrid), hscrollBar, cda, GTK_POS_BOTTOM, 1, 1);
-
-  darktable.gui->scrollbars.vscrollbar = vscrollBar;
-  darktable.gui->scrollbars.hscrollbar = hscrollBar;
-
-  /* initialize the center bottom panel */
-  _ui_init_panel_center_bottom(darktable.gui->ui, widget);
-
-  /* initialize the bottom panel */
-  _ui_init_panel_bottom(darktable.gui->ui, container);
-
-  /* initialize  left panel */
-  _ui_init_panel_left(darktable.gui->ui, container);
-
-  /* initialize right panel */
-  _ui_init_panel_right(darktable.gui->ui, container);
-}
-
-GtkBox *dt_ui_get_container(struct dt_ui_t *ui, const dt_ui_container_t c)
-{
-  return GTK_BOX(ui->containers[c]);
-}
-void dt_ui_container_add_widget(dt_ui_t *ui, const dt_ui_container_t c, GtkWidget *w)
-{
-  //  if(!GTK_IS_BOX(ui->containers[c])) return;
-  g_return_if_fail(GTK_IS_BOX(ui->containers[c]));
-  switch(c)
-  {
-    /* if box is right lets pack at end for nicer alignment */
-    case DT_UI_CONTAINER_PANEL_TOP_RIGHT:
-    case DT_UI_CONTAINER_PANEL_CENTER_TOP_RIGHT:
-    case DT_UI_CONTAINER_PANEL_CENTER_BOTTOM_RIGHT:
-      gtk_box_pack_end(GTK_BOX(ui->containers[c]), w, FALSE, FALSE, 0);
-      break;
-
-    /* if box is center we want it to fill as much as it can */
-    case DT_UI_CONTAINER_PANEL_TOP_CENTER:
-    case DT_UI_CONTAINER_PANEL_CENTER_TOP_CENTER:
-    case DT_UI_CONTAINER_PANEL_CENTER_BOTTOM_CENTER:
-    case DT_UI_CONTAINER_PANEL_BOTTOM:
-      gtk_box_pack_start(GTK_BOX(ui->containers[c]), w, TRUE, TRUE, 0);
-      break;
-
-    default:
-    {
-      gtk_box_pack_start(GTK_BOX(ui->containers[c]), w, FALSE, FALSE, 0);
-    }
-    break;
-  }
-  gtk_widget_show_all(w);
+  gtk_widget_set_visible(dt_ui_log_msg(gui->ui), FALSE);
+  gtk_widget_set_visible(dt_ui_toast_msg(gui->ui), FALSE);
 }
 
 void dt_ui_container_focus_widget(dt_ui_t *ui, const dt_ui_container_t c, GtkWidget *w)
@@ -1610,53 +1391,15 @@ void dt_ui_container_focus_widget(dt_ui_t *ui, const dt_ui_container_t c, GtkWid
   gtk_widget_queue_draw(ui->containers[c]);
 }
 
-void dt_ui_container_foreach(struct dt_ui_t *ui, const dt_ui_container_t c, GtkCallback callback)
+void dt_ui_container_foreach(dt_ui_t *ui, const dt_ui_container_t c, GtkCallback callback)
 {
   g_return_if_fail(GTK_IS_CONTAINER(ui->containers[c]));
   gtk_container_foreach(GTK_CONTAINER(ui->containers[c]), callback, (gpointer)ui->containers[c]);
 }
-void dt_ui_container_destroy_children(struct dt_ui_t *ui, const dt_ui_container_t c)
+
+void dt_ui_container_destroy_children(dt_ui_t *ui, const dt_ui_container_t c)
 {
-  g_return_if_fail(GTK_IS_CONTAINER(ui->containers[c]));
-  gtk_container_foreach(GTK_CONTAINER(ui->containers[c]), (GtkCallback)gtk_widget_destroy, (gpointer)c);
-}
-
-void dt_ui_toggle_panels_visibility(struct dt_ui_t *ui)
-{
-  char key[512];
-  const dt_view_t *cv = dt_view_manager_get_current_view(darktable.view_manager);
-  // in lighttable, we store panels states per layout
-  char lay[32] = "";
-  if(g_strcmp0(cv->module_name, "lighttable") == 0)
-  {
-    if(dt_view_lighttable_preview_state(darktable.view_manager))
-      g_snprintf(lay, sizeof(lay), "preview/");
-    else
-      g_snprintf(lay, sizeof(lay), "%d/", dt_view_lighttable_get_layout(darktable.view_manager));
-  }
-
-  g_snprintf(key, sizeof(key), "%s/ui/%spanel_collaps_state", cv->module_name, lay);
-  uint32_t state = dt_conf_get_int(key);
-
-  if(state)
-  {
-    /* restore previous panel view states */
-    for(int k = 0; k < DT_UI_PANEL_SIZE; k++) dt_ui_panel_show(ui, k, (state >> k) & 1, TRUE);
-
-    /* reset state */
-    state = 0;
-  }
-  else
-  {
-    /* store current panel view state */
-    for(int k = 0; k < DT_UI_PANEL_SIZE; k++) state |= (uint32_t)(dt_ui_panel_visible(ui, k)) << k;
-
-    /* hide all panels */
-    for(int k = 0; k < DT_UI_PANEL_SIZE; k++) dt_ui_panel_show(ui, k, FALSE, TRUE);
-  }
-
-  /* store new state */
-  dt_conf_set_int(key, state);
+  dt_gui_container_destroy_children(GTK_CONTAINER(ui->containers[c]));
 }
 
 void dt_ui_notify_user()
@@ -1674,398 +1417,100 @@ void dt_ui_notify_user()
   }
 }
 
-void dt_ui_restore_panels(dt_ui_t *ui)
-{
-  /* restore visible state of panels for current view */
-  const dt_view_t *cv = dt_view_manager_get_current_view(darktable.view_manager);
-  char key[512];
-  // in lighttable, we store panels states per layout
-  char lay[32] = "";
-  if(g_strcmp0(cv->module_name, "lighttable") == 0)
-  {
-    if(dt_view_lighttable_preview_state(darktable.view_manager))
-      g_snprintf(lay, sizeof(lay), "preview/");
-    else
-      g_snprintf(lay, sizeof(lay), "%d/", dt_view_lighttable_get_layout(darktable.view_manager));
-  }
-
-  /* restore from a previous collapse all panel state if enabled */
-  g_snprintf(key, sizeof(key), "%s/ui/%spanel_collaps_state", cv->module_name, lay);
-  uint32_t state = dt_conf_get_int(key);
-  if(state)
-  {
-    /* hide all panels */
-    for(int k = 0; k < DT_UI_PANEL_SIZE; k++) dt_ui_panel_show(ui, k, FALSE, TRUE);
-  }
-  else
-  {
-    /* restore the visible state of panels */
-    for(int k = 0; k < DT_UI_PANEL_SIZE; k++)
-    {
-      g_snprintf(key, sizeof(key), "%s/ui/%s%s_visible", cv->module_name, lay, _ui_panel_config_names[k]);
-      if(dt_conf_key_exists(key) || g_strcmp0(lay, "preview/") == 0)
-        gtk_widget_set_visible(ui->panels[k], dt_conf_get_bool(key));
-      else
-        gtk_widget_set_visible(ui->panels[k], 1);
-    }
-  }
-
-  // restore the visible state of the collapsing controls
-  gint visible = TRUE;
-  g_snprintf(key, sizeof(key), "%s/ui/panels_collapse_controls", cv->module_name);
-  if(dt_conf_key_exists(key)) visible = dt_conf_get_bool(key);
-  dt_conf_set_bool(key, visible);
-
-  gtk_widget_set_visible(GTK_WIDGET(darktable.gui->widgets.right_border), visible);
-  gtk_widget_set_visible(GTK_WIDGET(darktable.gui->widgets.left_border), visible);
-  gtk_widget_set_visible(GTK_WIDGET(darktable.gui->widgets.top_border), visible);
-  gtk_widget_set_visible(GTK_WIDGET(darktable.gui->widgets.bottom_border), visible);
-}
-
-void dt_ui_update_scrollbars(dt_ui_t *ui)
-{
-  if (!darktable.gui->scrollbars.visible) return;
-
-  /* update scrollbars for current view */
-  const dt_view_t *cv = dt_view_manager_get_current_view(darktable.view_manager);
-
-  if(cv->vscroll_size > cv->vscroll_viewport_size){
-    gtk_adjustment_configure(gtk_range_get_adjustment(GTK_RANGE(darktable.gui->scrollbars.vscrollbar)),
-                             cv->vscroll_pos, cv->vscroll_lower, cv->vscroll_size, 0, cv->vscroll_viewport_size,
-                             cv->vscroll_viewport_size);
-  }
-
-  if(cv->hscroll_size > cv->hscroll_viewport_size){
-    gtk_adjustment_configure(gtk_range_get_adjustment(GTK_RANGE(darktable.gui->scrollbars.hscrollbar)),
-                             cv->hscroll_pos, cv->hscroll_lower, cv->hscroll_size, 0, cv->hscroll_viewport_size,
-                             cv->hscroll_viewport_size);
-  }
-
-  gtk_widget_set_visible(darktable.gui->scrollbars.vscrollbar, cv->vscroll_size > cv->vscroll_viewport_size);
-  gtk_widget_set_visible(darktable.gui->scrollbars.hscrollbar, cv->hscroll_size > cv->hscroll_viewport_size);
-}
-
-void dt_ui_scrollbars_show(dt_ui_t *ui, gboolean show)
-{
-  darktable.gui->scrollbars.visible = show;
-
-  if (show)
-  {
-    dt_ui_update_scrollbars(ui);
-  }
-  else
-  {
-    gtk_widget_hide(darktable.gui->scrollbars.vscrollbar);
-    gtk_widget_hide(darktable.gui->scrollbars.hscrollbar);
-  }
-}
-
-void dt_ui_panel_show(dt_ui_t *ui, const dt_ui_panel_t p, gboolean show, gboolean write)
-{
-  // if(!GTK_IS_WIDGET(ui->panels[p])) return;
-  g_return_if_fail(GTK_IS_WIDGET(ui->panels[p]));
-
-  const dt_view_t *cv = dt_view_manager_get_current_view(darktable.view_manager);
-  if(write)
-  {
-    // in lighttable, we store panels states per layout
-    char lay[32] = "";
-    if(g_strcmp0(cv->module_name, "lighttable") == 0)
-    {
-      if(dt_view_lighttable_preview_state(darktable.view_manager))
-        g_snprintf(lay, sizeof(lay), "preview/");
-      else
-        g_snprintf(lay, sizeof(lay), "%d/", dt_view_lighttable_get_layout(darktable.view_manager));
-    }
-    char key[512];
-    g_snprintf(key, sizeof(key), "%s/ui/%s%s_visible", cv->module_name, lay, _ui_panel_config_names[p]);
-    dt_conf_set_bool(key, show);
-  }
-
-  if(show)
-    gtk_widget_show(ui->panels[p]);
-  else
-    gtk_widget_hide(ui->panels[p]);
-
-  dt_view_lighttable_force_expose_all(darktable.view_manager);
-}
-
-gboolean dt_ui_panel_visible(dt_ui_t *ui, const dt_ui_panel_t p)
-{
-  // if(!GTK_IS_WIDGET(ui->panels[p])) return FALSE;
-  g_return_val_if_fail(GTK_IS_WIDGET(ui->panels[p]), FALSE);
-  return gtk_widget_get_visible(ui->panels[p]);
-}
-
-GtkWidget *dt_ui_center(dt_ui_t *ui)
-{
-  return ui->center;
-}
-
-GtkWidget *dt_ui_main_window(dt_ui_t *ui)
-{
-  return ui->main_window;
-}
-
-static GtkWidget *_ui_init_panel_container_top(GtkWidget *container)
-{
-  GtkWidget *w = gtk_box_new(GTK_ORIENTATION_VERTICAL, DT_UI_PANEL_MODULE_SPACING);
-  gtk_box_pack_start(GTK_BOX(container), w, FALSE, FALSE, 0);
-  return w;
-}
-
-static gboolean _ui_init_panel_container_center_scroll_event(GtkWidget *widget, GdkEventScroll *event)
-{
-  // just make sure nothing happens unless ctrl-alt are pressed:
-  return (((event->state & gtk_accelerator_get_default_mod_mask()) != darktable.gui->sidebar_scroll_mask) != dt_conf_get_bool("darkroom/ui/sidebar_scroll_default"));
-}
-
-// this should work as long as everything happens in the gui thread
-static void _ui_panel_size_changed(GtkAdjustment *adjustment, GParamSpec *pspec, gpointer user_data)
-{
-  GtkAllocation allocation;
-  static float last_height[2] = { 0 };
-
-  int side = GPOINTER_TO_INT(user_data);
-
-  // don't do anything when the size didn't actually change.
-  float height = gtk_adjustment_get_upper(adjustment) - gtk_adjustment_get_lower(adjustment);
-  if(height == last_height[side]) return;
-  last_height[side] = height;
-
-  if(!darktable.gui->scroll_to[side]) return;
-
-  gtk_widget_get_allocation(darktable.gui->scroll_to[side], &allocation);
-  gtk_adjustment_set_value(adjustment, allocation.y);
-
-  darktable.gui->scroll_to[side] = NULL;
-}
-
-static GtkWidget *_ui_init_panel_container_center(GtkWidget *container, gboolean left)
-{
-  GtkWidget *widget;
-  GtkAdjustment *a[4];
-
-  a[0] = GTK_ADJUSTMENT(gtk_adjustment_new(0, 0, 100, 1, 10, 10));
-  a[1] = GTK_ADJUSTMENT(gtk_adjustment_new(0, 0, 100, 1, 10, 10));
-  a[2] = GTK_ADJUSTMENT(gtk_adjustment_new(0, 0, 100, 1, 10, 10));
-  a[3] = GTK_ADJUSTMENT(gtk_adjustment_new(0, 0, 100, 1, 10, 10));
-
-  /* create the scrolled window */
-  widget = gtk_scrolled_window_new(a[0], a[1]);
-  gtk_widget_set_can_focus(widget, TRUE);
-  gtk_scrolled_window_set_placement(GTK_SCROLLED_WINDOW(widget),
-                                    left ? GTK_CORNER_TOP_LEFT : GTK_CORNER_TOP_RIGHT);
-  gtk_box_pack_start(GTK_BOX(container), widget, TRUE, TRUE, 0);
-  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(widget), GTK_POLICY_AUTOMATIC,
-                                 dt_conf_get_bool("panel_scrollbars_always_visible")?GTK_POLICY_ALWAYS:GTK_POLICY_AUTOMATIC);
-
-  g_signal_connect(G_OBJECT(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(widget))), "notify::lower",
-                   G_CALLBACK(_ui_panel_size_changed), GINT_TO_POINTER(left ? 1 : 0));
-  // we want the left/right window border to scroll the module lists
-  g_signal_connect(G_OBJECT(left ? darktable.gui->widgets.right_border : darktable.gui->widgets.left_border),
-                   "scroll-event", G_CALLBACK(borders_scrolled), widget);
-
-  /* create the scrolled viewport */
-  container = widget;
-  widget = gtk_viewport_new(a[2], a[3]);
-  gtk_viewport_set_shadow_type(GTK_VIEWPORT(widget), GTK_SHADOW_NONE);
-  gtk_container_add(GTK_CONTAINER(container), widget);
-
-  /* avoid scrolling with wheel, it's distracting (you'll end up over a control, and scroll it's value) */
-  container = widget;
-  widget = gtk_event_box_new();
-  gtk_widget_add_events(GTK_WIDGET(widget), GDK_SCROLL_MASK);
-  // gtk_widget_add_events(GTK_WIDGET(widget), GDK_SMOOTH_SCROLL_MASK);
-  g_signal_connect(G_OBJECT(widget), "scroll-event", G_CALLBACK(_ui_init_panel_container_center_scroll_event),
-                   NULL);
-  gtk_container_add(GTK_CONTAINER(container), widget);
-
-  /* create the container */
-  container = widget;
-  widget = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-  gtk_widget_set_name(widget, "plugins_vbox_left");
-  gtk_container_add(GTK_CONTAINER(container), widget);
-
-  return widget;
-}
-
-static GtkWidget *_ui_init_panel_container_bottom(GtkWidget *container)
-{
-  GtkWidget *w = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-  gtk_box_pack_start(GTK_BOX(container), w, FALSE, FALSE, 0);
-  return w;
-}
-
-static void _ui_init_panel_left(dt_ui_t *ui, GtkWidget *container)
-{
-  GtkWidget *widget;
-
-  /* create left panel main widget and add it to ui */
-  widget = ui->panels[DT_UI_PANEL_LEFT] = dtgtk_side_panel_new();
-  gtk_widget_set_name(widget, "left");
-  gtk_grid_attach(GTK_GRID(container), widget, 1, 1, 1, 1);
-
-  /* add top,center,bottom*/
-  container = widget;
-  ui->containers[DT_UI_CONTAINER_PANEL_LEFT_TOP] = _ui_init_panel_container_top(container);
-  ui->containers[DT_UI_CONTAINER_PANEL_LEFT_CENTER] = _ui_init_panel_container_center(container, FALSE);
-  ui->containers[DT_UI_CONTAINER_PANEL_LEFT_BOTTOM] = _ui_init_panel_container_bottom(container);
-
-  /* lets show all widgets */
-  gtk_widget_show_all(ui->panels[DT_UI_PANEL_LEFT]);
-}
-
-static void _ui_init_panel_right(dt_ui_t *ui, GtkWidget *container)
-{
-  GtkWidget *widget;
-
-  /* create left panel main widget and add it to ui */
-  widget = ui->panels[DT_UI_PANEL_RIGHT] = dtgtk_side_panel_new();
-  gtk_widget_set_name(widget, "right");
-  gtk_grid_attach(GTK_GRID(container), widget, 3, 1, 1, 1);
-
-  /* add top,center,bottom*/
-  container = widget;
-  ui->containers[DT_UI_CONTAINER_PANEL_RIGHT_TOP] = _ui_init_panel_container_top(container);
-  ui->containers[DT_UI_CONTAINER_PANEL_RIGHT_CENTER] = _ui_init_panel_container_center(container, TRUE);
-  ui->containers[DT_UI_CONTAINER_PANEL_RIGHT_BOTTOM] = _ui_init_panel_container_bottom(container);
-
-  /* lets show all widgets */
-  gtk_widget_show_all(ui->panels[DT_UI_PANEL_RIGHT]);
-}
-
-static void _ui_init_panel_top(dt_ui_t *ui, GtkWidget *container)
-{
-  GtkWidget *widget;
-
-  /* create the panel box */
-  ui->panels[DT_UI_PANEL_TOP] = widget = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-  gtk_widget_set_hexpand(GTK_WIDGET(widget), TRUE);
-  gtk_grid_attach(GTK_GRID(container), widget, 1, 0, 3, 1);
-
-  /* add container for top left */
-  ui->containers[DT_UI_CONTAINER_PANEL_TOP_LEFT] = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-  gtk_box_pack_start(GTK_BOX(widget), ui->containers[DT_UI_CONTAINER_PANEL_TOP_LEFT], FALSE, FALSE,
-                     DT_UI_PANEL_MODULE_SPACING);
-
-  /* add container for top center */
-  ui->containers[DT_UI_CONTAINER_PANEL_TOP_CENTER] = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-  gtk_box_pack_start(GTK_BOX(widget), ui->containers[DT_UI_CONTAINER_PANEL_TOP_CENTER], TRUE, TRUE,
-                     DT_UI_PANEL_MODULE_SPACING);
-
-  /* add container for top right */
-  ui->containers[DT_UI_CONTAINER_PANEL_TOP_RIGHT] = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-  gtk_box_pack_end(GTK_BOX(widget), ui->containers[DT_UI_CONTAINER_PANEL_TOP_RIGHT], FALSE, FALSE,
-                   DT_UI_PANEL_MODULE_SPACING);
-}
-
-static void _ui_init_panel_bottom(dt_ui_t *ui, GtkWidget *container)
-{
-  GtkWidget *widget;
-
-  /* create the panel box */
-  ui->panels[DT_UI_PANEL_BOTTOM] = widget = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-  gtk_widget_set_hexpand(GTK_WIDGET(widget), TRUE);
-  gtk_grid_attach(GTK_GRID(container), widget, 1, 2, 3, 1);
-
-  /* add the container */
-  ui->containers[DT_UI_CONTAINER_PANEL_BOTTOM] = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-  gtk_box_pack_start(GTK_BOX(widget), ui->containers[DT_UI_CONTAINER_PANEL_BOTTOM], TRUE, TRUE,
-                     DT_UI_PANEL_MODULE_SPACING);
-}
-
-
-static void _ui_init_panel_center_top(dt_ui_t *ui, GtkWidget *container)
-{
-  GtkWidget *widget;
-
-  /* create the panel box */
-  ui->panels[DT_UI_PANEL_CENTER_TOP] = widget = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-  gtk_widget_set_name(widget, "header-toolbar");
-
-  gtk_box_pack_start(GTK_BOX(container), widget, FALSE, TRUE, 0);
-
-  /* add container for center top left */
-  ui->containers[DT_UI_CONTAINER_PANEL_CENTER_TOP_LEFT] = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-  gtk_box_pack_start(GTK_BOX(widget), ui->containers[DT_UI_CONTAINER_PANEL_CENTER_TOP_LEFT], FALSE, FALSE,
-                     DT_UI_PANEL_MODULE_SPACING);
-
-  /* add container for center top center */
-  ui->containers[DT_UI_CONTAINER_PANEL_CENTER_TOP_CENTER] = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-  gtk_box_pack_start(GTK_BOX(widget), ui->containers[DT_UI_CONTAINER_PANEL_CENTER_TOP_CENTER], TRUE, TRUE,
-                     DT_UI_PANEL_MODULE_SPACING);
-
-  /* add container for center top right */
-  ui->containers[DT_UI_CONTAINER_PANEL_CENTER_TOP_RIGHT] = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-  gtk_box_pack_end(GTK_BOX(widget), ui->containers[DT_UI_CONTAINER_PANEL_CENTER_TOP_RIGHT], FALSE, FALSE,
-                   DT_UI_PANEL_MODULE_SPACING);
-}
-
-static void _ui_init_panel_center_bottom(dt_ui_t *ui, GtkWidget *container)
-{
-  GtkWidget *widget;
-
-  /* create the panel box */
-  ui->panels[DT_UI_PANEL_CENTER_BOTTOM] = widget = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-  gtk_widget_set_name(widget, "footer-toolbar");
-  gtk_box_pack_start(GTK_BOX(container), widget, FALSE, TRUE, 0);
-
-  /* adding the center bottom left toolbox */
-  ui->containers[DT_UI_CONTAINER_PANEL_CENTER_BOTTOM_LEFT] = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-  gtk_box_pack_start(GTK_BOX(widget), ui->containers[DT_UI_CONTAINER_PANEL_CENTER_BOTTOM_LEFT], TRUE, TRUE,
-                     DT_UI_PANEL_MODULE_SPACING);
-
-  /* adding the center box */
-  ui->containers[DT_UI_CONTAINER_PANEL_CENTER_BOTTOM_CENTER] = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-  gtk_box_pack_start(GTK_BOX(widget), ui->containers[DT_UI_CONTAINER_PANEL_CENTER_BOTTOM_CENTER], FALSE, TRUE,
-                     DT_UI_PANEL_MODULE_SPACING);
-
-  /* adding the right toolbox */
-  ui->containers[DT_UI_CONTAINER_PANEL_CENTER_BOTTOM_RIGHT] = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-  gtk_box_pack_start(GTK_BOX(widget), ui->containers[DT_UI_CONTAINER_PANEL_CENTER_BOTTOM_RIGHT], TRUE, TRUE,
-                     DT_UI_PANEL_MODULE_SPACING);
-}
-
 /* this is called as a signal handler, the signal raising logic asserts the gdk lock. */
 static void _ui_widget_redraw_callback(gpointer instance, GtkWidget *widget)
 {
    gtk_widget_queue_draw(widget);
 }
 
+static void _ui_log_redraw_callback(gpointer instance, GtkWidget *widget)
+{
+  // draw log message, if any
+  dt_pthread_mutex_lock(&darktable.control->log_mutex);
+  if(!GTK_IS_LABEL(widget))
+  {
+    dt_pthread_mutex_unlock(&darktable.control->log_mutex);
+    return;
+  }
+  if(darktable.control->log_ack != darktable.control->log_pos)
+  {
+    if(strcmp(darktable.control->log_message[darktable.control->log_ack], gtk_label_get_text(GTK_LABEL(widget))))
+      gtk_label_set_markup(GTK_LABEL(widget), darktable.control->log_message[darktable.control->log_ack]);
+    gtk_widget_show(widget);
+  }
+  else
+  {
+    gtk_widget_hide(widget);
+  }
+  dt_pthread_mutex_unlock(&darktable.control->log_mutex);
+}
+
+static void _ui_toast_redraw_callback(gpointer instance, GtkWidget *widget)
+{
+  // draw toast message, if any
+  dt_pthread_mutex_lock(&darktable.control->toast_mutex);
+  if(!GTK_IS_LABEL(widget))
+  {
+    dt_pthread_mutex_unlock(&darktable.control->toast_mutex);
+    return;
+  }
+  if(darktable.control->toast_ack != darktable.control->toast_pos)
+  {
+    if(strcmp(darktable.control->toast_message[darktable.control->toast_ack], gtk_label_get_text(GTK_LABEL(widget))))
+      gtk_label_set_markup(GTK_LABEL(widget), darktable.control->toast_message[darktable.control->toast_ack]);
+    if(!gtk_widget_get_visible(widget))
+    {
+      const int h = gtk_widget_get_allocated_height(dt_ui_center_base(darktable.gui->ui));
+      gtk_widget_set_margin_bottom(gtk_widget_get_parent(widget), 0.15 * h - DT_PIXEL_APPLY_DPI(10));
+      gtk_widget_show(widget);
+    }
+  }
+  else
+  {
+    if(gtk_widget_get_visible(widget)) gtk_widget_hide(widget);
+  }
+  dt_pthread_mutex_unlock(&darktable.control->toast_mutex);
+}
+
 void dt_ellipsize_combo(GtkComboBox *cbox)
 {
   GList *renderers = gtk_cell_layout_get_cells(GTK_CELL_LAYOUT(cbox));
-  GList *it = renderers;
-  while(it)
+  for(const GList *it = renderers; it; it = g_list_next(it))
   {
     GtkCellRendererText *tr = GTK_CELL_RENDERER_TEXT(it->data);
     g_object_set(G_OBJECT(tr), "ellipsize", PANGO_ELLIPSIZE_MIDDLE, (gchar *)0);
-    it = g_list_next(it);
   }
   g_list_free(renderers);
+  renderers = NULL;
 }
 
 typedef struct result_t
 {
   enum {RESULT_NONE, RESULT_NO, RESULT_YES} result;
-  GtkWidget *window;
+  char *entry_text;
+  GtkWidget *window, *entry, *button_yes, *button_no;
 } result_t;
 
-static void _yes_no_button_handler_no(GtkButton *button, gpointer data)
+static void _gtk_main_quit_safe(GtkWidget *widget, gpointer data)
 {
-  result_t *result = (result_t *)data;
-  result->result = RESULT_NO;
-  gtk_widget_destroy(result->window);
-  gtk_main_quit();
+  (void)widget;
+  (void)data;
+  if(gtk_main_level() > 0) gtk_main_quit();
 }
 
-static void _yes_no_button_handler_yes(GtkButton *button, gpointer data)
+static void _yes_no_button_handler(GtkButton *button, gpointer data)
 {
   result_t *result = (result_t *)data;
-  result->result = RESULT_YES;
+
+  if((void *)button == (void *)result->button_yes)
+    result->result = RESULT_YES;
+  else if((void *)button == (void *)result->button_no)
+    result->result = RESULT_NO;
+
+  if(result->entry)
+    result->entry_text = g_strdup(gtk_entry_get_text(GTK_ENTRY(result->entry)));
   gtk_widget_destroy(result->window);
-  gtk_main_quit();
+  _gtk_main_quit_safe(NULL, NULL);
 }
 
 gboolean dt_gui_show_standalone_yes_no_dialog(const char *title, const char *markup, const char *no_text,
@@ -2076,16 +1521,53 @@ gboolean dt_gui_show_standalone_yes_no_dialog(const char *title, const char *mar
   dt_osx_disallow_fullscreen(window);
 #endif
 
-  gtk_window_set_icon_name(GTK_WINDOW(window), "darktable");
-  gtk_window_set_title(GTK_WINDOW(window), title);
-  g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
+  // themes not yet loaded, no CSS add some manual padding
+  const int padding = darktable.themes ? 0 : 5;
 
-  GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  gtk_window_set_icon_name(GTK_WINDOW(window), "ansel");
+  gtk_window_set_title(GTK_WINDOW(window), title);
+  g_signal_connect(window, "destroy", G_CALLBACK(_gtk_main_quit_safe), NULL);
+
+  if(darktable.gui)
+  {
+    GtkWindow *win = GTK_WINDOW(dt_ui_main_window(darktable.gui->ui));
+    gtk_window_set_transient_for(GTK_WINDOW(window), win);
+    gtk_window_set_modal(GTK_WINDOW(window), TRUE);
+    if(gtk_widget_get_visible(GTK_WIDGET(win)))
+    {
+      gtk_window_set_position(GTK_WINDOW(window), GTK_WIN_POS_CENTER_ON_PARENT);
+    }
+    else
+    {
+      gtk_window_set_position(GTK_WINDOW(window), GTK_WIN_POS_CENTER);
+    }
+  }
+  else
+  {
+    gtk_window_set_position(GTK_WINDOW(window), GTK_WIN_POS_CENTER);
+  }
+
+  GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, padding);
   gtk_container_add(GTK_CONTAINER(window), vbox);
+
+  GtkWidget *mhbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, padding);
+  gtk_box_pack_start(GTK_BOX(vbox), mhbox, TRUE, TRUE, padding);
+
+  if(padding)
+  {
+    gtk_box_pack_start(GTK_BOX(mhbox),
+                       gtk_box_new(GTK_ORIENTATION_VERTICAL, padding), TRUE, TRUE, padding);
+  }
 
   GtkWidget *label = gtk_label_new(NULL);
   gtk_label_set_markup(GTK_LABEL(label), markup);
-  gtk_box_pack_start(GTK_BOX(vbox), label, TRUE, TRUE, 0);
+  gtk_box_pack_start(GTK_BOX(mhbox), label, TRUE, TRUE, padding);
+
+  if(padding)
+  {
+    gtk_box_pack_start(GTK_BOX(mhbox),
+                       gtk_box_new(GTK_ORIENTATION_VERTICAL, padding), TRUE, TRUE, padding);
+  }
 
   GtkWidget *hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
   gtk_box_pack_start(GTK_BOX(vbox), hbox, TRUE, TRUE, 0);
@@ -2097,14 +1579,16 @@ gboolean dt_gui_show_standalone_yes_no_dialog(const char *title, const char *mar
   if(no_text)
   {
     button = gtk_button_new_with_label(no_text);
-    g_signal_connect(G_OBJECT(button), "clicked", G_CALLBACK(_yes_no_button_handler_no), &result);
+    result.button_no = button;
+    g_signal_connect(G_OBJECT(button), "clicked", G_CALLBACK(_yes_no_button_handler), &result);
     gtk_box_pack_start(GTK_BOX(hbox), button, TRUE, TRUE, 0);
   }
 
   if(yes_text)
   {
     button = gtk_button_new_with_label(yes_text);
-    g_signal_connect(G_OBJECT(button), "clicked", G_CALLBACK(_yes_no_button_handler_yes), &result);
+    result.button_yes = button;
+    g_signal_connect(G_OBJECT(button), "clicked", G_CALLBACK(_yes_no_button_handler), &result);
     gtk_box_pack_start(GTK_BOX(hbox), button, TRUE, TRUE, 0);
   }
 
@@ -2112,6 +1596,89 @@ gboolean dt_gui_show_standalone_yes_no_dialog(const char *title, const char *mar
   gtk_main();
 
   return result.result == RESULT_YES;
+}
+
+char *dt_gui_show_standalone_string_dialog(const char *title, const char *markup, const char *placeholder,
+                                           const char *no_text, const char *yes_text)
+{
+  GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+#ifdef GDK_WINDOWING_QUARTZ
+  dt_osx_disallow_fullscreen(window);
+#endif
+
+  gtk_window_set_icon_name(GTK_WINDOW(window), "ansel");
+  gtk_window_set_title(GTK_WINDOW(window), title);
+  g_signal_connect(window, "destroy", G_CALLBACK(_gtk_main_quit_safe), NULL);
+
+  if(darktable.gui)
+  {
+    GtkWindow *win = GTK_WINDOW(dt_ui_main_window(darktable.gui->ui));
+    gtk_window_set_transient_for(GTK_WINDOW(window), win);
+    if(gtk_widget_get_visible(GTK_WIDGET(win)))
+    {
+      gtk_window_set_position(GTK_WINDOW(window), GTK_WIN_POS_CENTER_ON_PARENT);
+    }
+    else
+    {
+      gtk_window_set_position(GTK_WINDOW(window), GTK_WIN_POS_MOUSE);
+    }
+  }
+  else
+  {
+    gtk_window_set_position(GTK_WINDOW(window), GTK_WIN_POS_MOUSE);
+  }
+
+  GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
+  gtk_widget_set_margin_start(vbox, 10);
+  gtk_widget_set_margin_end(vbox, 10);
+  gtk_widget_set_margin_top(vbox, 7);
+  gtk_widget_set_margin_bottom(vbox, 5);
+  gtk_container_add(GTK_CONTAINER(window), vbox);
+
+  GtkWidget *label = gtk_label_new(NULL);
+  gtk_label_set_markup(GTK_LABEL(label), markup);
+  gtk_box_pack_start(GTK_BOX(vbox), label, TRUE, TRUE, 0);
+
+  GtkWidget *entry = gtk_entry_new();
+  dt_accels_disconnect_on_text_input(entry);
+
+  g_object_ref(entry);
+  if(placeholder)
+    gtk_entry_set_placeholder_text(GTK_ENTRY(entry), placeholder);
+  gtk_box_pack_start(GTK_BOX(vbox), entry, TRUE, TRUE, 0);
+
+  GtkWidget *hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
+  gtk_widget_set_margin_top(hbox, 10);
+  gtk_box_pack_start(GTK_BOX(vbox), hbox, TRUE, TRUE, 0);
+
+  result_t result = {.result = RESULT_NONE, .window = window, .entry = entry};
+
+  GtkWidget *button;
+
+  if(no_text)
+  {
+    button = gtk_button_new_with_label(no_text);
+    result.button_no = button;
+    g_signal_connect(G_OBJECT(button), "clicked", G_CALLBACK(_yes_no_button_handler), &result);
+    gtk_box_pack_start(GTK_BOX(hbox), button, TRUE, TRUE, 0);
+  }
+
+  if(yes_text)
+  {
+    button = gtk_button_new_with_label(yes_text);
+    result.button_yes = button;
+    g_signal_connect(G_OBJECT(button), "clicked", G_CALLBACK(_yes_no_button_handler), &result);
+    gtk_box_pack_start(GTK_BOX(hbox), button, TRUE, TRUE, 0);
+  }
+
+  gtk_widget_show_all(window);
+  gtk_main();
+
+  if(result.result == RESULT_YES)
+    return result.entry_text;
+
+  dt_free(result.entry_text);
+  return NULL;
 }
 
 // TODO: should that go to another place than gtk.c?
@@ -2124,21 +1691,46 @@ void dt_gui_add_help_link(GtkWidget *widget, const char *link)
 // load a CSS theme
 void dt_gui_load_theme(const char *theme)
 {
-  char path[PATH_MAX] = { 0 }, datadir[PATH_MAX] = { 0 }, configdir[PATH_MAX] = { 0 };
+  char theme_css[PATH_MAX] = { 0 };
+  g_snprintf(theme_css, sizeof(theme_css), "%s.css", theme);
+
+  if(!dt_conf_key_exists("use_system_font"))
+    dt_conf_set_bool("use_system_font", TRUE);
+
+  //set font size
+  if(dt_conf_get_bool("use_system_font"))
+    gtk_settings_reset_property(gtk_settings_get_default(), "gtk-font-name");
+  else
+  {
+    //font name can only use period as decimal separator
+    //but printf format strings use comma for some locales, so replace comma with period
+    gchar *font_size = g_strdup_printf(_("%.1f"), dt_conf_get_float("font_size"));
+    gchar *font_size_updated = dt_util_str_replace(font_size, ",", ".");
+    gchar *font_name = g_strdup_printf(_("Sans %s"), font_size_updated);
+    g_object_set(gtk_settings_get_default(), "gtk-font-name", font_name, NULL);
+    dt_free(font_size_updated);
+    dt_free(font_size);
+    dt_free(font_name);
+  }
+
+  gchar *path, *usercsspath;
+  char datadir[PATH_MAX] = { 0 }, configdir[PATH_MAX] = { 0 };
   dt_loc_get_datadir(datadir, sizeof(datadir));
   dt_loc_get_user_config_dir(configdir, sizeof(configdir));
 
-  // user dir them
-  g_snprintf(path, sizeof(path), "%s/themes/%s.css", configdir, theme);
+  // user dir theme
+  path = g_build_filename(configdir, "themes", theme_css, NULL);
   if(!g_file_test(path, G_FILE_TEST_EXISTS))
   {
     // dt dir theme
-    g_snprintf(path, sizeof(path), "%s/themes/%s.css", datadir, theme);
+    dt_free(path);
+    path = g_build_filename(datadir, "themes", theme_css, NULL);
     if(!g_file_test(path, G_FILE_TEST_EXISTS))
     {
       // fallback to default theme
-      g_snprintf(path, sizeof(path), "%s/themes/darktable.css", datadir);
-      dt_conf_set_string("ui_last/theme", "darktable");
+      dt_free(path);
+      path = g_build_filename(datadir, "themes", "ansel.css", NULL);
+      dt_conf_set_string("ui_last/theme", "ansel");
     }
     else
       dt_conf_set_string("ui_last/theme", theme);
@@ -2147,15 +1739,51 @@ void dt_gui_load_theme(const char *theme)
     dt_conf_set_string("ui_last/theme", theme);
 
   GError *error = NULL;
+
   GtkStyleProvider *themes_style_provider = GTK_STYLE_PROVIDER(gtk_css_provider_new());
   gtk_style_context_add_provider_for_screen
     (gdk_screen_get_default(), themes_style_provider, GTK_STYLE_PROVIDER_PRIORITY_USER + 1);
 
-  if(!gtk_css_provider_load_from_path(GTK_CSS_PROVIDER(themes_style_provider), path, &error))
+  usercsspath = g_build_filename(configdir, "user.css", NULL);
+
+  gchar *path_uri = g_filename_to_uri(path, NULL, &error);
+  if(IS_NULL_PTR(path_uri))
+    fprintf(stderr, "%s: could not convert path %s to URI. Error: %s\n", G_STRFUNC, path, error->message);
+
+  gchar *usercsspath_uri = g_filename_to_uri(usercsspath, NULL, &error);
+  if(IS_NULL_PTR(usercsspath_uri))
+    fprintf(stderr, "%s: could not convert path %s to URI. Error: %s\n", G_STRFUNC, usercsspath, error->message);
+
+  gchar *themecss = NULL;
+  if(dt_conf_get_bool("themes/usercss") && g_file_test(usercsspath, G_FILE_TEST_EXISTS))
   {
-    printf("%s: error parsing %s: %s\n", G_STRFUNC, path, error->message);
+    themecss = g_strjoin(NULL, "@import url('", path_uri,
+                                           "'); @import url('", usercsspath_uri, "');", NULL);
+  }
+  else
+  {
+    themecss = g_strjoin(NULL, "@import url('", path_uri, "');", NULL);
+  }
+
+  dt_free(path_uri);
+  dt_free(usercsspath_uri);
+  dt_free(path);
+  dt_free(usercsspath);
+
+  if(dt_conf_get_bool("ui/hide_tooltips"))
+  {
+    gchar *newcss = g_strjoin(NULL, themecss, " tooltip {opacity: 0; background: transparent;}", NULL);
+    dt_free(themecss);
+    themecss = newcss;
+  }
+
+  if(!gtk_css_provider_load_from_data(GTK_CSS_PROVIDER(themes_style_provider), themecss, -1, &error))
+  {
+    fprintf(stderr, "%s: error parsing combined CSS %s: %s\n", G_STRFUNC, themecss, error->message);
     g_clear_error(&error);
   }
+
+  dt_free(themecss);
 
   g_object_unref(themes_style_provider);
 
@@ -2176,11 +1804,14 @@ void dt_gui_load_theme(const char *theme)
     [DT_GUI_COLOR_DARKROOM_PREVIEW_BG] = { "darkroom_preview_bg_color", { .1, .1, .1, 1.0 } },
     [DT_GUI_COLOR_LIGHTTABLE_BG] = { "lighttable_bg_color", { .2, .2, .2, 1.0 } },
     [DT_GUI_COLOR_LIGHTTABLE_PREVIEW_BG] = { "lighttable_preview_bg_color", { .1, .1, .1, 1.0 } },
+    [DT_GUI_COLOR_LIGHTTABLE_FONT] = { "lighttable_bg_font_color", { .7, .7, .7, 1.0 } },
+    [DT_GUI_COLOR_PRINT_BG] = { "print_bg_color", { .2, .2, .2, 1.0 } },
     [DT_GUI_COLOR_BRUSH_CURSOR] = { "brush_cursor", { 1., 1., 1., 0.9 } },
     [DT_GUI_COLOR_BRUSH_TRACE] = { "brush_trace", { 0., 0., 0., 0.8 } },
+    [DT_GUI_COLOR_BUTTON_FG] = { "button_fg", { 0.7, 0.7, 0.7, 0.55 } },
     [DT_GUI_COLOR_THUMBNAIL_BG] = { "thumbnail_bg_color", { 0.4, 0.4, 0.4, 1.0 } },
-    [DT_GUI_COLOR_THUMBNAIL_SELECTED_BG] = { "thumbnail_selected_bg_color", { 0.6, 0.6, 0.6, 1.0 } },
-    [DT_GUI_COLOR_THUMBNAIL_HOVER_BG] = { "thumbnail_hover_bg_color", { 0.8, 0.8, 0.8, 1.0 } },
+    [DT_GUI_COLOR_THUMBNAIL_SELECTED_BG] = { "thumbnail_selected_bg_color", { 0.8, 0.8, 0.8, 1.0 } },
+    [DT_GUI_COLOR_THUMBNAIL_HOVER_BG] = { "thumbnail_hover_bg_color", { 0.65, 0.65, 0.65, 1.0 } },
     [DT_GUI_COLOR_THUMBNAIL_OUTLINE] = { "thumbnail_outline_color", { 0.2, 0.2, 0.2, 1.0 } },
     [DT_GUI_COLOR_THUMBNAIL_SELECTED_OUTLINE] = { "thumbnail_selected_outline_color", { 0.4, 0.4, 0.4, 1.0 } },
     [DT_GUI_COLOR_THUMBNAIL_HOVER_OUTLINE] = { "thumbnail_hover_outline_color", { 0.6, 0.6, 0.6, 1.0 } },
@@ -2190,8 +1821,15 @@ void dt_gui_load_theme(const char *theme)
     [DT_GUI_COLOR_THUMBNAIL_BORDER] = { "thumbnail_border_color", { 0.1, 0.1, 0.1, 1.0 } },
     [DT_GUI_COLOR_THUMBNAIL_SELECTED_BORDER] = { "thumbnail_selected_border_color", { 0.9, 0.9, 0.9, 1.0 } },
     [DT_GUI_COLOR_FILMSTRIP_BG] = { "filmstrip_bg_color", { 0.2, 0.2, 0.2, 1.0 } },
-    [DT_GUI_COLOR_PREVIEW_BORDER] = { "preview_border_color", { 0.1, 0.1, 0.1, 1.0 } },
     [DT_GUI_COLOR_PREVIEW_HOVER_BORDER] = { "preview_hover_border_color", { 0.9, 0.9, 0.9, 1.0 } },
+    [DT_GUI_COLOR_LOG_BG] = { "log_bg_color", { 0.1, 0.1, 0.1, 1.0 } },
+    [DT_GUI_COLOR_LOG_FG] = { "log_fg_color", { 0.6, 0.6, 0.6, 1.0 } },
+    [DT_GUI_COLOR_MAP_COUNT_SAME_LOC] = { "map_count_same_loc_color", { 1.0, 1.0, 1.0, 1.0 } },
+    [DT_GUI_COLOR_MAP_COUNT_DIFF_LOC] = { "map_count_diff_loc_color", { 1.0, 0.85, 0.0, 1.0 } },
+    [DT_GUI_COLOR_MAP_COUNT_BG] = { "map_count_bg_color", { 0.0, 0.0, 0.0, 1.0 } },
+    [DT_GUI_COLOR_MAP_LOC_SHAPE_HIGH] = { "map_count_circle_color_h", { 1.0, 1.0, 0.8, 1.0 } },
+    [DT_GUI_COLOR_MAP_LOC_SHAPE_LOW] = { "map_count_circle_color_l", { 0.0, 0.0, 0.0, 1.0 } },
+    [DT_GUI_COLOR_MAP_LOC_SHAPE_DEF] = { "map_count_circle_color_d", { 1.0, 0.0, 0.0, 1.0 } },
   };
 
   // starting from 1 as DT_GUI_COLOR_BG is not part of this table
@@ -2204,6 +1842,981 @@ void dt_gui_load_theme(const char *theme)
   }
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+GdkModifierType dt_key_modifier_state()
+{
+  guint state = 0;
+  GdkWindow *window = gtk_widget_get_window(dt_ui_main_window(darktable.gui->ui));
+  gdk_device_get_state(gdk_seat_get_pointer(gdk_display_get_default_seat(gdk_window_get_display(window))), window, NULL, &state);
+  return state;
+
+/* FIXME double check correct way of doing this (merge conflict with Input System NG 20210319)
+  GdkKeymap *keymap = gdk_keymap_get_for_display(gdk_display_get_default());
+  return gdk_keymap_get_modifier_state(keymap) & gdk_keymap_get_modifier_mask(keymap, GDK_MODIFIER_INTENT_DEFAULT_MOD_MASK);
+*/
+}
+
+static void _notebook_size_callback(GtkNotebook *notebook, GdkRectangle *allocation, gpointer *data)
+{
+  const int n = gtk_notebook_get_n_pages(notebook);
+  g_return_if_fail(n > 0);
+
+  GtkRequestedSize *sizes = g_malloc_n(n, sizeof(GtkRequestedSize));
+
+  for(int i = 0; i < n; i++)
+  {
+    sizes[i].data = gtk_notebook_get_tab_label(notebook, gtk_notebook_get_nth_page(notebook, i));
+    sizes[i].minimum_size = 0;
+    GtkRequisition natural_size;
+    gtk_widget_get_preferred_size(sizes[i].data, NULL, &natural_size);
+    sizes[i].natural_size = natural_size.width;
+  }
+
+  GtkAllocation first, last;
+  gtk_widget_get_allocation(sizes[0].data, &first);
+  gtk_widget_get_allocation(sizes[n - 1].data, &last);
+
+  const gint total_space = last.x + last.width - first.x; // ignore tab padding; CSS sets padding for label
+
+  if(total_space > 0)
+  {
+    gtk_distribute_natural_allocation(total_space, n, sizes);
+
+    for(int i = 0; i < n; i++)
+      gtk_widget_set_size_request(sizes[i].data, sizes[i].minimum_size, -1);
+
+    gtk_widget_size_allocate(GTK_WIDGET(notebook), allocation);
+
+    for(int i = 0; i < n; i++)
+      gtk_widget_set_size_request(sizes[i].data, -1, -1);
+  }
+
+  dt_free(sizes);
+}
+
+// GTK_STATE_FLAG_PRELIGHT does not seem to get set on the label on hover so
+// state-flags-changed cannot update darktable.control->element for shortcut mapping
+static gboolean _notebook_motion_notify_callback(GtkWidget *widget, GdkEventMotion *event, gpointer user_data)
+{
+  GtkAllocation notebook_alloc, label_alloc;
+  gtk_widget_get_allocation(widget, &notebook_alloc);
+
+  GtkNotebook *notebook = GTK_NOTEBOOK(widget);
+  const int n = gtk_notebook_get_n_pages(notebook);
+  for(int i = 0; i < n; i++)
+  {
+    gtk_widget_get_allocation(gtk_notebook_get_tab_label(notebook, gtk_notebook_get_nth_page(notebook, i)), &label_alloc);
+  }
+
+  return FALSE;
+}
+
+GtkNotebook *dt_ui_notebook_new()
+{
+  return GTK_NOTEBOOK(gtk_notebook_new());
+}
+
+GtkWidget *dt_ui_notebook_page(GtkNotebook *notebook, const char *text, const char *tooltip)
+{
+  gchar *text_cpy = g_strdup(_(text));
+  dt_capitalize_label(text_cpy);
+  GtkWidget *label = gtk_label_new(text_cpy);
+  dt_free(text_cpy);
+  GtkWidget *page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  if(strlen(text) > 2)
+    gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
+  gtk_widget_set_tooltip_text(label, tooltip ? tooltip : _(text));
+  gtk_widget_set_has_tooltip(GTK_WIDGET(notebook), FALSE);
+
+  gint page_num = gtk_notebook_append_page(notebook, page, label);
+  gtk_container_child_set(GTK_CONTAINER(notebook), page, "tab-expand", TRUE, "tab-fill", TRUE, NULL);
+  if(page_num == 1 &&
+     !g_signal_handler_find(G_OBJECT(notebook), G_SIGNAL_MATCH_FUNC, 0, 0, NULL, _notebook_size_callback, NULL))
+  {
+    g_signal_connect(G_OBJECT(notebook), "size-allocate", G_CALLBACK(_notebook_size_callback), NULL);
+    g_signal_connect(G_OBJECT(notebook), "motion-notify-event", G_CALLBACK(_notebook_motion_notify_callback), NULL);
+  }
+
+  return page;
+}
+
+static gint _get_container_row_heigth(GtkWidget *w)
+{
+  gint height = DT_PIXEL_APPLY_DPI(10);
+
+  if(GTK_IS_TREE_VIEW(w))
+  {
+    gint row_height = 0;
+
+    const gint num_columns = gtk_tree_view_get_n_columns(GTK_TREE_VIEW(w));
+    for(int c = 0; c < num_columns; c++)
+    {
+      gint cell_height = 0;
+      gtk_tree_view_column_cell_get_size(gtk_tree_view_get_column(GTK_TREE_VIEW(w), c),
+                                        NULL, NULL, NULL, NULL, &cell_height);
+      if(cell_height > row_height) row_height = cell_height;
+    }
+    GValue separation = { G_TYPE_INT };
+    gtk_widget_style_get_property(w, "vertical-separator", &separation);
+
+    if(row_height > 0) height = row_height + g_value_get_int(&separation);
+  }
+  else if(GTK_IS_TEXT_VIEW(w))
+  {
+    PangoLayout *layout = gtk_widget_create_pango_layout(w, "X");
+    pango_layout_get_pixel_size(layout, NULL, &height);
+    g_object_unref(layout);
+  }
+  else
+  {
+    GtkWidget *child = dt_gui_container_first_child(GTK_CONTAINER(w));
+    if(child)
+    {
+      height = gtk_widget_get_allocated_height(child);
+    }
+  }
+
+  return height;
+}
+
+static gboolean _scroll_wrap_resize(GtkWidget *w, void *cr, const char *config_str)
+{
+  GtkWidget *sw = gtk_widget_get_parent(w);
+  if(GTK_IS_VIEWPORT(sw)) sw = gtk_widget_get_parent(sw);
+
+  const gint increment = _get_container_row_heigth(w);
+
+  gint height = dt_conf_get_int(config_str);
+
+  // Max height is 75% of window height
+  GtkWidget *container = dt_ui_main_window(darktable.gui->ui);
+  const gint max_height = (container) ? gtk_widget_get_allocated_height(container) * 3 / 4 : DT_PIXEL_APPLY_DPI(1000);
+
+  height = (height < 1) ? 1 : (height > max_height) ? max_height : height;
+
+  dt_conf_set_int(config_str, height);
+
+  gint content_height;
+  gtk_widget_get_preferred_height(w, NULL, &content_height);
+
+  const gint min_height = - gtk_scrolled_window_get_min_content_height(GTK_SCROLLED_WINDOW(sw));
+
+  if(content_height < min_height) content_height = min_height;
+
+  if(height > content_height) height = content_height;
+
+  height += increment - 1;
+  height -= height % increment;
+
+  GtkBorder padding;
+  gtk_style_context_get_padding(gtk_widget_get_style_context(sw),
+                                gtk_widget_get_state_flags(sw),
+                                &padding);
+
+  gint old_height = 0;
+  gtk_widget_get_size_request(sw, NULL, &old_height);
+  const gint new_height = height + padding.top + padding.bottom + (GTK_IS_TEXT_VIEW(w) ? 2 : 0);
+  if(new_height != old_height)
+  {
+    gtk_widget_set_size_request(sw, -1, new_height);
+
+    GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(sw));
+    gint value = gtk_adjustment_get_value(adj);
+    value -= value % increment;
+    gtk_adjustment_set_value(adj, value);
+  }
+  return FALSE;
+}
+
+static gboolean _scroll_wrap_scroll(GtkScrolledWindow *sw, GdkEventScroll *event, const char *config_str)
+{
+  GtkWidget *w = gtk_bin_get_child(GTK_BIN(sw));
+  if(GTK_IS_VIEWPORT(w)) w = gtk_bin_get_child(GTK_BIN(w));
+
+  const gint increment = _get_container_row_heigth(w);
+
+  int delta_y = 0;
+
+  dt_gui_get_scroll_unit_deltas(event, NULL, &delta_y);
+
+  if(dt_modifier_is(event->state, GDK_CONTROL_MASK))
+  {
+    const gint new_size = dt_conf_get_int(config_str) + increment*delta_y;
+
+    dt_toast_log("%d", 1 + new_size / increment);
+
+    dt_conf_set_int(config_str, new_size);
+
+    _scroll_wrap_resize(w, NULL, config_str);
+
+    return TRUE;
+  }
+
+  return FALSE;
+}
+
+GtkWidget *dt_ui_scroll_wrap(GtkWidget *w, gint min_size, char *config_str)
+{
+  GtkWidget *sw = gtk_scrolled_window_new(NULL, NULL);
+  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sw), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+  gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(sw), - DT_PIXEL_APPLY_DPI(min_size));
+  g_signal_connect(G_OBJECT(sw), "scroll-event", G_CALLBACK(_scroll_wrap_scroll), config_str);
+  g_signal_connect(G_OBJECT(w), "draw", G_CALLBACK(_scroll_wrap_resize), config_str);
+  gtk_container_add(GTK_CONTAINER(sw), w);
+
+  return GTK_WIDGET(sw);
+}
+
+static const char *const DT_GUI_WIDGET_AUTO_HEIGHT_KEY = "dt-gui-widget-auto-height";
+
+// find the scrolled window parent of a treeview, if any
+static GtkWidget *_search_parent_scrolled_window(GtkWidget *w)
+{
+  if(!GTK_IS_WIDGET(w)) return NULL;
+  
+  GtkWidget *parent = w;
+  while(parent)
+  {
+    if(GTK_IS_SCROLLED_WINDOW(parent)) break;
+    parent = gtk_widget_get_parent(parent);
+  }
+
+  return GTK_IS_SCROLLED_WINDOW(parent) ? parent : NULL;
+}
+
+static void _widget_auto_ensure_scrolled_window(GtkWidget *w)
+{
+  GtkWidget *scrolled_window = _search_parent_scrolled_window(w);
+  if(GTK_IS_SCROLLED_WINDOW(scrolled_window))
+  {
+    // The parent is already a scrolled window, just make sure it has the right policy
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled_window), GTK_POLICY_NEVER,
+                                   GTK_POLICY_AUTOMATIC);
+    return;
+  }
+  GtkWidget *parent = gtk_widget_get_parent(w);
+  if(!GTK_IS_BOX(parent)) return;
+  gboolean expand = TRUE;
+  gboolean fill = TRUE;
+  guint padding = 0;
+  GtkPackType pack_type = GTK_PACK_START;
+  gtk_box_query_child_packing(GTK_BOX(parent), w, &expand, &fill, &padding, &pack_type);
+
+  GList *children = gtk_container_get_children(GTK_CONTAINER(parent));
+  const gint position = g_list_index(children, w);
+  g_list_free(children);
+  children = NULL;
+
+  GtkWidget *sw = gtk_scrolled_window_new(NULL, NULL);
+  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sw), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+
+  g_object_ref(w);
+  gtk_container_remove(GTK_CONTAINER(parent), w);
+  gtk_container_add(GTK_CONTAINER(sw), w);
+  g_object_unref(w);
+
+  if(pack_type == GTK_PACK_END)
+    gtk_box_pack_end(GTK_BOX(parent), sw, expand, fill, padding);
+  else
+    gtk_box_pack_start(GTK_BOX(parent), sw, expand, fill, padding);
+
+  if(position >= 0) gtk_box_reorder_child(GTK_BOX(parent), sw, position);
+}
+
+// Counts only visible items (those whose parents are expanded)
+static int _treeview_count_visible_rows(GtkTreeView *treeview, GtkTreeModel *model, GtkTreeIter *parent)
+{
+  if(!GTK_IS_TREE_MODEL(model)) return 0;
+
+  GtkTreeIter iter;
+  gboolean valid = parent ? gtk_tree_model_iter_children(model, &iter, parent)
+                          : gtk_tree_model_get_iter_first(model, &iter);
+  int count = 0;
+
+  while(valid)
+  {
+    count++;
+    
+    // If this item is expanded, recursively count its visible children
+    if(gtk_tree_model_iter_has_child(model, &iter))
+    {
+      GtkTreePath *path = gtk_tree_model_get_path(model, &iter);
+      if(path)
+      {
+        if(gtk_tree_view_row_expanded(treeview, path))
+        {
+          count += _treeview_count_visible_rows(treeview, model, &iter);
+        }
+        gtk_tree_path_free(path);
+      }
+    }
+    
+    valid = gtk_tree_model_iter_next(model, &iter);
+  }
+
+  return count;
+}
+
+static int _textview_count_visible_rows(GtkWidget *textview)
+{
+  if(!GTK_IS_TEXT_VIEW(textview)) return 0;
+
+  GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(textview));
+  if(!GTK_IS_TEXT_BUFFER(buffer)) return 0;
+
+  // For text views, use the number of logical lines in the buffer.
+  return MAX(0, gtk_text_buffer_get_line_count(buffer));
+}
+
+static void dt_gui_widget_update_list_height(GtkWidget *widget, int rows, int min_rows, int max_rows)
+{
+  // The parent have to be a scrolled window
+  GtkWidget *scrolled_window = _search_parent_scrolled_window(widget);
+  if(!GTK_IS_SCROLLED_WINDOW(scrolled_window)) return;
+
+  const int safe_rows = MAX(0, rows);
+  const int safe_min_rows = MAX(1, min_rows);
+  const int safe_max_rows = MAX(safe_min_rows, max_rows);
+  const int requested_rows = CLAMP(safe_rows, safe_min_rows, safe_max_rows);
+
+  // Calculate row height based on actual cell sizes or line size
+  float row_height = darktable.bauhaus->line_height;
+  if(GTK_IS_TREE_VIEW(widget))
+  {
+    gint cell_height = 0;
+    const gint num_columns = gtk_tree_view_get_n_columns(GTK_TREE_VIEW(widget));
+    for(int c = 0; c < num_columns; c++)
+    {
+      gint h = 0;
+      gtk_tree_view_column_cell_get_size(gtk_tree_view_get_column(GTK_TREE_VIEW(widget), c),
+                                        NULL, NULL, NULL, NULL, &h);
+      if(h > cell_height) cell_height = h;
+    }
+    GValue separation = { G_TYPE_INT };
+    gtk_widget_style_get_property(widget, "vertical-separator", &separation);
+    
+    if(cell_height > 0) row_height = cell_height + g_value_get_int(&separation);
+  }
+
+  GtkBorder padding;
+  gtk_style_context_get_padding(gtk_widget_get_style_context(widget),
+                                gtk_widget_get_state_flags(widget), &padding);
+  const int padding_top = MAX(DT_PIXEL_APPLY_DPI(2), padding.top);
+  const int padding_bottom = MAX(DT_PIXEL_APPLY_DPI(2), padding.bottom);
+  const gint height = requested_rows * row_height + padding_top + padding_bottom + DT_PIXEL_APPLY_DPI(1);
+
+  gtk_widget_set_size_request(scrolled_window, -1, height);
+}
+
+static void _widget_auto_disconnect_model(dt_gui_widget_auto_height_t *state, GtkWidget *treeview)
+{
+  if(IS_NULL_PTR(state)) return;
+
+  GtkTreeModel *model = state->model;
+  if(model)
+  {
+    if(state->model_row_inserted)   g_signal_handler_disconnect(model, state->model_row_inserted);
+    if(state->model_row_deleted)    g_signal_handler_disconnect(model, state->model_row_deleted);
+    if(state->model_row_changed)    g_signal_handler_disconnect(model, state->model_row_changed);
+    if(state->model_rows_reordered) g_signal_handler_disconnect(model, state->model_rows_reordered);
+    g_object_remove_weak_pointer(G_OBJECT(model), (gpointer *)&state->model);
+  }
+
+  if(GTK_IS_TREE_VIEW(treeview))
+  {
+    if(state->model_row_expanded)   g_signal_handler_disconnect(treeview, state->model_row_expanded);
+    if(state->model_row_collapsed)  g_signal_handler_disconnect(treeview, state->model_row_collapsed);
+  }
+
+  state->model = NULL;
+  state->model_row_inserted = 0;
+  state->model_row_deleted = 0;
+  state->model_row_changed = 0;
+  state->model_rows_reordered = 0;
+  state->model_row_expanded = 0;
+  state->model_row_collapsed = 0;
+}
+
+static void _widget_auto_disconnect_buffer(dt_gui_widget_auto_height_t *state)
+{
+  if(IS_NULL_PTR(state)) return;
+
+  GtkTextBuffer *buffer = state->buffer;
+  if(buffer)
+  {
+    if(state->buffer_changed) g_signal_handler_disconnect(buffer, state->buffer_changed);
+    g_object_remove_weak_pointer(G_OBJECT(buffer), (gpointer *)&state->buffer);
+  }
+
+  state->buffer = NULL;
+  state->buffer_changed = 0;
+}
+
+static void _widget_auto_update(GtkWidget *widget)
+{
+  const dt_gui_widget_auto_height_t *state = g_object_get_data(G_OBJECT(widget), DT_GUI_WIDGET_AUTO_HEIGHT_KEY);
+  if(IS_NULL_PTR(state)) return;
+
+  int rows = 0;
+  if(GTK_IS_TREE_VIEW(widget))
+  {
+    GtkTreeModel *model = gtk_tree_view_get_model(GTK_TREE_VIEW(widget));
+    rows = _treeview_count_visible_rows(GTK_TREE_VIEW(widget), model, NULL);
+  }
+  else if(GTK_IS_TEXT_VIEW(widget))
+    rows = _textview_count_visible_rows(widget);
+    
+  dt_gui_widget_update_list_height(widget, rows, state->min_rows, state->max_rows);
+}
+
+static void _widget_auto_model_row_inserted(GtkTreeModel *model, GtkTreePath *path, GtkTreeIter *iter,
+                                              gpointer user_data)
+{
+  (void)model;
+  (void)path;
+  (void)iter;
+  _widget_auto_update(GTK_WIDGET(user_data));
+}
+
+static void _widget_auto_model_row_deleted(GtkTreeModel *model, GtkTreePath *path, gpointer user_data)
+{
+  (void)model;
+  (void)path;
+  _widget_auto_update(GTK_WIDGET(user_data));
+}
+
+static void _widget_auto_model_row_changed(GtkTreeModel *model, GtkTreePath *path, GtkTreeIter *iter,
+                                             gpointer user_data)
+{
+  (void)model;
+  (void)path;
+  (void)iter;
+  _widget_auto_update(GTK_WIDGET(user_data));
+}
+
+static void _widget_auto_model_rows_reordered(GtkTreeModel *model, GtkTreePath *path, GtkTreeIter *iter,
+                                                gint *new_order, gpointer user_data)
+{
+  (void)model;
+  (void)path;
+  (void)iter;
+  (void)new_order;
+  _widget_auto_update(GTK_WIDGET(user_data));
+}
+
+static void _widget_auto_model_row_expanded(GtkTreeView *tree_view, GtkTreeIter *expanded_iter, GtkTreePath *path,
+                                              gpointer user_data)
+{
+  (void)tree_view;
+  (void)expanded_iter;
+  (void)path;
+  _widget_auto_update(GTK_WIDGET(user_data));
+}
+
+static void _widget_auto_model_row_collapsed(GtkTreeView *tree_view, GtkTreeIter *collapsed_iter, GtkTreePath *path,
+                                               gpointer user_data)
+{
+  (void)tree_view;
+  (void)collapsed_iter;
+  (void)path;
+
+  // Recalculate tree view height after loading the data
+  _widget_auto_update(GTK_WIDGET(user_data));
+}
+
+static void _widget_auto_text_buffer_changed(GtkTextBuffer *buffer, gpointer user_data)
+{
+  (void)buffer;
+  _widget_auto_update(GTK_WIDGET(user_data));
+}
+
+static void _widget_auto_connect_model(GtkWidget *treeview)
+{
+  if(!GTK_IS_TREE_VIEW(treeview)) return;
+
+  dt_gui_widget_auto_height_t *state = g_object_get_data(G_OBJECT(treeview), DT_GUI_WIDGET_AUTO_HEIGHT_KEY);
+  if(IS_NULL_PTR(state)) return;
+
+  GtkTreeModel *model = gtk_tree_view_get_model(GTK_TREE_VIEW(treeview));
+  if(model == state->model) return;
+
+  _widget_auto_disconnect_model(state, treeview);
+  if(!GTK_IS_TREE_MODEL(model)) return;
+
+  state->model = model;
+  g_object_add_weak_pointer(G_OBJECT(model), (gpointer *)&state->model);
+  state->model_row_inserted =   g_signal_connect(model, "row-inserted",
+                                              G_CALLBACK(_widget_auto_model_row_inserted), treeview);
+  state->model_row_deleted =    g_signal_connect(model, "row-deleted",
+                                              G_CALLBACK(_widget_auto_model_row_deleted), treeview);
+  state->model_row_changed =    g_signal_connect(model, "row-changed",
+                                              G_CALLBACK(_widget_auto_model_row_changed), treeview);
+  state->model_rows_reordered = g_signal_connect(model, "rows-reordered",
+                                              G_CALLBACK(_widget_auto_model_rows_reordered), treeview);
+  state->model_row_expanded =   g_signal_connect(treeview, "row-expanded",
+                                              G_CALLBACK(_widget_auto_model_row_expanded), treeview);
+  state->model_row_collapsed =  g_signal_connect(treeview, "row-collapsed",
+                                              G_CALLBACK(_widget_auto_model_row_collapsed), treeview);
+}
+
+static void _widget_auto_connect_buffer(GtkWidget *textview)
+{
+  if(!GTK_IS_TEXT_VIEW(textview)) return;
+
+  dt_gui_widget_auto_height_t *state = g_object_get_data(G_OBJECT(textview), DT_GUI_WIDGET_AUTO_HEIGHT_KEY);
+  if(IS_NULL_PTR(state)) return;
+
+  GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(textview));
+  if(buffer == state->buffer) return;
+
+  _widget_auto_disconnect_buffer(state);
+  if(!GTK_IS_TEXT_BUFFER(buffer)) return;
+
+  state->buffer = buffer;
+  g_object_add_weak_pointer(G_OBJECT(buffer), (gpointer *)&state->buffer);
+  state->buffer_changed = g_signal_connect(buffer, "changed",
+                                           G_CALLBACK(_widget_auto_text_buffer_changed), textview);
+}
+
+static void _widget_auto_on_model_changed(GObject *treeview, GParamSpec *pspec, gpointer user_data)
+{
+  (void)pspec;
+  (void)user_data;
+  _widget_auto_connect_model(GTK_WIDGET(treeview));
+  _widget_auto_update(GTK_WIDGET(treeview));
+}
+
+static void _widget_auto_on_buffer_changed(GObject *textview, GParamSpec *pspec, gpointer user_data)
+{
+  (void)pspec;
+  (void)user_data;
+  _widget_auto_connect_buffer(GTK_WIDGET(textview));
+  _widget_auto_update(GTK_WIDGET(textview));
+}
+
+static void _widget_auto_height_free(gpointer data)
+{
+  dt_gui_widget_auto_height_t *state = (dt_gui_widget_auto_height_t *)data;
+  if(IS_NULL_PTR(state)) return;
+  _widget_auto_disconnect_model(state, NULL);
+  _widget_auto_disconnect_buffer(state);
+  dt_free(state);
+}
+
+void dt_gui_widget_init_auto_height(GtkWidget *w, const int min_rows, const int max_rows)
+{
+  if(!GTK_IS_TREE_VIEW(w) && !GTK_IS_TEXT_VIEW(w)) return;
+
+  _widget_auto_ensure_scrolled_window(w);
+
+  dt_gui_widget_auto_height_t *state = g_object_get_data(G_OBJECT(w), DT_GUI_WIDGET_AUTO_HEIGHT_KEY);
+  if(IS_NULL_PTR(state))
+  {
+    state = calloc(1, sizeof(*state));
+    g_object_set_data_full(G_OBJECT(w), DT_GUI_WIDGET_AUTO_HEIGHT_KEY, state,
+                           _widget_auto_height_free);
+
+    if(GTK_IS_TREE_VIEW(w))
+    {
+      // Watch for model changes to reconnect tree model signals automatically.
+      g_signal_connect(w, "notify::model", G_CALLBACK(_widget_auto_on_model_changed), NULL);
+    }
+    else if(GTK_IS_TEXT_VIEW(w))
+    {
+      // Watch for buffer replacement to reconnect text buffer signals automatically.
+      g_signal_connect(w, "notify::buffer", G_CALLBACK(_widget_auto_on_buffer_changed), NULL);
+    }
+  }
+  
+  state->min_rows = MAX(1, min_rows);
+  state->max_rows = MAX(state->min_rows, max_rows);
+
+  _widget_auto_connect_model(w);
+  _widget_auto_connect_buffer(w);
+  _widget_auto_update(w);
+}
+
+gboolean dt_gui_container_has_children(GtkContainer *container)
+{
+  g_return_val_if_fail(GTK_IS_CONTAINER(container), FALSE);
+  GList *children = gtk_container_get_children(container);
+  gboolean has_children = !IS_NULL_PTR(children);
+  g_list_free(children);
+  children = NULL;
+  return has_children;
+}
+
+int dt_gui_container_num_children(GtkContainer *container)
+{
+  g_return_val_if_fail(GTK_IS_CONTAINER(container), FALSE);
+  GList *children = gtk_container_get_children(container);
+  int num_children = g_list_length(children);
+  g_list_free(children);
+  children = NULL;
+  return num_children;
+}
+
+GtkWidget *dt_gui_container_first_child(GtkContainer *container)
+{
+  g_return_val_if_fail(GTK_IS_CONTAINER(container), NULL);
+  GList *children = gtk_container_get_children(container);
+  GtkWidget *child = children ? (GtkWidget*)children->data : NULL;
+  g_list_free(children);
+  children = NULL;
+  return child;
+}
+
+GtkWidget *dt_gui_container_nth_child(GtkContainer *container, int which)
+{
+  g_return_val_if_fail(GTK_IS_CONTAINER(container), NULL);
+  GList *children = gtk_container_get_children(container);
+  GtkWidget *child = (GtkWidget*)g_list_nth_data(children, which);
+  g_list_free(children);
+  children = NULL;
+  return child;
+}
+
+static void _remove_child(GtkWidget *widget, gpointer data)
+{
+  gtk_container_remove((GtkContainer*)data, widget);
+}
+
+void dt_gui_container_remove_children(GtkContainer *container)
+{
+  g_return_if_fail(GTK_IS_CONTAINER(container));
+  gtk_container_foreach(container, _remove_child, container);
+}
+
+static void _delete_child(GtkWidget *widget, gpointer data)
+{
+  (void)data;  // avoid unreferenced-parameter warning
+  gtk_widget_destroy(widget);
+}
+
+void dt_gui_container_destroy_children(GtkContainer *container)
+{
+  g_return_if_fail(GTK_IS_CONTAINER(container));
+  gtk_container_foreach(container, _delete_child, NULL);
+}
+
+GtkWidget *dt_gui_get_popup_relative_widget(GtkWidget *widget, GdkRectangle *rect)
+{
+  if(IS_NULL_PTR(widget)) return NULL;
+
+  GtkWidget *relative = widget;
+
+  // Wayland only accepts the top-most enclosing popup as transient parent.
+  for(GtkWidget *parent = gtk_widget_get_parent(widget); parent; parent = gtk_widget_get_parent(parent))
+    if(GTK_IS_POPOVER(parent)) relative = parent;
+
+  if(rect)
+  {
+    rect->x = 0;
+    rect->y = 0;
+    rect->width = MAX(gtk_widget_get_allocated_width(widget), 1);
+    rect->height = MAX(gtk_widget_get_allocated_height(widget), 1);
+
+    if(relative != widget
+       && !gtk_widget_translate_coordinates(widget, relative, 0, 0, &rect->x, &rect->y))
+    {
+      rect->x = 0;
+      rect->y = 0;
+    }
+  }
+
+  return relative;
+}
+
+void dt_gui_menu_popup(GtkMenu *menu, GtkWidget *button, GdkGravity widget_anchor, GdkGravity menu_anchor)
+{
+  gtk_widget_show_all(GTK_WIDGET(menu));
+
+  GdkEvent *event = gtk_get_current_event();
+  if(button)
+  {
+    GdkRectangle rect = { 0 };
+    GtkWidget *relative = dt_gui_get_popup_relative_widget(button, &rect);
+
+    if(relative && relative != button && gtk_widget_get_window(relative))
+      gtk_menu_popup_at_rect(menu, gtk_widget_get_window(relative), &rect, widget_anchor, menu_anchor, event);
+    else
+      gtk_menu_popup_at_widget(menu, button, widget_anchor, menu_anchor, event);
+  }
+  else
+  {
+    if(IS_NULL_PTR(event))
+    {
+      event = gdk_event_new(GDK_BUTTON_PRESS);
+      event->button.device = gdk_seat_get_pointer(gdk_display_get_default_seat(gdk_display_get_default()));
+      event->button.window = gtk_widget_get_window(GTK_WIDGET(darktable.gui->ui->main_window));
+      g_object_ref(event->button.window);
+    }
+
+    gtk_menu_popup_at_pointer(menu, event);
+  }
+  gdk_event_free(event);
+}
+
+static void _popover_set_relative_to_topmost_parent(GtkPopover *popover, GtkWidget *button)
+{
+  GdkRectangle rect = { 0 };
+  GtkWidget *relative = dt_gui_get_popup_relative_widget(button, &rect);
+  gtk_popover_set_relative_to(popover, relative ? relative : button);
+  gtk_popover_set_pointing_to(popover, &rect);
+}
+
+// draw rounded rectangle
+void dt_gui_draw_rounded_rectangle(cairo_t *cr, float width, float height, float x, float y)
+{
+  const float radius = height / 5.0f;
+  const float degrees = M_PI / 180.0;
+  cairo_new_sub_path(cr);
+  cairo_arc(cr, x + width - radius, y + radius, radius, -90 * degrees, 0 * degrees);
+  cairo_arc(cr, x + width - radius, y + height - radius, radius, 0 * degrees, 90 * degrees);
+  cairo_arc(cr, x + radius, y + height - radius, radius, 90 * degrees, 180 * degrees);
+  cairo_arc(cr, x + radius, y + radius, radius, 180 * degrees, 270 * degrees);
+  cairo_close_path(cr);
+  cairo_fill(cr);
+}
+
+gboolean dt_gui_search_start(GtkWidget *widget, GdkEventKey *event, GtkSearchEntry *entry)
+{
+  if(gtk_search_entry_handle_event(entry, (GdkEvent *)event))
+  {
+    gtk_entry_grab_focus_without_selecting(GTK_ENTRY(entry));
+    return TRUE;
+  }
+
+  return FALSE;
+}
+
+void dt_gui_search_stop(GtkSearchEntry *entry, GtkWidget *widget)
+{
+  gtk_widget_grab_focus(widget);
+
+  gtk_entry_set_text(GTK_ENTRY(entry), "");
+
+  if(GTK_IS_TREE_VIEW(widget))
+  {
+    GtkTreePath *path = NULL;
+    gtk_tree_view_get_cursor(GTK_TREE_VIEW(widget), &path, NULL);
+    gtk_tree_selection_select_path(gtk_tree_view_get_selection(GTK_TREE_VIEW(widget)), path);
+    gtk_tree_path_free(path);
+  }
+}
+
+static void _collapsible_set_states(dt_gui_collapsible_section_t *cs, gboolean active)
+{
+  if(active)
+  {
+    // We don't apply the GTK_STATE_SELECTED flag to the container here because it would
+    // be inherited by all children, which would mess up the state of checkboxes and togglebuttons.
+    dt_gui_add_class(GTK_WIDGET(cs->expander), "active");
+  }
+  else
+  {
+    gtk_widget_set_state_flags(GTK_WIDGET(cs->expander), GTK_STATE_FLAG_NORMAL, TRUE);
+    dt_gui_remove_class(GTK_WIDGET(cs->expander), "active");
+  }
+}
+
+static void _coeffs_button_changed(GtkDarktableToggleButton *widget, gpointer user_data)
+{
+  dt_gui_collapsible_section_t *cs = (dt_gui_collapsible_section_t *)user_data;
+
+  const gboolean active = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(cs->toggle));
+  dtgtk_expander_set_expanded(DTGTK_EXPANDER(cs->expander), active);
+  dtgtk_togglebutton_set_paint(DTGTK_TOGGLEBUTTON(cs->toggle), dtgtk_cairo_paint_solid_arrow,
+                               (active ? CPF_DIRECTION_DOWN : CPF_DIRECTION_LEFT), NULL);
+  dt_conf_set_bool(cs->confname, active);
+  _collapsible_set_states(cs, active);
+}
+
+static void _coeffs_expander_click(GtkWidget *widget, GdkEventButton *e, gpointer user_data)
+{
+  if(e->type == GDK_2BUTTON_PRESS || e->type == GDK_3BUTTON_PRESS) return;
+
+  dt_gui_collapsible_section_t *cs = (dt_gui_collapsible_section_t *)user_data;
+
+  const gboolean active = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(cs->toggle));
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(cs->toggle), !active);
+  _collapsible_set_states(cs, !active);
+}
+
+void dt_gui_update_collapsible_section(dt_gui_collapsible_section_t *cs)
+{
+  const gboolean active = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(cs->toggle));
+  dtgtk_togglebutton_set_paint(DTGTK_TOGGLEBUTTON(cs->toggle), dtgtk_cairo_paint_solid_arrow,
+                               (active ? CPF_DIRECTION_DOWN : CPF_DIRECTION_LEFT), NULL);
+  dtgtk_expander_set_expanded(DTGTK_EXPANDER(cs->expander), active);
+
+  if(active)
+    gtk_widget_show(GTK_WIDGET(cs->container));
+  else
+    gtk_widget_hide(GTK_WIDGET(cs->container));
+
+  _collapsible_set_states(cs, active);
+}
+
+void dt_gui_hide_collapsible_section(dt_gui_collapsible_section_t *cs)
+{
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(cs->toggle), FALSE);
+  gtk_widget_hide(GTK_WIDGET(cs->container));
+  _collapsible_set_states(cs, FALSE);
+}
+
+void dt_gui_new_collapsible_section(dt_gui_collapsible_section_t *cs,
+                                    const char *confname, const char *label,
+                                    GtkBox *parent, GtkPackType pack)
+{
+  const gboolean expanded = dt_conf_get_bool(confname);
+
+  cs->confname = g_strdup(confname);
+  cs->parent = parent;
+
+  // collapsible section header
+  GtkWidget *destdisp_head = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, DT_BAUHAUS_SPACE);
+  GtkWidget *header_evb = gtk_event_box_new();
+  cs->label = dt_ui_section_label_new(label);
+  dt_gui_add_class(destdisp_head, "dt_section_expander");
+  gtk_container_add(GTK_CONTAINER(header_evb), cs->label);
+
+  cs->toggle = dtgtk_togglebutton_new(dtgtk_cairo_paint_solid_arrow,
+                                      (expanded ? CPF_DIRECTION_DOWN : CPF_DIRECTION_LEFT), NULL);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(cs->toggle), expanded);
+  dt_gui_add_class(cs->toggle, "dt_ignore_fg_state");
+
+  cs->container = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, DT_BAUHAUS_SPACE));
+  gtk_widget_set_name(GTK_WIDGET(cs->container), "collapsible");
+  gtk_box_pack_start(GTK_BOX(destdisp_head), header_evb, TRUE, TRUE, 0);
+  gtk_box_pack_start(GTK_BOX(destdisp_head), cs->toggle, FALSE, FALSE, 0);
+
+  cs->expander = dtgtk_expander_new(destdisp_head, GTK_WIDGET(cs->container));
+  // Pack at the requested side so callers control ordering at insertion time.
+  if(pack == GTK_PACK_START)
+    gtk_box_pack_start(GTK_BOX(cs->parent), cs->expander, FALSE, FALSE, 0);
+  else
+    gtk_box_pack_end(GTK_BOX(cs->parent), cs->expander, FALSE, FALSE, 0);
+  dtgtk_expander_set_expanded(DTGTK_EXPANDER(cs->expander), expanded);
+  gtk_widget_set_name(cs->expander, "collapse-block");
+
+  g_signal_connect(G_OBJECT(cs->toggle), "toggled",
+                   G_CALLBACK(_coeffs_button_changed),  (gpointer)cs);
+
+  g_signal_connect(G_OBJECT(header_evb), "button-release-event",
+                   G_CALLBACK(_coeffs_expander_click),
+                   (gpointer)cs);
+}
+
+void dt_capitalize_label(gchar *text)
+{
+  if(text)
+  {
+    const char *underscore = "_";
+
+    // Deal with strings beginning with Mnemonics
+    if(text[0] == underscore[0])
+      text[1] = g_unichar_toupper(text[1]);
+    else
+      text[0] = g_unichar_toupper(text[0]);
+  }
+}
+
+GtkBox * attach_popover(GtkWidget *widget, const char *icon, GtkWidget *content)
+{
+  // Create the wrapping box and add the original widget to it
+  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+  gtk_box_pack_start(GTK_BOX(box), widget, FALSE, FALSE, 0);
+
+  // Create the info icon button that will trigger the popover
+  GtkWidget *button = gtk_menu_button_new();
+  GtkWidget *image = gtk_image_new_from_icon_name(icon, GTK_ICON_SIZE_BUTTON);
+  gtk_button_set_image(GTK_BUTTON(button), image);
+  gtk_widget_set_hexpand(button, FALSE);
+  gtk_widget_set_vexpand(button, FALSE);
+  gtk_widget_set_size_request(button, DT_PIXEL_APPLY_DPI(16), DT_PIXEL_APPLY_DPI(16));
+  gtk_box_pack_start(GTK_BOX(box), button, FALSE, FALSE, 0);
+
+  // Create the content of the popover
+  GtkWidget *popover_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  gtk_box_pack_start(GTK_BOX(popover_box), content, FALSE, FALSE, 0);
+
+  // Wrap the content into a popover and attach it to the button
+  GtkWidget *popover = gtk_popover_new(button);
+  gtk_container_add(GTK_CONTAINER(popover), popover_box);
+  gtk_popover_set_modal(GTK_POPOVER(popover), FALSE);
+  g_signal_connect(G_OBJECT(popover), "show", G_CALLBACK(_popover_set_relative_to_topmost_parent), button);
+  gtk_menu_button_set_popover(GTK_MENU_BUTTON(button), popover);
+  gtk_widget_show_all(popover_box);
+
+  return GTK_BOX(box);
+}
+
+GtkBox * attach_help_popover(GtkWidget *widget, const char *label)
+{
+  // Create the content of the popover
+  GtkWidget *popover_label = gtk_label_new(label);
+  gtk_label_set_line_wrap(GTK_LABEL(popover_label), TRUE);
+  gtk_label_set_max_width_chars(GTK_LABEL(popover_label), 60);
+  return attach_popover(widget, "help-about", popover_label);
+}
+
+static gboolean _text_entry_focus_in_event(GtkWidget *self, GdkEventFocus event, gpointer user_data)
+{
+  dt_accels_disable(darktable.gui->accels, TRUE);
+  return FALSE;
+}
+
+static gboolean _text_entry_focus_out_event(GtkWidget *self, GdkEventFocus event, gpointer user_data)
+{
+  dt_accels_disable(darktable.gui->accels, FALSE);
+  return FALSE;
+}
+
+static gboolean _text_entry_key_pressed(GtkWidget *widget, GdkEventKey *event, gpointer user_data)
+{
+  if(event->keyval == GDK_KEY_Escape)
+  {
+    dt_gui_refocus_center();
+    return TRUE;
+  }
+  return FALSE;
+}
+
+void dt_accels_disconnect_on_text_input(GtkWidget *widget)
+{
+  gtk_widget_add_events(widget, GDK_FOCUS_CHANGE_MASK);
+  g_signal_connect(G_OBJECT(widget), "focus-in-event", G_CALLBACK(_text_entry_focus_in_event), NULL);
+  g_signal_connect(G_OBJECT(widget), "focus-out-event", G_CALLBACK(_text_entry_focus_out_event), NULL);
+  g_signal_connect(G_OBJECT(widget), "key-press-event", G_CALLBACK(_text_entry_key_pressed), NULL);
+}
+
+
+void dt_gui_refocus_center()
+{
+  // Refocus window, useful if we just closed a popup/modal/transient
+  gtk_window_present_with_time(GTK_WINDOW(dt_ui_main_window(darktable.gui->ui)), GDK_CURRENT_TIME);
+
+  // Desperate measure to refocus the window
+  gtk_grab_add(dt_ui_main_window(darktable.gui->ui));
+  gtk_grab_remove(dt_ui_main_window(darktable.gui->ui));
+  gtk_widget_grab_focus(dt_ui_main_window(darktable.gui->ui));
+
+  const char *current_view = dt_view_manager_name(darktable.view_manager);
+  if(g_strcmp0(current_view, "lighttable"))
+  {
+    gtk_widget_grab_focus(darktable.gui->ui->thumbtable_lighttable->grid);
+  }
+  else
+  {
+    gtk_widget_grab_focus(dt_ui_center(darktable.gui->ui));
+  }
+
+  // Be sure to re-enable accelerators
+  dt_accels_disable(darktable.gui->accels, FALSE);
+}
+
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

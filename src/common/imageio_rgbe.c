@@ -1,24 +1,34 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2010 johannes hanika.
-
+    Copyright (C) 2009-2011, 2014 johannes hanika.
+    Copyright (C) 2011, 2014, 2016-2017 Tobias Ellinghaus.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2013, 2016 Roman Lebedev.
+    Copyright (C) 2014 Ulrich Pegelow.
+    Copyright (C) 2020 Heiko Bauke.
+    Copyright (C) 2020-2021 Pascal Obry.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2023 Alynx Zhou.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 #ifdef HAVE_CONFIG_H
+#include "common/darktable.h"
 #include "config.h"
 #endif
 #include "common/imageio_rgbe.h"
+#include "develop/imageop.h"         // for IOP_CS_RGB
 #include <ctype.h>
 #include <math.h>
 #include <stdio.h>
@@ -124,17 +134,15 @@ float2rgbe(unsigned char rgbe[4], float red, float green, float blue)
 /*       in the range [0,1] to map back into the range [0,1].            */
 static void rgbe2float(float *red, float *green, float *blue, unsigned char rgbe[4])
 {
-  float f;
-
   if(rgbe[3]) /*nonzero pixel*/
   {
-    f = ldexp(1.0, rgbe[3] - (int)(128 + 8));
+    const float f = ldexpf(1.0f, rgbe[3] - (int)(128 + 8));
     *red = rgbe[0] * f;
     *green = rgbe[1] * f;
     *blue = rgbe[2] * f;
   }
   else
-    *red = *green = *blue = 0.0;
+    *red = *green = *blue = 0.0f;
 }
 
 #if 0
@@ -364,7 +372,7 @@ int RGBE_WritePixels_RLE(FILE *fp, float *data, int scanline_width,
     /* run length encoding is not allowed so write flat*/
     return RGBE_WritePixels(fp,data,scanline_width*num_scanlines);
   buffer = (unsigned char *)malloc(sizeof(unsigned char)*4*scanline_width);
-  if (buffer == NULL)
+  if (IS_NULL_PTR(buffer))
     /* no buffer space so write flat */
     return RGBE_WritePixels(fp,data,scanline_width*num_scanlines);
   while(num_scanlines-- > 0)
@@ -375,7 +383,7 @@ int RGBE_WritePixels_RLE(FILE *fp, float *data, int scanline_width,
     rgbe[3] = scanline_width & 0xFF;
     if (fwrite(rgbe, sizeof(rgbe), 1, fp) < 1)
     {
-      free(buffer);
+      dt_free(buffer);
       return rgbe_error(rgbe_write_error,NULL);
     }
     for(i=0; i<scanline_width; i++)
@@ -395,20 +403,20 @@ int RGBE_WritePixels_RLE(FILE *fp, float *data, int scanline_width,
       if ((err = RGBE_WriteBytes_RLE(fp,&buffer[i*scanline_width],
                                      scanline_width)) != RGBE_RETURN_SUCCESS)
       {
-        free(buffer);
+        dt_free(buffer);
         return err;
       }
     }
   }
-  free(buffer);
+  dt_free(buffer);
   return RGBE_RETURN_SUCCESS;
 }
 #endif
 
 int RGBE_ReadPixels_RLE(FILE *fp, float *data, int scanline_width, int num_scanlines)
 {
-  unsigned char rgbe[4], *scanline_buffer, *ptr, *ptr_end;
-  int i, count;
+  unsigned char rgbe[4], *scanline_buffer, *ptr_end;
+  int count;
   unsigned char buf[2];
 
   if((scanline_width < 8) || (scanline_width > 0x7fff)) /* run length encoding is not allowed so read flat*/
@@ -419,7 +427,7 @@ int RGBE_ReadPixels_RLE(FILE *fp, float *data, int scanline_width, int num_scanl
   {
     if(fread(rgbe, sizeof(rgbe), 1, fp) < 1)
     {
-      free(scanline_buffer);
+      dt_free(scanline_buffer);
       return rgbe_error(rgbe_read_error, NULL);
     }
     if((rgbe[0] != 2) || (rgbe[1] != 2) || (rgbe[2] & 0x80))
@@ -427,28 +435,28 @@ int RGBE_ReadPixels_RLE(FILE *fp, float *data, int scanline_width, int num_scanl
       /* this file is not run length encoded */
       rgbe2float(&data[0], &data[1], &data[2], rgbe);
       data += RGBE_DATA_SIZE;
-      free(scanline_buffer);
+      dt_free(scanline_buffer);
       return RGBE_ReadPixels(fp, data, scanline_width * num_scanlines - 1);
     }
     if((((int)rgbe[2]) << 8 | rgbe[3]) != scanline_width)
     {
-      free(scanline_buffer);
+      dt_free(scanline_buffer);
       return rgbe_error(rgbe_format_error, "wrong scanline width");
     }
-    if(scanline_buffer == NULL)
+    if(IS_NULL_PTR(scanline_buffer))
       scanline_buffer = (unsigned char *)malloc(sizeof(unsigned char) * 4 * scanline_width);
-    if(scanline_buffer == NULL) return rgbe_error(rgbe_memory_error, "unable to allocate buffer space");
+    if(IS_NULL_PTR(scanline_buffer)) return rgbe_error(rgbe_memory_error, "unable to allocate buffer space");
 
-    ptr = &scanline_buffer[0];
+    unsigned char *ptr = &scanline_buffer[0];
     /* read each of the four channels for the scanline into the buffer */
-    for(i = 0; i < 4; i++)
+    for(int i = 0; i < 4; i++)
     {
       ptr_end = &scanline_buffer[(i + 1) * scanline_width];
       while(ptr < ptr_end)
       {
         if(fread(buf, sizeof(buf[0]) * 2, 1, fp) < 1)
         {
-          free(scanline_buffer);
+          dt_free(scanline_buffer);
           return rgbe_error(rgbe_read_error, NULL);
         }
         if(buf[0] > 128)
@@ -457,7 +465,7 @@ int RGBE_ReadPixels_RLE(FILE *fp, float *data, int scanline_width, int num_scanl
           count = buf[0] - 128;
           if((count == 0) || (count > ptr_end - ptr))
           {
-            free(scanline_buffer);
+            dt_free(scanline_buffer);
             return rgbe_error(rgbe_format_error, "bad scanline data");
           }
           while(count-- > 0) *ptr++ = buf[1];
@@ -468,7 +476,7 @@ int RGBE_ReadPixels_RLE(FILE *fp, float *data, int scanline_width, int num_scanl
           count = buf[0];
           if((count == 0) || (count > ptr_end - ptr))
           {
-            free(scanline_buffer);
+            dt_free(scanline_buffer);
             return rgbe_error(rgbe_format_error, "bad scanline data");
           }
           *ptr++ = buf[1];
@@ -476,7 +484,7 @@ int RGBE_ReadPixels_RLE(FILE *fp, float *data, int scanline_width, int num_scanl
           {
             if(fread(ptr, sizeof(*ptr) * count, 1, fp) < 1)
             {
-              free(scanline_buffer);
+              dt_free(scanline_buffer);
               return rgbe_error(rgbe_read_error, NULL);
             }
             ptr += count;
@@ -485,7 +493,7 @@ int RGBE_ReadPixels_RLE(FILE *fp, float *data, int scanline_width, int num_scanl
       }
     }
     /* now convert data from buffer into floats */
-    for(i = 0; i < scanline_width; i++)
+    for(int i = 0; i < scanline_width; i++)
     {
       rgbe[0] = scanline_buffer[i];
       rgbe[1] = scanline_buffer[i + scanline_width];
@@ -496,7 +504,7 @@ int RGBE_ReadPixels_RLE(FILE *fp, float *data, int scanline_width, int num_scanl
     }
     num_scanlines--;
   }
-  free(scanline_buffer);
+  dt_free(scanline_buffer);
   return RGBE_RETURN_SUCCESS;
 }
 
@@ -597,13 +605,30 @@ dt_imageio_retval_t dt_imageio_open_rgbe(dt_image_t *img, const char *filename, 
   if(strncmp(ext, ".hdr", 4) && strncmp(ext, ".HDR", 4) && strncmp(ext, ".Hdr", 4))
     return DT_IMAGEIO_FILE_CORRUPTED;
   FILE *f = g_fopen(filename, "rb");
-  if(!f) return DT_IMAGEIO_FILE_CORRUPTED;
+  if(IS_NULL_PTR(f)) return DT_IMAGEIO_FILE_CORRUPTED;
 
   rgbe_header_info info;
   if(RGBE_ReadHeader(f, &img->width, &img->height, &info)) goto error_corrupt;
 
+  img->dsc.channels = 4;
+  img->dsc.datatype = TYPE_FLOAT;
+  img->dsc.bpp = 4 * sizeof(float);
+  img->dsc.cst = IOP_CS_RGB;
+  img->dsc.filters = 0u;
+  img->flags &= ~DT_IMAGE_LDR;
+  img->flags &= ~DT_IMAGE_RAW;
+  img->flags &= ~DT_IMAGE_S_RAW;
+  img->flags |= DT_IMAGE_HDR;
+  img->loader = LOADER_RGBE;
+
+  if(IS_NULL_PTR(mbuf))
+  {
+    fclose(f);
+    return DT_IMAGEIO_OK;
+  }
+
   float *buf = (float *)dt_mipmap_cache_alloc(mbuf, img);
-  if(!buf) goto error_cache_full;
+  if(IS_NULL_PTR(buf)) goto error_cache_full;
   if(RGBE_ReadPixels_RLE(f, buf, img->width, img->height))
   {
     goto error_corrupt;
@@ -626,7 +651,6 @@ dt_imageio_retval_t dt_imageio_open_rgbe(dt_image_t *img, const char *filename, 
     }
 
   mat3inv((float *)img->d65_color_matrix, (float *)mat);
-
   return DT_IMAGEIO_OK;
 
 error_corrupt:
@@ -637,6 +661,8 @@ error_cache_full:
   return DT_IMAGEIO_CACHE_FULL;
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

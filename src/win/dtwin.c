@@ -1,24 +1,36 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2012 johannes hanika.
-    copyright (c) 2010--2012 tobias ellinghaus.
-
+    Copyright (C) 2016-2018 Peter Budai.
+    Copyright (C) 2020 Pascal Obry.
+    Copyright (C) 2020 U-GAMERTRON-3000\zack.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 Miloš Komarčević.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
+#include "common/darktable.h"
 #include "dtwin.h"
 #include <setjmp.h>
 #include <windows.h>
+
+// Required by (at least) clang 10.0 as packaged by MSYS2 MinGW64.
+// This platform combination is needed for dt appveyor build.
+#ifdef __clang__
+#ifdef __MINGW32__ // 64-bit subsystem also sets this symbol
+#include <errno.h>
+#endif
+#endif
 
 const wchar_t *dtwin_get_locale()
 {
@@ -295,7 +307,7 @@ const wchar_t *dtwin_get_locale()
   }
 
   /* Deal with exceptions */
-  if(posix == NULL)
+  if(IS_NULL_PTR(posix))
   {
     switch(lcid)
     {
@@ -361,18 +373,20 @@ boolean dt_win_file_trash(GFile *file, GCancellable *cancellable, GError **error
   if(success && op.fAnyOperationsAborted)
   {
     if(cancellable && !g_cancellable_is_cancelled(cancellable)) g_cancellable_cancel(cancellable);
-    g_set_error(error, G_IO_ERROR, g_io_error_from_errno(ECANCELED),
-                g_strdup_printf("Unable to trash file %s: %s", file, ECANCELED), g_file_get_parse_name(file),
-                g_strerror(ECANCELED));
+    g_set_error(error, G_IO_ERROR, g_io_error_from_errno(ECANCELED), "Unable to trash file %s: %s",
+                g_file_get_parse_name(file), g_strerror(ECANCELED));
     success = FALSE;
   }
   else if(!success)
-    g_set_error(error, G_IO_ERROR, g_io_error_from_errno(0), g_strdup_printf("Unable to trash file %s", file),
-                g_file_get_parse_name(file), g_strerror(0));
+    g_set_error(error, G_IO_ERROR, g_io_error_from_errno(0), "Unable to trash file %s",
+                g_file_get_parse_name(file));
 
-  g_free(wfilename);
+  dt_free(wfilename);
   return success;
 }
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on
+

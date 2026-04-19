@@ -1,17 +1,36 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2010 johannes hanika.
-
+    Copyright (C) 2010-2012, 2016 johannes hanika.
+    Copyright (C) 2010, 2020-2021 Pascal Obry.
+    Copyright (C) 2011 Henrik Andersson.
+    Copyright (C) 2011, 2013-2014, 2016 Tobias Ellinghaus.
+    Copyright (C) 2011-2017 Ulrich Pegelow.
+    Copyright (C) 2012 Michal Babej.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2013 Pascal de Bruijn.
+    Copyright (C) 2015, 2019 Dan Torop.
+    Copyright (C) 2016 Roman Lebedev.
+    Copyright (C) 2017-2019 Edgardo Hoszowski.
+    Copyright (C) 2017 luzpaz.
+    Copyright (C) 2019 Heiko Bauke.
+    Copyright (C) 2019 jakubfi.
+    Copyright (C) 2021-2022, 2025-2026 Aurélien PIERRE.
+    Copyright (C) 2021 Hubert Kowalski.
+    Copyright (C) 2022 Hanno Schwalm.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2025 Alynx Zhou.
+    Copyright (C) 2025 Guillaume Stutin.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -27,9 +46,16 @@
 #define DT_OPENCL_MAX_KERNELS 512
 #define DT_OPENCL_EVENTLISTSIZE 256
 #define DT_OPENCL_EVENTNAMELENGTH 64
-#define DT_OPENCL_MAX_EVENTS 256
 #define DT_OPENCL_MAX_ERRORS 5
-#define DT_OPENCL_MAX_INCLUDES 5
+#define DT_OPENCL_MAX_INCLUDES 7
+#define DT_OPENCL_VENDOR_AMD 4098
+#define DT_OPENCL_VENDOR_NVIDIA 4318
+#define DT_OPENCL_VENDOR_INTEL 0x8086u
+#define DT_OPENCL_CBUFFSIZE 1024
+
+// some pseudo error codes in dt opencl usage
+#define DT_OPENCL_DEFAULT_ERROR -999
+#define DT_OPENCL_SYSMEM_ALLOCATION -998
 
 #include "common/darktable.h"
 
@@ -37,6 +63,7 @@
 
 #include "common/dlopencl.h"
 #include "common/dtpthread.h"
+#include "common/iop_profile.h"
 #include "control/conf.h"
 
 // #pragma GCC diagnostic push
@@ -44,29 +71,32 @@
 #include <CL/cl.h>
 // #pragma GCC diagnostic
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define ROUNDUP(a, n) ((a) % (n) == 0 ? (a) : ((a) / (n)+1) * (n))
-#define ROUNDUPWD(a) dt_opencl_roundup(a)
-#define ROUNDUPHT(a) dt_opencl_roundup(a)
+
+// use per device roundups here
+#define ROUNDUPDWD(a, b) dt_opencl_dev_roundup_width(a, b)
+#define ROUNDUPDHT(a, b) dt_opencl_dev_roundup_height(a, b)
+
+#define DT_OPENCL_BPP_TAG_RGBA8 (1u << 30)
+#define DT_OPENCL_BPP_ENCODE_RGBA8(bpp) ((int)((unsigned int)(bpp) | DT_OPENCL_BPP_TAG_RGBA8))
+#define DT_OPENCL_BPP_IS_RGBA8(bpp) ((((unsigned int)(bpp)) & DT_OPENCL_BPP_TAG_RGBA8) != 0u)
+#define DT_OPENCL_BPP_DECODE(bpp) ((int)(((unsigned int)(bpp)) & ~DT_OPENCL_BPP_TAG_RGBA8))
+
+#define DT_OPENCL_DEFAULT_COMPILE_INTEL ("-cl-fast-relaxed-math -cl-no-signed-zeros -cl-unsafe-math-optimizations")
+#define DT_OPENCL_DEFAULT_COMPILE_AMD ("-cl-fast-relaxed-math -cl-no-signed-zeros -cl-unsafe-math-optimizations")
+#define DT_OPENCL_DEFAULT_COMPILE_NVIDIA ("-cl-fast-relaxed-math -cl-no-signed-zeros -cl-unsafe-math-optimizations")
+#define DT_OPENCL_DEFAULT_COMPILE ("-cl-fast-relaxed-math -cl-no-signed-zeros -cl-unsafe-math-optimizations")
+#define DT_CLDEVICE_HEAD ("cldevice_v4")
 
 typedef enum dt_opencl_memory_t
 {
   OPENCL_MEMORY_ADD,
   OPENCL_MEMORY_SUB
 } dt_opencl_memory_t;
-
-typedef enum dt_opencl_scheduling_profile_t
-{
-  OPENCL_PROFILE_DEFAULT,
-  OPENCL_PROFILE_MULTIPLE_GPUS,
-  OPENCL_PROFILE_VERYFAST_GPU
-} dt_opencl_scheduling_profile_t;
-
-typedef enum dt_opencl_sync_cache_t
-{
-  OPENCL_SYNC_TRUE,
-  OPENCL_SYNC_ACTIVE_MODULE,
-  OPENCL_SYNC_FALSE
-} dt_opencl_sync_cache_t;
 
 /**
  * Accounting information used for OpenCL events.
@@ -78,6 +108,12 @@ typedef struct dt_opencl_eventtag_t
   char tag[DT_OPENCL_EVENTNAMELENGTH];
 } dt_opencl_eventtag_t;
 
+typedef enum dt_opencl_pinmode_t
+{
+  DT_OPENCL_PINNING_OFF = 0,
+  DT_OPENCL_PINNING_ON = 1,
+  DT_OPENCL_PINNING_DISABLED = 2
+} dt_opencl_pinmode_t;
 
 /**
  * to support multi-gpu and mixed systems with cpu support,
@@ -107,15 +143,65 @@ typedef struct dt_opencl_device_t
   int totalevents;
   int totalsuccess;
   int totallost;
+  int maxeventslot;
   int nvidia_sm_20;
   const char *vendor;
   const char *name;
   const char *cname;
   const char *options;
+  const char *options_md5;
   cl_int summary;
-  float benchmark;
   size_t memory_in_use;
   size_t peak_memory;
+  size_t used_available;
+
+  // flags detected errors
+  int runtime_error;
+  // if set to TRUE darktable will not use OpenCL kernels which contain atomic operations (example bilateral).
+  // pixelpipe processing will be done on CPU for the affected modules.
+  // useful (only for very old devices) if your OpenCL implementation freezes/crashes on atomics or if
+  // they are processed with a bad performance.
+  int avoid_atomics;
+
+  // pause OpenCL processing for this number of microseconds from time to time
+  int micro_nap;
+
+  // During tiling huge amounts of memory need to be transferred between host and device.
+  // For some OpenCL implementations direct memory transfers give a drastic performance penalty,
+  // this can often be avoided by using indirect transfers via pinned memory,
+  // other devices have more efficient direct memory transfer implementations.
+  // We can't predict on solid grounds if a device belongs to the first or second group,
+  // also pinned mem transfer requires slightly more ram.
+  // this holds a bitmask defined by dt_opencl_pinmode_t
+  // the device specific conf key might hold
+  // 0 -> disabled by default; might be switched on by tune for performance
+  // 1 -> enabled by default
+  // 2 -> disabled under all circumstances. This could/should be used if we give away / ship specific keys for buggy systems
+  int pinned_memory;
+
+  // in OpenCL processing round width/height of global work groups to a multiple of these values.
+  // reasonable values are powers of 2. this parameter can have high impact on OpenCL performance.
+  int clroundup_wd;
+  int clroundup_ht;
+
+  // A bitfield that identifies the type of OpenCL device required to test for on-CPU and more.
+  unsigned int cltype;
+
+  // This defines how often should dt_opencl_events_get_slot do a dt_opencl_events_flush.
+  // It should definitely le lower than the number of events that can be handled by the device/driver.
+  // FIXME we should be able to test for that with using >= OpenCl 2.0
+  int event_handles;
+
+  // opencl_events enabled for the device, set internally via event_handles
+  int use_events;
+
+  // a device might be turned off by force by setting this value to 1
+  // also used for blacklisted drivers
+  int disabled;
+
+  // Some devices are known to be unused by other apps so there is no need to test for available memory at all.
+  // Also some devices might behave badly with the checking code, in this case we could enforce a headroom here.
+  size_t forced_headroom;
 } dt_opencl_device_t;
 
 struct dt_bilateral_cl_global_t;
@@ -133,24 +219,16 @@ typedef struct dt_opencl_t
 {
   dt_pthread_mutex_t lock;
   int inited;
-  int avoid_atomics;
-  int use_events;
-  int async_pixelpipe;
-  int number_event_handles;
   int print_statistics;
-  dt_opencl_sync_cache_t sync_cache;
-  int micro_nap;
   int enabled;
   int stopped;
   int num_devs;
   int error_count;
   int opencl_synchronization_timeout;
-  dt_opencl_scheduling_profile_t scheduling_profile;
   uint32_t crc;
   int mandatory[5];
   int *dev_priority_image;
   int *dev_priority_preview;
-  int *dev_priority_preview2;
   int *dev_priority_export;
   int *dev_priority_thumbnail;
   dt_opencl_device_t *dev;
@@ -173,10 +251,10 @@ typedef struct dt_opencl_t
 
   // global kernels for dwt filter.
   struct dt_dwt_cl_global_t *dwt;
-  
+
   // global kernels for heal filter.
   struct dt_heal_cl_global_t *heal;
-  
+
   // global kernels for colorspaces filter.
   struct dt_colorspaces_cl_global_t *colorspaces;
 
@@ -201,7 +279,7 @@ typedef struct dt_opencl_local_buffer_t
 
 /** internally calls dt_clGetDeviceInfo, and takes care of memory allocation
  * afterwards, *param_value will point to memory block of size at least *param_value
- * which needs to be free()'d manually */
+ * which needs to be g_free()'d manually */
 int dt_opencl_get_device_info(dt_opencl_t *cl, cl_device_id device, cl_device_info param_name, void **param_value,
                               size_t *param_value_size);
 
@@ -211,6 +289,10 @@ void dt_opencl_init(dt_opencl_t *cl, const gboolean exclude_opencl, const gboole
 /** cleans up the opencl subsystem. */
 void dt_opencl_cleanup(dt_opencl_t *cl);
 
+/** cleans up the i-th device in the cl->dev list */
+void dt_opencl_cleanup_device(dt_opencl_t *cl, int i);
+
+/** both finish functions return TRUE in case of success */
 /** cleans up command queue. */
 int dt_opencl_finish(const int devid);
 
@@ -323,7 +405,7 @@ int dt_opencl_enqueue_copy_image(const int devid, cl_mem src, cl_mem dst, size_t
 void *dt_opencl_alloc_device(const int devid, const int width, const int height, const int bpp);
 
 void *dt_opencl_alloc_device_use_host_pointer(const int devid, const int width, const int height,
-                                              const int bpp, const int rowpitch, void *host);
+                                              const int bpp, void *host, const int flags);
 
 int dt_opencl_enqueue_copy_image_to_buffer(const int devid, cl_mem src_image, cl_mem dst_buffer,
                                            size_t *origin, size_t *region, size_t offset);
@@ -349,6 +431,8 @@ void dt_opencl_release_mem_object(cl_mem mem);
 void *dt_opencl_map_buffer(const int devid, cl_mem buffer, const int blocking, const int flags, size_t offset,
                            size_t size);
 
+void *dt_opencl_map_image(const int devid, cl_mem buffer, const int blocking, const int flags, size_t width, size_t height, int bpp);
+
 int dt_opencl_unmap_mem_object(const int devid, cl_mem mem_object, void *mapped_ptr);
 
 size_t dt_opencl_get_mem_object_size(cl_mem mem);
@@ -360,18 +444,25 @@ int dt_opencl_get_image_height(cl_mem mem);
 int dt_opencl_get_image_element_size(cl_mem mem);
 
 int dt_opencl_get_mem_context_id(cl_mem mem);
+cl_mem_flags dt_opencl_get_mem_flags(cl_mem mem);
 
 void dt_opencl_memory_statistics(int devid, cl_mem mem, dt_opencl_memory_t action);
 
 /** check if image size fit into limits given by OpenCL runtime */
-int dt_opencl_image_fits_device(const int devid, const size_t width, const size_t height, const unsigned bpp,
+gboolean dt_opencl_image_fits_device(const int devid, const size_t width, const size_t height, const unsigned bpp,
                                 const float factor, const size_t overhead);
+/** get available memory for the device */
+cl_ulong dt_opencl_get_device_available(const int devid);
 
-/** round size to a multiple of the value given in config parameter opencl_size_roundup */
-int dt_opencl_roundup(int size);
+/** check tuning settings and available memory for the device */
+void dt_opencl_check_tuning(const int devid);
 
-/** get global memory of device */
-cl_ulong dt_opencl_get_max_global_mem(const int devid);
+/** get size of allocatable single buffer */
+cl_ulong dt_opencl_get_device_memalloc(const int devid);
+
+/** round size to a multiple of the value given in the device specifig config parameter for opencl_size_roundup */
+int dt_opencl_dev_roundup_width(int size, const int devid);
+int dt_opencl_dev_roundup_height(int size, const int devid);
 
 /** get next free slot in eventlist and manage size of eventlist */
 cl_event *dt_opencl_events_get_slot(const int devid, const char *tag);
@@ -393,9 +484,26 @@ void dt_opencl_events_profiling(const int devid, const int aggregated);
 /** utility function to calculate optimal work group dimensions for a given kernel */
 int dt_opencl_local_buffer_opt(const int devid, const int kernel, dt_opencl_local_buffer_t *factors);
 
+/** utility functions handling device specific properties */
+void dt_opencl_write_device_config(const int devid);
+gboolean dt_opencl_read_device_config(const int devid);
+int dt_opencl_avoid_atomics(const int devid);
+int dt_opencl_micro_nap(const int devid);
+gboolean dt_opencl_use_pinned_memory(const int devid);
+
+#ifdef __cplusplus
+}
+#endif
+
 #else
+
 #include "control/conf.h"
 #include <stdlib.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct dt_opencl_t
 {
   int inited;
@@ -415,7 +523,7 @@ static inline void dt_opencl_init(dt_opencl_t *cl, const gboolean exclude_opencl
 static inline void dt_opencl_cleanup(dt_opencl_t *cl)
 {
 }
-static inline int dt_opencl_finish(const int devid)
+static inline gboolean dt_opencl_finish(const int devid)
 {
   return -1;
 }
@@ -487,12 +595,24 @@ static inline int dt_opencl_update_settings(void)
 {
   return 0;
 }
-static inline int dt_opencl_image_fits_device(const int devid, const size_t width, const size_t height,
+static inline gboolean dt_opencl_image_fits_device(const int devid, const size_t width, const size_t height,
                                               const unsigned bpp, const float factor, const size_t overhead)
+{
+  return FALSE;
+}
+static inline size_t dt_opencl_get_device_available(const int devid)
 {
   return 0;
 }
-static inline int dt_opencl_get_max_global_mem(const int devid)
+static inline void dt_opencl_check_tuning(const int devid)
+{
+  return;
+}
+static inline size_t dt_opencl_get_device_memalloc(const int devid)
+{
+  return 0;
+}
+static inline unsigned long dt_opencl_get_mem_flags(void *mem)
 {
   return 0;
 }
@@ -516,8 +636,15 @@ static inline int dt_opencl_events_flush(const int devid, const int reset)
 static inline void dt_opencl_events_profiling(const int devid, const int aggregated)
 {
 }
+
+#ifdef __cplusplus
+}
 #endif
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+#endif
+
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

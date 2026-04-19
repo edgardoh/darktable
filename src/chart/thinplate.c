@@ -1,17 +1,26 @@
 /*
  *    This file is part of darktable,
- *    copyright (c) 2016 johannes hanika.
- *
+ *    Copyright (C) 2016 Erwin Burema.
+ *    Copyright (C) 2016 johannes hanika.
+ *    Copyright (C) 2016 Roman Lebedev.
+ *    Copyright (C) 2016 Tobias Ellinghaus.
+ *    Copyright (C) 2019 Jacques Le Clerc.
+ *    Copyright (C) 2020 Hubert Kowalski.
+ *    Copyright (C) 2020 Pascal Obry.
+ *    Copyright (C) 2021 Ralf Brown.
+ *    Copyright (C) 2022 Martin Bařinka.
+ *    Copyright (C) 2025 Aurélien PIERRE.
+ *    
  *    darktable is free software: you can redistribute it and/or modify
  *    it under the terms of the GNU General Public License as published by
  *    the Free Software Foundation, either version 3 of the License, or
  *    (at your option) any later version.
- *
+ *    
  *    darktable is distributed in the hope that it will be useful,
  *    but WITHOUT ANY WARRANTY; without even the implied warranty of
  *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  *    GNU General Public License for more details.
- *
+ *    
  *    You should have received a copy of the GNU General Public License
  *    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
  */
@@ -23,9 +32,10 @@
 #define MIN(a, b) ((a) > (b) ? (b) : (a))
 #endif
 
+#include "common/darktable.h"
 #include "chart/thinplate.h"
 #include "chart/deltaE.h"
-#include "iop/svd.h"
+#include "common/svd/svd.h"
 
 #include <assert.h>
 #include <float.h>
@@ -73,8 +83,8 @@ static inline double compute_error(
     const double Lt = target[0][i];
     const double L0 = tonecurve_apply(c, Lt);
     const double L1 = tonecurve_apply(c, Lt + residual_L[i]);
-    float Lab0[3] = { L0, target[1][i], target[2][i] };
-    float Lab1[3] = { L1, target[1][i], target[2][i] };
+    dt_aligned_pixel_t Lab0 = { L0, target[1][i], target[2][i] };
+    dt_aligned_pixel_t Lab1 = { L1, target[1][i], target[2][i] };
     const double localerr = dt_colorspaces_deltaE_2000(Lab0, Lab1);
     err += localerr;
 #else
@@ -94,8 +104,8 @@ static inline double compute_error(
     const double Lt = target[0][i];
     const double L0 = tonecurve_apply(c, Lt);
     const double L1 = tonecurve_apply(c, Lt + residual_L[i]);
-    float Lab0[3] = {L0, target[1][i], target[2][i]};
-    float Lab1[3] = {L1, target[1][i], target[2][i]};
+    dt_aligned_pixel_t Lab0 = {L0, target[1][i], target[2][i]};
+    dt_aligned_pixel_t Lab1 = {L1, target[1][i], target[2][i]};
     err += dt_colorspaces_deltaE_2000(Lab0, Lab1);
 #else
     const double Lt = target[0][i];
@@ -120,7 +130,10 @@ static inline int solve(double *As, double *w, double *v, const double *b, doubl
   dsvd(As, wd, s + 1, S, w, v); // As is wd x s+1 but row stride S.
   if(w[s] < 1e-3)               // if the smallest singular value becomes too small, we're done
     return 1;
-  double *tmp = malloc(S * sizeof(double));
+    
+  double *tmp = malloc(sizeof(double) * S);
+  if(IS_NULL_PTR(tmp)) return 1;
+
   for(int i = 0; i <= s; i++) // compute tmp = u^t * b
   {
     tmp[i] = 0.0;
@@ -133,7 +146,7 @@ static inline int solve(double *As, double *w, double *v, const double *b, doubl
     coeff[j] = 0.0;
     for(int i = 0; i <= s; i++) coeff[j] += v[j * (s + 1) + i] * tmp[i];
   }
-  free(tmp);
+  dt_free(tmp);
   return 0;
 }
 
@@ -157,7 +170,7 @@ int thinplate_match(const tonecurve_t *curve, // tonecurve to apply after this (
   if(maxerr) *maxerr = 0.0;
 
   const int wd = N + 4;
-  double *A = malloc(wd * wd * sizeof(double));
+  double *A = malloc(sizeof(double) * wd * wd);
   // construct system matrix A such that:
   // A c = f
   //
@@ -181,7 +194,7 @@ int thinplate_match(const tonecurve_t *curve, // tonecurve to apply after this (
     for(int i = N; i < wd; i++) A[j * wd + i] = 0.0f;
 
   // precompute normalisation factors for columns of A
-  double *norm = malloc(wd * sizeof(double));
+  double *norm = malloc(sizeof(double) * wd);
   for(int i = 0; i < wd; i++)
   {
     norm[i] = 0.0;
@@ -191,14 +204,14 @@ int thinplate_match(const tonecurve_t *curve, // tonecurve to apply after this (
 
   // XXX do we need these explicitly?
   // residual = target vector
-  double(*r)[wd] = malloc(dim * wd * sizeof(double));
-  const double **b = malloc(dim * sizeof(double *));
+  double(*r)[wd] = malloc(sizeof(double) * dim * wd);
+  const double **b = malloc(sizeof(double *) * dim);
   for(int k = 0; k < dim; k++) b[k] = target[k];
-  for(int k = 0; k < dim; k++) memcpy(r[k], b[k], wd * sizeof(double));
+  for(int k = 0; k < dim; k++) memcpy(r[k], b[k], sizeof(double) * wd);
 
-  double *w = malloc(S * sizeof(double));
-  double *v = malloc(S * S * sizeof(double));
-  double *As = calloc(wd * S, sizeof(double));
+  double *w = malloc(sizeof(double) * S);
+  double *v = malloc(sizeof(double) * S * S);
+  double *As = calloc((size_t)wd * S, sizeof(double));
 
   // for rank from 0 to sparsity level
   int s = 0, patches = 0;
@@ -210,13 +223,13 @@ int thinplate_match(const tonecurve_t *curve, // tonecurve to apply after this (
 #ifndef REPLACEMENT
     if(patches >= S - 4)
     {
-      free(r);
-      free(b);
-      free(w);
-      free(v);
-      free(As);
-      free(norm);
-      free(A);
+      dt_free(r);
+      dt_free(b);
+      dt_free(w);
+      dt_free(v);
+      dt_free(As);
+      dt_free(norm);
+      dt_free(A);
       return sparsity;
     }
     assert(sparsity < S + 4);
@@ -241,13 +254,13 @@ int thinplate_match(const tonecurve_t *curve, // tonecurve to apply after this (
 
           if(solve(As, w, v, b[ch], coeff[ch], wd, sparsity, S))
           {
-            free(r);
-            free(b);
-            free(w);
-            free(v);
-            free(As);
-            free(norm);
-            free(A);
+            dt_free(r);
+            dt_free(b);
+            dt_free(w);
+            dt_free(v);
+            dt_free(As);
+            dt_free(norm);
+            dt_free(A);
             return sparsity;
           }
 
@@ -308,13 +321,13 @@ int thinplate_match(const tonecurve_t *curve, // tonecurve to apply after this (
 
           if(solve(As, w, v, b[ch], coeff[ch], wd, sparsity-1, S))
           {
-            free(r);
-            free(b);
-            free(w);
-            free(v);
-            free(As);
-            free(norm);
-            free(A);
+            dt_free(r);
+            dt_free(b);
+            dt_free(w);
+            dt_free(v);
+            dt_free(As);
+            dt_free(norm);
+            dt_free(A);
             return s;
           }
 
@@ -384,13 +397,13 @@ int thinplate_match(const tonecurve_t *curve, // tonecurve to apply after this (
       // on error, return last valid configuration
       if(solve(As, w, v, b[ch], coeff[ch], wd, sp, S))
       {
-        free(r);
-        free(b);
-        free(w);
-        free(v);
-        free(As);
-        free(norm);
-        free(A);
+        dt_free(r);
+        dt_free(b);
+        dt_free(w);
+        dt_free(v);
+        dt_free(As);
+        dt_free(norm);
+        dt_free(A);
         return sparsity;
       }
 
@@ -420,13 +433,13 @@ int thinplate_match(const tonecurve_t *curve, // tonecurve to apply after this (
     // if(err < 2.0) return sparsity+1;
     olderr = err;
   }
-  free(r);
-  free(b);
-  free(w);
-  free(v);
-  free(As);
-  free(norm);
-  free(A);
+  dt_free(r);
+  dt_free(b);
+  dt_free(w);
+  dt_free(v);
+  dt_free(As);
+  dt_free(norm);
+  dt_free(A);
   return -1;
 }
 
@@ -441,6 +454,8 @@ float thinplate_color_pos(float L, float a, float b)
   return 256.0 * sector + L; // C;
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

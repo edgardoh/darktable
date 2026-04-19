@@ -1,24 +1,35 @@
 #!/usr/bin/perl
 #  This file is part of darktable,
-#  copyright (c) 2013-2014 tobias ellinghaus.
-#
+#  Copyright (C) 2014, 2020 Tobias Ellinghaus.
+#  Copyright (C) 2016 Roman Lebedev.
+#  Copyright (C) 2023 Alynx Zhou.
+#  
 #  darktable is free software: you can redistribute it and/or modify
 #  it under the terms of the GNU General Public License as published by
 #  the Free Software Foundation, either version 3 of the License, or
 #  (at your option) any later version.
-#
+#  
 #  darktable is distributed in the hope that it will be useful,
 #  but WITHOUT ANY WARRANTY; without even the implied warranty of
 #  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 #  GNU General Public License for more details.
-#
+#  
 #  You should have received a copy of the GNU General Public License
 #  along with darktable.  If not, see <http://www.gnu.org/licenses/>.
-
-# 0 -- print nothing
-# 1 -- print errors
-# 2 -- print warnings
-# 3 -- print debug info
+#  #
+#  #
+#  #
+#  #
+#  #
+#  #
+#  #
+#  #
+#  #
+#  
+#  # 0 -- print nothing
+#  # 1 -- print errors
+#  # 2 -- print warnings
+#  # 3 -- print debug info
 our $ERROR_LEVEL = 0;
 
 use strict;
@@ -74,6 +85,8 @@ while()
   }
 }
 
+#dump_comments(); #exit 1;
+
 open my $OUT, '>', $output_file;
 
 if(defined($params_type))
@@ -106,39 +119,38 @@ close $OUT;
 
 ################# some debug functions #################
 
-# sub print_token
-# {
-#   my $token = shift;
-#   print @$token[0]." : ".@$token[1]." : ".@$token[2]." : ".@$token[3]."\n";
-# }
-#
-# sub dump_tokens
-# {
-#   while()
-#   {
-#     my @token = get_token();
-#     last if($token[$P_TYPE] == $T_NONE);
-#     print_token(\@token);
-#   }
-# }
-#
-# sub dump_comments
-# {
-#   my $lineno = 0;
-#   foreach(@comments)
-#   {
-#     if(defined($_))
-#     {
-#       print "$lineno:\n";
-#       my %line = %{$_};
-#       foreach(@{$line{raw}})
-#       {
-#         print "  ".$_."\n";
-#       }
-#     }
-#     $lineno++;
-#   }
-# }
+sub print_token
+{
+  my $token = shift;
+  print @$token[0]." : ".@$token[1]." : ".@$token[2]." : ".@$token[3]."\n";
+}
+
+sub dump_tokens
+{
+  while()
+  {
+    my @token = get_token();
+    last if($token[$P_TYPE] == $T_NONE);
+    print_token(\@token);
+  }
+}
+
+sub dump_comments
+{
+  foreach my $filename (keys(%comments))
+  {
+    print "$filename\n";
+    while (my ($lineno, $line) = each(@{$comments{$filename}}))
+    {
+      next unless defined($line);
+      print "   $lineno:\n";
+      foreach(@{%{$line}{raw}})
+      {
+        print "     ".$_."\n";
+      }
+    }
+  }
+}
 
 # modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
 # vim: shiftwidth=2 expandtab tabstop=2 cindent

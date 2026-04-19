@@ -1,65 +1,56 @@
-How to make disk image with darktable application bundle (64 bit Intel only):
+How to make disk image with ansel application bundle (64 bit Intel only):
 
 1). Install MacPorts (instructions and prerequisites can be found on official website), please use default installation path (/opt/local).
     They will need some tuning, so before you build anything add these lines to /opt/local/etc/macports/macports.conf:
      buildfromsource always
-     macosx_deployment_target 10.7
-     cxx_stdlib libc++
-    (practice showed that support for versions older than 10.7 isn't viable)
+     macosx_deployment_target 10.14
     and this line to /opt/local/etc/macports/variants.conf:
-     +no_gnome +no_x11 +quartz -x11 -gnome
-    You will also need to add patches for python (https://trac.macports.org/ticket/51736), GraphicsMagick, ImageMagick, libraw and pugixml
-    (all fixes are required due to set deployment target):
-     $ mkdir -p ~/ports/devel/gnutls/files ~/ports/lang/python36/files ~/ports/lang/python37/files ~/ports/graphics/GraphicsMagick/files ~/ports/graphics/ImageMagick/files ~/ports/graphics/libraw/files ~/ports/textproc
+     +no_gnome +no_x11 +quartz -x11 -gnome -gfortran
+    You will also need to add patches for exiv2, gnutls and gtk-osx-application
+    (exiv2 patch enables CR3 support, gnutls patch fixes certificate storage, gtk-osx-application patch fixes a crash):
+     $ mkdir -p ~/ports/devel/gnutls/files ~/ports/devel/gtk-osx-application/files ~/ports/graphics
      $ cp -R "$(port dir gnutls)" ~/ports/devel
-     $ curl -Lo ~/ports/devel/gnutls/files/patch.diff https://raw.github.com/darktable-org/darktable/master/packaging/macosx/gnutls-disable-connectx.diff
-     $ cp -R "$(port dir python36)" ~/ports/lang
-     $ curl -Lo ~/ports/lang/python36/files/patch.diff https://raw.github.com/darktable-org/darktable/master/packaging/macosx/python36-stack_size.diff
-     $ cp -R "$(port dir python37)" ~/ports/lang
-     $ curl -Lo ~/ports/lang/python37/files/patch.diff https://raw.github.com/darktable-org/darktable/master/packaging/macosx/python36-stack_size.diff
-     $ cp -R "$(port dir GraphicsMagick)" ~/ports/graphics
-     $ curl -Lo ~/ports/graphics/GraphicsMagick/files/patch.diff https://raw.github.com/darktable-org/darktable/master/packaging/macosx/gm-deployment_target.diff
-     $ cp -R "$(port dir ImageMagick)" ~/ports/graphics
-     $ curl -Lo ~/ports/graphics/ImageMagick/files/patch.diff https://raw.github.com/darktable-org/darktable/master/packaging/macosx/im-stdlib.diff
-     $ cp -R "$(port dir libraw)" ~/ports/graphics
-     $ curl -Lo ~/ports/graphics/libraw/files/patch.diff https://raw.github.com/darktable-org/darktable/master/packaging/macosx/libraw-stdlib.diff
-     $ cp -R "$(port dir pugixml)" ~/ports/textproc
-     $ curl -L https://raw.github.com/darktable-org/darktable/master/packaging/macosx/pugixml-stdlib.patch | patch -d ~/ports -p0
+     $ curl -Lo ~/ports/devel/gnutls/files/patch.diff https://raw.github.com/darktable-org/darktable/master/packaging/macosx/gnutls-fixes.patch
+     $ cp -R "$(port dir gtk-osx-application)" ~/ports/devel
+     $ curl -Lo ~/ports/devel/gtk-osx-application/files/patch.diff https://raw.github.com/darktable-org/darktable/master/packaging/macosx/gtk-osx-application-gettext.patch
+     $ cp -R "$(port dir exiv2)" ~/ports/graphics
+     $ curl -L https://raw.github.com/darktable-org/darktable/master/packaging/macosx/exiv2-BMFF.patch | patch -d ~/ports -p0
     then append this line:
      patchfiles-append patch.diff
-    to ~/ports/*/*/Portfile files you just copied (except for pugixml) and run:
+    to ~/ports/*/*/Portfile files you just copied (except for exiv2) and run:
      $ portindex ~/ports
     Add "file:///Users/<username>/ports" (change <username> to your actual login) to /opt/local/etc/macports/sources.conf before [default] line.
     Install required dependencies:
-     $ sudo port install git exiv2 libgphoto2 gtk-osx-application-gtk3 lensfun librsvg libsoup openexr json-glib flickcurl GraphicsMagick openjpeg lua webp libsecret pugixml osm-gps-map adwaita-icon-theme tango-icon-theme intltool iso-codes libomp
+     $ sudo port install exiv2 gtk-osx-application-gtk3 lensfun librsvg libsoup openexr json-glib GraphicsMagick openjpeg webp libsecret pugixml osm-gps-map adwaita-icon-theme tango-icon-theme intltool iso-codes libomp gmic-lib libheif libsdl2
     Clone darktable git repository (in this example into ~/src):
      $ mkdir ~/src
      $ cd ~/src
-     $ git clone --recurse-submodules https://github.com/darktable-org/darktable.git
-    Finally build and install darktable:
-     $ cd darktable
+     $ git clone https://github.com/darktable-org/darktable.git
+     $ cd ansel
+     $ git submodule init
+     $ git config submodule.src/tests/integration.update none
+     $ git submodule update
+    Finally build and install ansel:
      $ mkdir build
      $ cd build
-     $ cmake .. -DCMAKE_OSX_DEPLOYMENT_TARGET=10.7 -DCMAKE_C_FLAGS=-I/opt/local/include/libomp -DCMAKE_CXX_FLAGS="-stdlib=libc++ -I/opt/local/include/libomp" -DCMAKE_LIBRARY_PATH=/opt/local/lib/libomp -DBINARY_PACKAGE_BUILD=ON -DRAWSPEED_ENABLE_LTO=ON
-     $ make
-     $ sudo make install
-    After this darktable will be installed in /usr/local directory and can be started by typing the following command in terminal:
-     $ GSETTINGS_SCHEMA_DIR=/opt/local/share/glib-2.0/schemas/ XDG_DATA_DIRS=/opt/local/share darktable
+     $ cmake .. -DCMAKE_OSX_DEPLOYMENT_TARGET=10.14 -DOpenMP_C_INCLUDE_DIR=/opt/local/include/libomp -DOpenMP_CXX_INCLUDE_DIR=/opt/local/include/libomp -DCMAKE_LIBRARY_PATH=/opt/local/lib/libomp -DBINARY_PACKAGE_BUILD=ON -DRAWSPEED_ENABLE_LTO=ON -DBUILD_CURVE_TOOLS=ON -DBUILD_NOISE_TOOLS=ON
+    After this ansel will be installed in /usr/local directory and can be started by typing the following command in terminal:
+     $ GSETTINGS_SCHEMA_DIR=/opt/local/share/glib-2.0/schemas/ XDG_DATA_DIRS=/opt/local/share ansel
 
-2). Download, patch and install gtk-mac-bundler (assuming darktable was cloned into ~/src directory):
+2). Download, patch and install gtk-mac-bundler (assuming ansel was cloned into ~/src directory):
      $ cd ~/src
-     $ curl -O https://ftp.gnome.org/pub/gnome/sources/gtk-mac-bundler/0.7/gtk-mac-bundler-0.7.4.tar.xz
+     $ curl -LO https://download.gnome.org/sources/gtk-mac-bundler/0.7/gtk-mac-bundler-0.7.4.tar.xz
      $ tar -xf gtk-mac-bundler-0.7.4.tar.xz
      $ cd gtk-mac-bundler-0.7.4
-     $ patch -p1 < ../darktable/packaging/macosx/gtk-mac-bundler-0.7.4.patch
+     $ patch -p1 < ../ansel/packaging/macosx/gtk-mac-bundler-0.7.4.patch
      $ make install
 
-3). Now preparation is done, run image creating script, it should create darktable-<VERSION>.dmg in current (packaging/macosx) directory:
-     $ cd ~/src/darktable/packaging/macosx
+3). Now preparation is done, run image creating script, it should create ansel-<VERSION>.dmg in current (packaging/macosx) directory:
+     $ cd ~/src/ansel/packaging/macosx
      $ ./make-app-bundle
     If you have an Apple Developer ID Application certificate and want to produce signed app then replace the previous command with this one:
      $ CODECERT="Developer ID Application" APPLEID="developer@apple.id" APPLEPW="@keychain:DevIDPassword" ./make-app-bundle
     You may have to provide more specific name for a certificate if you have several matching in your keychain.
 
-4). Assuming that darktable is the only program installed into /usr/local you should remove the install directory before doing next build:
+4). Assuming that ansel is the only program installed into /usr/local you should remove the install directory before doing next build:
      $ sudo rm -Rf /usr/local

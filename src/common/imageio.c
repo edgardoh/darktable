@@ -1,21 +1,59 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2011 johannes hanika.
-    copyright (c) 2010--2011 henrik andersson.
-
+    Copyright (C) 2009-2014 johannes hanika.
+    Copyright (C) 2010 Anton Blanchard.
+    Copyright (C) 2010-2012 Henrik Andersson.
+    Copyright (C) 2010 Kaminsky Andrey.
+    Copyright (C) 2010-2020 Tobias Ellinghaus.
+    Copyright (C) 2011 Bruce Guenter.
+    Copyright (C) 2011 Omari Stephens.
+    Copyright (C) 2011 Sergey Pavlov.
+    Copyright (C) 2011-2014, 2019 Ulrich Pegelow.
+    Copyright (C) 2012-2015 Jérémy Rosen.
+    Copyright (C) 2012-2014 Pascal de Bruijn.
+    Copyright (C) 2012-2015, 2018-2021 Pascal Obry.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2013 Simon Spannagel.
+    Copyright (C) 2014-2015 Pedro Côrte-Real.
+    Copyright (C) 2014-2018 Roman Lebedev.
+    Copyright (C) 2015 Edouard Gomez.
+    Copyright (C) 2016 Chris Hodapp.
+    Copyright (C) 2016, 2020 Matthieu Volat.
+    Copyright (C) 2017 Žilvinas Žaltiena.
+    Copyright (C) 2018-2019 Edgardo Hoszowski.
+    Copyright (C) 2018 Sören Witt.
+    Copyright (C) 2019, 2022 Aldric Renaudin.
+    Copyright (C) 2019 Andreas Schneider.
+    Copyright (C) 2019-2022 Hanno Schwalm.
+    Copyright (C) 2019-2021 Heiko Bauke.
+    Copyright (C) 2019 Philippe Weyland.
+    Copyright (C) 2020 a.
+    Copyright (C) 2020, 2022-2026 Aurélien PIERRE.
+    Copyright (C) 2020-2021 Hubert Kowalski.
+    Copyright (C) 2020 Miloš Komarčević.
+    Copyright (C) 2021 Daniel Vogelbacher.
+    Copyright (C) 2021 luzpaz.
+    Copyright (C) 2021 Ralf Brown.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 parafin.
+    Copyright (C) 2022 Philipp Lutz.
+    Copyright (C) 2023-2024 Alynx Zhou.
+    Copyright (C) 2023 Ricky Moon.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
+#include "common/image.h"
 #ifdef HAVE_CONFIG_H
 #include "config.h"
 #endif
@@ -25,6 +63,7 @@
 #include "common/debug.h"
 #include "common/exif.h"
 #include "common/image_cache.h"
+#include "common/history.h"
 #include "common/imageio.h"
 #include "common/imageio_module.h"
 #ifdef HAVE_OPENEXR
@@ -33,15 +72,26 @@
 #ifdef HAVE_OPENJPEG
 #include "common/imageio_j2k.h"
 #endif
-#include "common/image_compression.h"
 #include "common/imageio_gm.h"
+#include "common/imageio_im.h"
 #include "common/imageio_jpeg.h"
 #include "common/imageio_pfm.h"
 #include "common/imageio_png.h"
 #include "common/imageio_pnm.h"
 #include "common/imageio_rawspeed.h"
+#include "common/imageio_libraw.h"
 #include "common/imageio_rgbe.h"
 #include "common/imageio_tiff.h"
+#ifdef HAVE_LIBAVIF
+#include "common/imageio_avif.h"
+#endif
+#ifdef HAVE_LIBHEIF
+#include "common/imageio_heif.h"
+#endif
+#ifdef HAVE_WEBP
+#include "common/imageio_webp.h"
+#endif
+#include "common/imageio_libraw.h"
 #include "common/mipmap_cache.h"
 #include "common/styles.h"
 #include "control/conf.h"
@@ -50,9 +100,11 @@
 #include "develop/develop.h"
 #include "develop/imageop.h"
 
-#ifdef HAVE_GRAPHICSMAGICK
+#if defined(HAVE_GRAPHICSMAGICK)
 #include <magick/api.h>
 #include <magick/blob.h>
+#elif defined(HAVE_IMAGEMAGICK)
+#include <MagickWand/MagickWand.h>
 #endif
 
 #include <assert.h>
@@ -64,13 +116,83 @@
 #include <string.h>
 #include <strings.h>
 
-#ifdef USE_LUA
-#include "lua/image.h"
+// note `dng` is not included anywhere as it can be anything. For this images we'll need to open it for "real"
+static const gchar *_supported_raw[]
+    = { "3fr", "ari", "arw", "bay", "cr2", "cr3", "crw", "dc2", "dcr", "erf", "fff",
+        "ia",  "iiq", "k25", "kc2", "kdc", "mdc", "mef", "mos", "mrw", "nef", "nrw",
+        "orf", "pef", "raf", "raw", "rw2", "rwl", "sr2", "srf", "srw", "sti", "x3f", NULL };
+static const gchar *_supported_ldr[]
+    = { "bmp",  "bmq", "cap", "cine", "cs1", "dcm", "gif", "gpr", "j2c", "j2k", "jng", "jp2", "jpc", "jpeg", "jpg",
+        "miff", "mng", "ori", "pbm",  "pfm", "pgm", "png", "pnm", "ppm", "pxn", "qtk", "rdc", "tif", "tiff", "webp",
+        NULL };
+static const gchar *_supported_hdr[] = { "avif", "exr", "hdr", "heic", "heif", "hif", "pfm", NULL };
+
+/**
+ * @brief Map Exiv2 preview MIME types to decoder format identifiers.
+ *
+ * @details
+ * Embedded previews are handed to GraphicsMagick/ImageMagick as anonymous blobs.
+ * Some camera vendors store TIFF/PNG-style previews whose blob headers are not
+ * sufficient for GraphicsMagick to infer the format on its own, which yields the
+ * "Unrecognized image format ()" path seen in issue #711. When EXIF already gave
+ * us the preview MIME type, pass that format hint explicitly to the blob decoder
+ * instead of relying on autodetection.
+ *
+ * @param mime_type MIME type returned by Exiv2 for the embedded preview.
+ *
+ * @return Decoder format identifier, or NULL when we have no useful hint.
+ */
+#if defined(HAVE_GRAPHICSMAGICK)
+static const char *_preview_format_from_mime_type(const char *mime_type)
+{
+  if(IS_NULL_PTR(mime_type) || mime_type[0] == '\0') return NULL;
+
+  if(!strcmp(mime_type, "image/jpeg")) return "JPEG";
+  if(!strcmp(mime_type, "image/png")) return "PNG";
+  if(!strcmp(mime_type, "image/tiff")) return "TIFF";
+  if(!strcmp(mime_type, "image/x-tiff")) return "TIFF";
+  if(!strcmp(mime_type, "image/gif")) return "GIF";
+  if(!strcmp(mime_type, "image/bmp")) return "BMP";
+  if(!strcmp(mime_type, "image/x-portable-pixmap")) return "PPM";
+  if(!strcmp(mime_type, "image/x-portable-graymap")) return "PGM";
+  if(!strcmp(mime_type, "image/x-portable-bitmap")) return "PBM";
+  if(!strcmp(mime_type, "image/x-portable-anymap")) return "PNM";
+  if(!strcmp(mime_type, "image/webp")) return "WEBP";
+  return NULL;
+}
 #endif
 
-// load a full-res thumbnail:
-int dt_imageio_large_thumbnail(const char *filename, uint8_t **buffer, int32_t *width, int32_t *height,
-                               dt_colorspaces_color_profile_type_t *color_space)
+// get the type of image from its extension
+dt_image_flags_t dt_imageio_get_type_from_extension(const char *extension)
+{
+  const char *ext = g_str_has_prefix(extension, ".") ? extension + 1 : extension;
+  for(const char **i = _supported_raw; !IS_NULL_PTR(*i); i++)
+  {
+    if(!g_ascii_strncasecmp(ext, *i, strlen(*i)))
+    {
+      return DT_IMAGE_RAW;
+    }
+  }
+  for(const char **i = _supported_hdr; !IS_NULL_PTR(*i); i++)
+  {
+    if(!g_ascii_strncasecmp(ext, *i, strlen(*i)))
+    {
+      return DT_IMAGE_HDR;
+    }
+  }
+  for(const char **i = _supported_ldr; !IS_NULL_PTR(*i); i++)
+  {
+    if(!g_ascii_strncasecmp(ext, *i, strlen(*i)))
+    {
+      return DT_IMAGE_LDR;
+    }
+  }
+  // default to 0
+  return 0;
+}
+
+int dt_imageio_large_thumbnail(const char *filename, uint8_t **buffer, int32_t *th_width, int32_t *th_height,
+                               dt_colorspaces_color_profile_type_t *color_space, const int width, const int height)
 {
   int res = 1;
 
@@ -78,24 +200,26 @@ int dt_imageio_large_thumbnail(const char *filename, uint8_t **buffer, int32_t *
   char *mime_type = NULL;
   size_t bufsize;
 
-  // get the biggest thumb from exif
-  if(dt_exif_get_thumbnail(filename, &buf, &bufsize, &mime_type)) goto error;
+  if(dt_exif_get_thumbnail(filename, &buf, &bufsize, &mime_type, th_width, th_height, MAX(width, height))) 
+    goto error;
 
   if(strcmp(mime_type, "image/jpeg") == 0)
   {
     // Decompress the JPG into our own memory format
     dt_imageio_jpeg_t jpg;
     if(dt_imageio_jpeg_decompress_header(buf, bufsize, &jpg)) goto error;
-    *buffer = (uint8_t *)malloc((size_t)sizeof(uint8_t) * jpg.width * jpg.height * 4);
+    *buffer = (uint8_t *)dt_pixelpipe_cache_alloc_align_cache(
+        sizeof(uint8_t) * 4 * jpg.width * jpg.height,
+        0);
     if(!*buffer) goto error;
 
-    *width = jpg.width;
-    *height = jpg.height;
+    *th_width = jpg.width;
+    *th_height = jpg.height;
     // TODO: check if the embedded thumbs have a color space set! currently we assume that it's always sRGB
     *color_space = DT_COLORSPACE_SRGB;
     if(dt_imageio_jpeg_decompress(&jpg, *buffer))
     {
-      free(*buffer);
+      dt_pixelpipe_cache_free_align(*buffer);
       *buffer = NULL;
       goto error;
     }
@@ -104,29 +228,34 @@ int dt_imageio_large_thumbnail(const char *filename, uint8_t **buffer, int32_t *
   }
   else
   {
-#ifdef HAVE_GRAPHICSMAGICK
+#if defined(HAVE_GRAPHICSMAGICK)
+    const char *const preview_format = _preview_format_from_mime_type(mime_type);
     ExceptionInfo exception;
     Image *image = NULL;
     ImageInfo *image_info = NULL;
 
     GetExceptionInfo(&exception);
     image_info = CloneImageInfo((ImageInfo *)NULL);
+    if(!IS_NULL_PTR(preview_format))
+      g_strlcpy(image_info->magick, preview_format, sizeof(image_info->magick));
 
     image = BlobToImage(image_info, buf, bufsize, &exception);
 
     if(exception.severity != UndefinedException) CatchException(&exception);
 
-    if(!image)
+    if(IS_NULL_PTR(image))
     {
       fprintf(stderr, "[dt_imageio_large_thumbnail GM] thumbnail not found?\n");
       goto error_gm;
     }
 
-    *width = image->columns;
-    *height = image->rows;
+    *th_width = image->columns;
+    *th_height = image->rows;
     *color_space = DT_COLORSPACE_SRGB; // FIXME: this assumes that embedded thumbnails are always srgb
 
-    *buffer = (uint8_t *)malloc((size_t)sizeof(uint8_t) * image->columns * image->rows * 4);
+    *buffer = (uint8_t *)dt_pixelpipe_cache_alloc_align_cache(
+        sizeof(uint8_t) * 4 * image->columns * image->rows,
+        0);
     if(!*buffer) goto error_gm;
 
     for(uint32_t row = 0; row < image->rows; row++)
@@ -139,7 +268,7 @@ int dt_imageio_large_thumbnail(const char *filename, uint8_t **buffer, int32_t *
       if(gm_ret != MagickPass)
       {
         fprintf(stderr, "[dt_imageio_large_thumbnail GM] error_gm reading thumbnail\n");
-        free(*buffer);
+        dt_pixelpipe_cache_free_align(*buffer);
         *buffer = NULL;
         goto error_gm;
       }
@@ -153,10 +282,53 @@ int dt_imageio_large_thumbnail(const char *filename, uint8_t **buffer, int32_t *
     if(image_info) DestroyImageInfo(image_info);
     DestroyExceptionInfo(&exception);
     if(res) goto error;
+#elif defined(HAVE_IMAGEMAGICK)
+    MagickWand *image = NULL;
+	MagickBooleanType mret;
+
+    image = NewMagickWand();
+	mret = MagickReadImageBlob(image, buf, bufsize);
+    if(mret != MagickTrue)
+    {
+      fprintf(stderr, "[dt_imageio_large_thumbnail IM] thumbnail not found?\n");
+      goto error_im;
+    }
+
+    *th_width = MagickGetImageWidth(image);
+    *th_height = MagickGetImageHeight(image);
+    switch (MagickGetImageColorspace(image)) {
+    case sRGBColorspace:
+      *color_space = DT_COLORSPACE_SRGB;
+      break;
+    default:
+      fprintf(stderr,
+          "[dt_imageio_large_thumbnail IM] could not map colorspace, using sRGB");
+      *color_space = DT_COLORSPACE_SRGB;
+      break;
+    }
+
+    *buffer = malloc(sizeof(uint8_t) * (*th_width) * (*th_height) * 4);
+    if(IS_NULL_PTR(*buffer)) goto error_im;
+
+    mret = MagickExportImagePixels(image, 0, 0, *th_width, *th_height, "RGBP", CharPixel, *buffer);
+    if(mret != MagickTrue) {
+      dt_free(*buffer);
+      fprintf(stderr,
+          "[dt_imageio_large_thumbnail IM] error while reading thumbnail\n");
+      goto error_im;
+    }
+
+    res = 0;
+
+error_im:
+    DestroyMagickWand(image);
+    if(res != 0) goto error;
 #else
-    fprintf(stderr, "[dt_imageio_large_thumbnail] error: The thumbnail image is not in JPEG format, but DT "
-                    "was built without GraphicsMagick. Please rebuild DT with GraphicsMagick support "
-                    "enabled.\n");
+    fprintf(stderr,
+      "[dt_imageio_large_thumbnail] error: The thumbnail image is not in "
+      "JPEG format, and DT was built without neither GraphicsMagick or "
+      "ImageMagick. Please rebuild DT with GraphicsMagick or ImageMagick "
+      "support enabled.\n");
 #endif
   }
 
@@ -170,23 +342,52 @@ int dt_imageio_large_thumbnail(const char *filename, uint8_t **buffer, int32_t *
   }
 
 error:
-  free(mime_type);
-  free(buf);
+  dt_free(mime_type);
+  dt_free(buf);
   return res;
 }
 
+gboolean dt_imageio_has_mono_preview(const char *filename)
+{
+  dt_colorspaces_color_profile_type_t color_space;
+  uint8_t *tmp = NULL;
+  int32_t thumb_width = 0, thumb_height = 0;
+  gboolean mono = FALSE;
+
+  if(dt_imageio_large_thumbnail(filename, &tmp, &thumb_width, &thumb_height, &color_space, -1, -1))
+    goto cleanup;
+  if((thumb_width < 32) || (thumb_height < 32) || (IS_NULL_PTR(tmp)))
+    goto cleanup;
+
+  mono = TRUE;
+  for(int y = 0; y < thumb_height; y++)
+  {
+    uint8_t *in = (uint8_t *)tmp + (size_t)4 * y * thumb_width;
+    for(int x = 0; x < thumb_width; x++, in += 4)
+    {
+      if((in[0] != in[1]) || (in[0] != in[2]) || (in[1] != in[2]))
+      {
+        mono = FALSE;
+        goto cleanup;
+      }
+    }
+  }
+
+  cleanup:
+
+  dt_print(DT_DEBUG_IMAGEIO,"[dt_imageio_has_mono_preview] testing `%s', yes/no %i, %ix%i\n", filename, mono, thumb_width, thumb_height);
+  dt_pixelpipe_cache_free_align(tmp);
+  return mono;
+}
+
+__DT_CLONE_TARGETS__
 void dt_imageio_flip_buffers(char *out, const char *in, const size_t bpp, const int wd, const int ht,
                              const int fwd, const int fht, const int stride,
                              const dt_image_orientation_t orientation)
 {
   if(!orientation)
   {
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-    dt_omp_firstprivate(ht, wd, bpp, stride) \
-    shared(in, out) \
-    schedule(static)
-#endif
+    __OMP_PARALLEL_FOR__()
     for(int j = 0; j < ht; j++) memcpy(out + (size_t)j * bpp * wd, in + (size_t)j * stride, bpp * wd);
     return;
   }
@@ -207,12 +408,7 @@ void dt_imageio_flip_buffers(char *out, const char *in, const size_t bpp, const 
     ii = (int)fwd - ii - 1;
     si = -si;
   }
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(wd, bpp, ht, stride) \
-  shared(in, out, jj, ii, sj, si) \
-  schedule(static)
-#endif
+  __OMP_PARALLEL_FOR__()
   for(int j = 0; j < ht; j++)
   {
     char *out2 = out + (size_t)labs(sj) * jj + (size_t)labs(si) * ii + (size_t)sj * j;
@@ -226,62 +422,6 @@ void dt_imageio_flip_buffers(char *out, const char *in, const size_t bpp, const 
   }
 }
 
-void dt_imageio_flip_buffers_ui16_to_float(float *out, const uint16_t *in, const float black,
-                                           const float white, const int ch, const int wd, const int ht,
-                                           const int fwd, const int fht, const int stride,
-                                           const dt_image_orientation_t orientation)
-{
-  const float scale = 1.0f / (white - black);
-  if(!orientation)
-  {
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-    dt_omp_firstprivate(wd, ch, scale, stride, black, ht) \
-    shared(in, out) \
-    schedule(static)
-#endif
-    for(int j = 0; j < ht; j++)
-      for(int i = 0; i < wd; i++)
-        for(int k = 0; k < ch; k++)
-          out[4 * ((size_t)j * wd + i) + k] = (in[ch * ((size_t)j * stride + i) + k] - black) * scale;
-    return;
-  }
-  int ii = 0, jj = 0;
-  int si = 4, sj = wd * 4;
-  if(orientation & ORIENTATION_SWAP_XY)
-  {
-    sj = 4;
-    si = ht * 4;
-  }
-  if(orientation & ORIENTATION_FLIP_Y)
-  {
-    jj = (int)fht - jj - 1;
-    sj = -sj;
-  }
-  if(orientation & ORIENTATION_FLIP_X)
-  {
-    ii = (int)fwd - ii - 1;
-    si = -si;
-  }
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(wd, ch, black, scale, stride, ht) \
-  shared(in, out, jj, ii, sj, si) \
-  schedule(static)
-#endif
-  for(int j = 0; j < ht; j++)
-  {
-    float *out2 = out + (size_t)labs(sj) * jj + (size_t)labs(si) * ii + (size_t)sj * j;
-    const uint16_t *in2 = in + stride * j;
-    for(int i = 0; i < wd; i++)
-    {
-      for(int k = 0; k < ch; k++) out2[k] = (in2[k] - black) * scale;
-      in2 += ch;
-      out2 += si;
-    }
-  }
-}
-
 void dt_imageio_flip_buffers_ui8_to_float(float *out, const uint8_t *in, const float black, const float white,
                                           const int ch, const int wd, const int ht, const int fwd,
                                           const int fht, const int stride,
@@ -290,16 +430,11 @@ void dt_imageio_flip_buffers_ui8_to_float(float *out, const uint8_t *in, const f
   const float scale = 1.0f / (white - black);
   if(!orientation)
   {
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-    dt_omp_firstprivate(wd, scale, black, ht, ch, stride) \
-    shared(in, out) \
-    schedule(static)
-#endif
+    __OMP_PARALLEL_FOR__()
     for(int j = 0; j < ht; j++)
       for(int i = 0; i < wd; i++)
         for(int k = 0; k < ch; k++)
-          out[4 * ((size_t)j * wd + i) + k] = (in[(size_t)j * stride + ch * i + k] - black) * scale;
+          out[4 * ((size_t)j * wd + i) + k] = (in[(size_t)j * stride + (size_t)ch * i + k] - black) * scale;
     return;
   }
   int ii = 0, jj = 0;
@@ -319,12 +454,7 @@ void dt_imageio_flip_buffers_ui8_to_float(float *out, const uint8_t *in, const f
     ii = (int)fwd - ii - 1;
     si = -si;
   }
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(wd, ch, scale, black, stride, ht) \
-  shared(in, out, jj, ii, sj, si) \
-  schedule(static)
-#endif
+  __OMP_PARALLEL_FOR__()
   for(int j = 0; j < ht; j++)
   {
     float *out2 = out + (size_t)labs(sj) * jj + (size_t)labs(si) * ii + sj * j;
@@ -338,237 +468,258 @@ void dt_imageio_flip_buffers_ui8_to_float(float *out, const uint8_t *in, const f
   }
 }
 
-size_t dt_imageio_write_pos(int i, int j, int wd, int ht, float fwd, float fht,
-                            dt_image_orientation_t orientation)
-{
-  int ii = i, jj = j, w = wd, fw = fwd, fh = fht;
-  if(orientation & ORIENTATION_SWAP_XY)
-  {
-    w = ht;
-    ii = j;
-    jj = i;
-    fw = fht;
-    fh = fwd;
-  }
-  if(orientation & ORIENTATION_FLIP_X) ii = (int)fw - ii - 1;
-  if(orientation & ORIENTATION_FLIP_Y) jj = (int)fh - jj - 1;
-  return (size_t)jj * w + ii;
-}
-
 dt_imageio_retval_t dt_imageio_open_hdr(dt_image_t *img, const char *filename, dt_mipmap_buffer_t *buf)
 {
   // if buf is NULL, don't proceed
-  if(!buf) return DT_IMAGEIO_OK;
-  // needed to alloc correct buffer size:
-  img->buf_dsc.channels = 4;
-  img->buf_dsc.datatype = TYPE_FLOAT;
-  img->buf_dsc.cst = iop_cs_rgb;
+  if(IS_NULL_PTR(buf))
+    return DT_IMAGEIO_OK;
+
   dt_imageio_retval_t ret;
-  dt_image_loader_t loader;
+
 #ifdef HAVE_OPENEXR
-  loader = LOADER_EXR;
   ret = dt_imageio_open_exr(img, filename, buf);
-  if(ret == DT_IMAGEIO_OK || ret == DT_IMAGEIO_CACHE_FULL) goto return_label;
+  if(ret == DT_IMAGEIO_OK || ret == DT_IMAGEIO_CACHE_FULL)
+    return ret;
 #endif
-  loader = LOADER_RGBE;
+
   ret = dt_imageio_open_rgbe(img, filename, buf);
-  if(ret == DT_IMAGEIO_OK || ret == DT_IMAGEIO_CACHE_FULL) goto return_label;
-  loader = LOADER_PFM;
+  if(ret == DT_IMAGEIO_OK || ret == DT_IMAGEIO_CACHE_FULL)
+    return ret;
+
   ret = dt_imageio_open_pfm(img, filename, buf);
-  if(ret == DT_IMAGEIO_OK || ret == DT_IMAGEIO_CACHE_FULL) goto return_label;
-return_label:
-  if(ret == DT_IMAGEIO_OK)
-  {
-    img->buf_dsc.filters = 0u;
-    img->flags &= ~DT_IMAGE_LDR;
-    img->flags &= ~DT_IMAGE_RAW;
-    img->flags |= DT_IMAGE_HDR;
-    img->loader = loader;
-  }
-  return ret;
+  if(ret == DT_IMAGEIO_OK || ret == DT_IMAGEIO_CACHE_FULL)
+    return ret;
+
+#ifdef HAVE_LIBAVIF
+  ret = dt_imageio_open_avif(img, filename, buf);
+  if(ret == DT_IMAGEIO_OK || ret == DT_IMAGEIO_CACHE_FULL)
+    return ret;
+#endif
+
+#ifdef HAVE_LIBHEIF
+  ret = dt_imageio_open_heif(img, filename, buf);
+  if(ret == DT_IMAGEIO_OK || ret == DT_IMAGEIO_CACHE_FULL)
+    return ret;
+#endif
+
+  ret = dt_imageio_open_exotic(img, filename, buf);
+  if(ret == DT_IMAGEIO_OK || ret == DT_IMAGEIO_CACHE_FULL)
+    return ret;
+
+  return DT_IMAGEIO_FILE_CORRUPTED;
 }
 
-/* magic data: exclusion,offset,length, xx, yy, ...
-    just add magic bytes to match to this struct
-    to extend mathc on ldr formats.
-*/
-static const uint8_t _imageio_ldr_magic[] = {
-  /* jpeg magics */
-  0x00, 0x00, 0x02, 0xff, 0xd8, // SOI marker
+static const char *raster_formats[] = {
+  ".jpg",  ".jpeg", ".png", ".tiff", ".tif", ".pgm", ".pbm", ".ppm",
 
 #ifdef HAVE_OPENJPEG
-  /* jpeg 2000, jp2 format */
-  0x00, 0x00, 0x0c, 0x0,  0x0,  0x0,  0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87, 0x0A,
-
-  /* jpeg 2000, j2k format */
-  0x00, 0x00, 0x05, 0xFF, 0x4F, 0xFF, 0x51, 0x00,
+  ".jp2",  ".j2k",
 #endif
 
-  /* png image */
-  0x00, 0x01, 0x03, 0x50, 0x4E, 0x47, // ASCII 'PNG'
+#ifdef HAVE_WEBP
+  ".webp",
+#endif
 
-
-  /* Canon CR2/CRW is like TIFF with additional magic numbers so must come
-     before tiff as an exclusion */
-
-  /* Most CR2 */
-  0x01, 0x00, 0x0a, 0x49, 0x49, 0x2a, 0x00, 0x10, 0x00, 0x00, 0x00, 0x43, 0x52,
-
-  /* CR3 (ISO Media) */
-  0x01, 0x00, 0x18, 0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p', 'c', 'r', 'x', ' ', 0x00, 0x00, 0x00, 0x01, 'c', 'r', 'x', ' ', 'i', 's', 'o', 'm',
-
-  // Older Canon RAW format with TIF Extension (i.e. 1Ds and 1D)
-  0x01, 0x00, 0x0a, 0x4d, 0x4d, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x10, 0xba, 0xb0,
-
-  // Older Canon RAW format with TIF Extension (i.e. D2000)
-  0x01, 0x00, 0x0a, 0x4d, 0x4d, 0x00, 0x2a, 0x00, 0x00, 0x11, 0x34, 0x00, 0x04,
-
-  // Older Canon RAW format with TIF Extension (i.e. DCS1)
-  0x01, 0x00, 0x0a, 0x49, 0x49, 0x2a, 0x00, 0x00, 0x03, 0x00, 0x00, 0xff, 0x01,
-
-  // Older Kodak RAW format with TIF Extension (i.e. DCS520C)
-  0x01, 0x00, 0x0a, 0x4d, 0x4d, 0x00, 0x2a, 0x00, 0x00, 0x11, 0xa8, 0x00, 0x04,
-
-  // Older Kodak RAW format with TIF Extension (i.e. DCS560C)
-  0x01, 0x00, 0x0a, 0x4d, 0x4d, 0x00, 0x2a, 0x00, 0x00, 0x11, 0x76, 0x00, 0x04,
-
-  // Older Kodak RAW format with TIF Extension (i.e. DCS460D)
-  0x01, 0x00, 0x0a, 0x49, 0x49, 0x2a, 0x00, 0x00, 0x03, 0x00, 0x00, 0x7c, 0x01,
-
-  /* IIQ raw images, may be either .IIQ, or .TIF */
-  0x01, 0x08, 0x04, 0x49, 0x49, 0x49, 0x49,
-
-  /* tiff image, intel */
-  0x00, 0x00, 0x04, 0x4d, 0x4d, 0x00, 0x2a,
-
-  /* tiff image, motorola */
-  0x00, 0x00, 0x04, 0x49, 0x49, 0x2a, 0x00,
-
-  /* binary NetPNM images: pbm, pgm and pbm */
-  0x00, 0x00, 0x02, 0x50, 0x34,
-  0x00, 0x00, 0x02, 0x50, 0x35,
-  0x00, 0x00, 0x02, 0x50, 0x36
+  NULL,
 };
 
-gboolean dt_imageio_is_ldr(const char *filename)
+gboolean dt_imageio_is_raster(const char *filename)
 {
-  size_t offset = 0;
-  uint8_t block[32] = { 0 }; // keep this big enough for whatever magic size we want to compare to!
-  FILE *fin = g_fopen(filename, "rb");
-  if(fin)
+  const char *c = filename + strlen(filename);
+  while(c > filename && *c != '.') c--;
+  if(*c != '.') return FALSE;
+
+  int i = 0;
+  while(raster_formats[i])
   {
-    /* read block from file */
-    size_t s = fread(block, sizeof(block), 1, fin);
-    fclose(fin);
-
-    /* compare magic's */
-    while(s)
-    {
-      if(_imageio_ldr_magic[offset + 2] > sizeof(block)
-        || offset + 3 + _imageio_ldr_magic[offset + 2] > sizeof(_imageio_ldr_magic))
-      {
-        fprintf(stderr, "error: buffer in %s is too small!\n", __FUNCTION__);
-        return FALSE;
-      }
-      if(memcmp(_imageio_ldr_magic + offset + 3, block + _imageio_ldr_magic[offset + 1],
-                _imageio_ldr_magic[offset + 2]) == 0)
-      {
-        if(_imageio_ldr_magic[offset] == 0x01)
-          return FALSE;
-        else
-          return TRUE;
-      }
-      offset += 3 + (_imageio_ldr_magic + offset)[2];
-
-      /* check if finished */
-      if(offset >= sizeof(_imageio_ldr_magic)) break;
-    }
+    if(!strcasecmp(c, raster_formats[i])) return TRUE;
+    i++;
   }
+
   return FALSE;
 }
+
+// We include DNG here since it's handled by raw libs
+static const char *raw_formats[] = {
+  ".3fr", ".ari", ".arw", ".bay", ".bmq", ".cap", ".cine", ".cr2", ".crw", ".cs1", ".dc2",
+  ".dcr", ".dng", ".gpr", ".erf", ".fff", ".ia",  ".iiq",  ".k25", ".kc2", ".kdc", ".mdc",
+  ".mef", ".mos", ".mrw", ".nef", ".nrw", ".orf", ".ori",  ".pef", ".pxn", ".qtk", ".raf",
+  ".raw", ".rdc", ".rw2", ".rwl", ".sr2", ".srf", ".srw",  ".x3f",
+
+#ifdef HAVE_LIBRAW
+  ".cr3",
+#endif
+
+  NULL
+};
+
+
+gboolean dt_imageio_is_raw(const char *filename)
+{
+  const char *c = filename + strlen(filename);
+  while(c > filename && *c != '.') c--;
+  if(*c != '.') return FALSE;
+
+  int i = 0;
+  while(raw_formats[i])
+  {
+    if(!strcasecmp(c, raw_formats[i])) return TRUE;
+    i++;
+  }
+
+  return FALSE;
+}
+
+static const char *hdr_formats[] = {
+  ".pfm",  ".hdr",
+
+#ifdef HAVE_OPENEXR
+  ".exr",
+#endif
+
+#ifdef HAVE_LIBAVIF
+  ".avif",
+#endif
+
+#ifdef HAVE_LIBHEIF
+  ".heif", ".heic", ".hif",
+#endif
+
+  NULL
+};
+
 
 int dt_imageio_is_hdr(const char *filename)
 {
   const char *c = filename + strlen(filename);
   while(c > filename && *c != '.') c--;
-  if(*c == '.')
-    if(!strcasecmp(c, ".pfm") || !strcasecmp(c, ".hdr")
-#ifdef HAVE_OPENEXR
-       || !strcasecmp(c, ".exr")
-#endif
-           )
-      return 1;
-  return 0;
+  if(*c != '.') return FALSE;
+
+  int i = 0;
+  while(hdr_formats[i])
+  {
+    if(!strcasecmp(c, hdr_formats[i])) return TRUE;
+    i++;
+  }
+
+  return FALSE;
+}
+
+static gboolean _is_in_list(char *elem, char *list)
+{
+  // Search if elem is contained in the coma-separated list string
+  gboolean success = FALSE;
+  if(elem && list)
+  {
+    while(!IS_NULL_PTR(list) && !success)
+    {
+      success = !g_ascii_strncasecmp(list, elem, strlen(elem));
+      list = strtok(NULL, ",");
+    }
+  }
+
+  return success;
+}
+
+gboolean dt_imageio_is_handled_by_libraw(dt_image_t *img, const char *filename)
+{
+  // Allow users to define some extensions, makers and models that should be handled by Libraw
+  gboolean is_handled = FALSE;
+
+  char *ext = g_strrstr(filename, ".") + 1; // move the pointer after the extension dot
+  is_handled |= _is_in_list(ext,             strtok(dt_conf_get_string("libraw/extensions"), ","));
+  is_handled |= _is_in_list(img->exif_maker, strtok(dt_conf_get_string("libraw/makers"), ","));
+  is_handled |= _is_in_list(img->exif_model, strtok(dt_conf_get_string("libraw/models"), ","));
+
+  const char *iolib = (is_handled) ? "Libraw" : "Rawspeed";
+  dt_print(DT_DEBUG_IMAGEIO, "[image I/O] image `%s` from camera `%s` of maker `%s` loaded with %s\n", filename,
+           img->exif_model, img->exif_maker, iolib);
+
+  return is_handled;
 }
 
 // transparent read method to load ldr image to dt_raw_image_t with exif and so on.
-dt_imageio_retval_t dt_imageio_open_ldr(dt_image_t *img, const char *filename, dt_mipmap_buffer_t *buf)
+dt_imageio_retval_t dt_imageio_open_raster(dt_image_t *img, const char *filename, dt_mipmap_buffer_t *buf)
 {
   // if buf is NULL, don't proceed
-  if(!buf) return DT_IMAGEIO_OK;
+  if(IS_NULL_PTR(buf))
+    return DT_IMAGEIO_OK;
+
   dt_imageio_retval_t ret;
 
   ret = dt_imageio_open_jpeg(img, filename, buf);
   if(ret == DT_IMAGEIO_OK || ret == DT_IMAGEIO_CACHE_FULL)
-  {
-    img->buf_dsc.cst = iop_cs_rgb; // jpeg is always RGB
-    img->buf_dsc.filters = 0u;
-    img->flags &= ~DT_IMAGE_RAW;
-    img->flags &= ~DT_IMAGE_HDR;
-    img->flags |= DT_IMAGE_LDR;
-    img->loader = LOADER_JPEG;
     return ret;
-  }
 
   ret = dt_imageio_open_tiff(img, filename, buf);
   if(ret == DT_IMAGEIO_OK || ret == DT_IMAGEIO_CACHE_FULL)
-  {
-    // cst is set by dt_imageio_open_tiff()
-    img->buf_dsc.filters = 0u;
-    img->flags &= ~DT_IMAGE_RAW;
-    img->flags &= ~DT_IMAGE_HDR;
-    img->flags |= DT_IMAGE_LDR;
-    img->loader = LOADER_TIFF;
     return ret;
-  }
+
+#ifdef HAVE_WEBP
+  ret = dt_imageio_open_webp(img, filename, buf);
+  if(ret == DT_IMAGEIO_OK || ret == DT_IMAGEIO_CACHE_FULL)
+    return ret;
+#endif
 
   ret = dt_imageio_open_png(img, filename, buf);
   if(ret == DT_IMAGEIO_OK || ret == DT_IMAGEIO_CACHE_FULL)
-  {
-    img->buf_dsc.cst = iop_cs_rgb; // png is always RGB
-    img->buf_dsc.filters = 0u;
-    img->flags &= ~DT_IMAGE_RAW;
-    img->flags &= ~DT_IMAGE_HDR;
-    img->flags |= DT_IMAGE_LDR;
-    img->loader = LOADER_PNG;
     return ret;
-  }
 
 #ifdef HAVE_OPENJPEG
   ret = dt_imageio_open_j2k(img, filename, buf);
   if(ret == DT_IMAGEIO_OK || ret == DT_IMAGEIO_CACHE_FULL)
-  {
-    img->buf_dsc.cst = iop_cs_rgb; // j2k is always RGB
-    img->buf_dsc.filters = 0u;
-    img->flags &= ~DT_IMAGE_RAW;
-    img->flags &= ~DT_IMAGE_HDR;
-    img->flags |= DT_IMAGE_LDR;
-    img->loader = LOADER_J2K;
     return ret;
-  }
 #endif
 
   ret = dt_imageio_open_pnm(img, filename, buf);
   if(ret == DT_IMAGEIO_OK || ret == DT_IMAGEIO_CACHE_FULL)
-  {
-    img->buf_dsc.cst = iop_cs_rgb; // pnm is always RGB
-    img->buf_dsc.filters = 0u;
-    img->flags &= ~DT_IMAGE_RAW;
-    img->flags &= ~DT_IMAGE_HDR;
-    img->flags |= DT_IMAGE_LDR;
-    img->loader = LOADER_PNM;
     return ret;
+
+  ret = dt_imageio_open_exotic(img, filename, buf);
+  if(ret == DT_IMAGEIO_OK || ret == DT_IMAGEIO_CACHE_FULL)
+    return ret;
+
+  return DT_IMAGEIO_FILE_CORRUPTED;
+}
+
+dt_imageio_retval_t dt_imageio_open_raw(dt_image_t *img, const char *filename, dt_mipmap_buffer_t *buf)
+{
+  // if buf is NULL, don't proceed
+  if(IS_NULL_PTR(buf))
+    return DT_IMAGEIO_OK;
+
+  dt_imageio_retval_t ret;
+
+  /* check if user wants to force processing through Libraw */
+  const gboolean force_libraw = dt_imageio_is_handled_by_libraw(img, filename);
+
+  /* use rawspeed to load the raw */
+  if(!force_libraw)
+  {
+    ret = dt_imageio_open_rawspeed(img, filename, buf);
+    if(ret == DT_IMAGEIO_OK || ret == DT_IMAGEIO_CACHE_FULL)
+      return ret;
   }
+
+#ifdef HAVE_LIBRAW
+  /* fallback that tries to open file via LibRAW to support Canon CR3 */
+  ret = dt_imageio_open_libraw(img, filename, buf);
+  if(ret == DT_IMAGEIO_OK || ret == DT_IMAGEIO_CACHE_FULL)
+    return ret;
+#endif
+
+  /* try Rawspeed again in case Libraw was forced but failed */
+  if(force_libraw)
+  {
+    ret = dt_imageio_open_rawspeed(img, filename, buf);
+    if(ret == DT_IMAGEIO_OK || ret == DT_IMAGEIO_CACHE_FULL)
+      return ret;
+  }
+
+  /* fallback that tries to open file via GraphicsMagick */
+  ret = dt_imageio_open_exotic(img, filename, buf);
+  if(ret == DT_IMAGEIO_OK || ret == DT_IMAGEIO_CACHE_FULL)
+    return ret;
 
   return DT_IMAGEIO_FILE_CORRUPTED;
 }
@@ -589,356 +740,441 @@ void dt_imageio_to_fractional(float in, uint32_t *num, uint32_t *den)
   }
 }
 
-int dt_imageio_export(const uint32_t imgid, const char *filename, dt_imageio_module_format_t *format,
-                      dt_imageio_module_data_t *format_params, const gboolean high_quality, const gboolean upscale,
-                      const gboolean copy_metadata, dt_colorspaces_color_profile_type_t icc_type,
-                      const gchar *icc_filename, dt_iop_color_intent_t icc_intent,
-                      dt_imageio_module_storage_t *storage, dt_imageio_module_data_t *storage_params, int num,
-                      int total)
+int dt_imageio_export(const int32_t imgid, const char *filename, dt_imageio_module_format_t *format,
+                      dt_imageio_module_data_t *format_params, const gboolean high_quality,
+                      const gboolean copy_metadata, const gboolean export_masks,
+                      dt_colorspaces_color_profile_type_t icc_type, const gchar *icc_filename,
+                      dt_iop_color_intent_t icc_intent, dt_imageio_module_storage_t *storage,
+                      dt_imageio_module_data_t *storage_params, int num, int total, dt_export_metadata_t *metadata)
 {
   if(strcmp(format->mime(format_params), "x-copy") == 0)
     /* This is a just a copy, skip process and just export */
-    return format->write_image(format_params, filename, NULL, icc_type, icc_filename, NULL, 0, imgid, num, total, NULL);
+    return format->write_image(format_params, filename, NULL, icc_type, icc_filename, NULL, 0, imgid, num, total, NULL,
+                               export_masks);
   else
-    return dt_imageio_export_with_flags(imgid, filename, format, format_params, FALSE, FALSE, high_quality, upscale,
-                                        FALSE, NULL, copy_metadata, icc_type, icc_filename, icc_intent, storage,
-                                        storage_params, num, total);
+  {
+    const gboolean is_scaling =
+      dt_conf_is_equal("plugins/lighttable/export/resizing", "scaling");
+
+    return dt_imageio_export_with_flags(imgid, filename, format, format_params, FALSE, FALSE, TRUE, is_scaling,
+                                        FALSE, NULL, copy_metadata, export_masks, icc_type, icc_filename, icc_intent,
+                                        storage, storage_params, num, total, metadata, NULL);
+  }
+}
+
+gboolean _apply_style_before_export(dt_develop_t *dev, dt_imageio_module_data_t *format_params, const int32_t imgid)
+{
+  GList *style_items = dt_styles_get_item_list(format_params->style, TRUE, -1);
+  if(IS_NULL_PTR(style_items))
+  {
+    dt_control_log(_("cannot find the style '%s' to apply during export."), format_params->style);
+    return TRUE;
+  }
+
+  dt_ioppr_check_iop_order(dev, imgid, "dt_imageio_export_with_flags");
+  dt_dev_pop_history_items(dev);
+  dt_ioppr_update_for_style_items(dev, style_items, TRUE);
+
+  for(GList *st_items = style_items; st_items; st_items = g_list_next(st_items))
+  {
+    dt_style_item_t *st_item = (dt_style_item_t *)st_items->data;
+    dt_styles_apply_style_item(dev, st_item);
+  }
+
+  g_list_free_full(style_items, dt_style_item_free);
+  style_items = NULL;
+
+  return FALSE;
+}
+
+void _print_export_debug(dt_dev_pixelpipe_t *pipe, dt_imageio_module_data_t *format_params, const gboolean use_style)
+{
+  if(darktable.unmuted & DT_DEBUG_IMAGEIO)
+  {
+    fprintf(stderr,"[dt_imageio_export_with_flags] ");
+    if(use_style)
+    {
+      fprintf(stderr,"appending style `%s'\n", format_params->style);
+    }
+    else fprintf(stderr,"\n");
+    int cnt = 0;
+    for(GList *nodes = pipe->nodes; nodes; nodes = g_list_next(nodes))
+    {
+      dt_dev_pixelpipe_iop_t *piece = (dt_dev_pixelpipe_iop_t *)nodes->data;
+      if(piece->enabled)
+      {
+        cnt++;
+        fprintf(stderr," %s", piece->module->op);
+      }
+    }
+    fprintf(stderr," (%i)\n", cnt);
+  }
+}
+
+
+void _filter_pipeline(const char *filter, dt_dev_pixelpipe_t *pipe)
+{
+  // Warning: can only filter prior to or past to a certain module, but not both !!!
+  if(filter)
+  {
+    if(!strncmp(filter, "pre:", 4)) dt_dev_pixelpipe_disable_after(pipe, filter + 4);
+    if(!strncmp(filter, "post:", 5)) dt_dev_pixelpipe_disable_before(pipe, filter + 5);
+  }
+}
+
+
+gboolean _get_export_size(dt_develop_t *dev, dt_dev_pixelpipe_t *pipe,
+                          const dt_imageio_module_data_t *format_params, const gboolean is_scaling, double *scale,
+                          int width, int height, int *processed_width, int *processed_height)
+{
+  const double image_ratio = (double)pipe->processed_width / (double)pipe->processed_height;
+
+  if(is_scaling)
+  {
+    double _num, _denum;
+    dt_imageio_resizing_factor_get_and_parsing(&_num, &_denum);
+    const double scale_factor = _num / _denum;
+    *scale = fmin(scale_factor, 1.);
+    *processed_height = (int)roundf(pipe->processed_height * (*scale));
+    *processed_width = (int)roundf(pipe->processed_width * (*scale));
+    return 0;
+  }
+
+  // if width and height are both 0, we use the full resolution of the image
+  if(width == 0 && height == 0)
+  {
+    // original resolution
+    *processed_width = pipe->processed_width;
+    *processed_height = pipe->processed_height;
+    *scale = 1.;
+    return 0;
+  }
+
+  if(width > 0 && height > 0)
+  {
+    // fixed width and height : fit within a bounding box
+    *processed_width = MIN(pipe->processed_width, width);
+    *processed_height = MIN(pipe->processed_height, height);
+    double scale_x = (double)*processed_width / (double)pipe->processed_width;
+    double scale_y = (double)*processed_height / (double)pipe->processed_height;
+    *scale = fmin(scale_x, scale_y);
+
+    // Note : we handle each case separately to avoid rounding errors
+    if(image_ratio > 1.0)
+    {
+      // landscape image, width is the limiting factor
+      *processed_width = MIN((int)roundf(pipe->processed_width * (*scale)), pipe->processed_width);
+      *processed_height = MIN((int)roundf(*processed_width / image_ratio), pipe->processed_height);
+    }
+    else if(image_ratio < 1.0)
+    {
+      // portrait image, height is the limiting factor
+      *processed_height = MIN((int)roundf(pipe->processed_height * (*scale)), pipe->processed_height);
+      *processed_width = MIN((int)roundf(*processed_height * image_ratio), pipe->processed_width);
+    }
+    else
+    {
+      // square image, both width and height are the limiting factors
+      *processed_width = MIN((int)roundf(pipe->processed_width * (*scale)), pipe->processed_width);
+      *processed_height = MIN((int)roundf(pipe->processed_height * (*scale)), pipe->processed_height);
+    }
+    return 0;
+  }
+
+  if(width > 0)
+  {
+    // fluid height, fixed width
+    *processed_width = MIN(pipe->processed_width, width);
+    *processed_height = (int)roundf(*processed_width / image_ratio);
+  }
+  else if(height > 0)
+  {
+    // fluid width, fixed height
+    *processed_height = MIN(pipe->processed_height, height);
+    *processed_width = (int)roundf(*processed_height * image_ratio);
+  }
+
+  double scale_x = (double)*processed_width / (double)pipe->processed_width;
+  double scale_y = (double)*processed_height / (double)pipe->processed_height;
+  *scale = fmin(scale_x, scale_y);
+
+  return 0;
+}
+
+
+void _clamp_float_to_uint8(const float *const inbuf, uint8_t *const outbuf, const size_t processed_width,
+                           const size_t processed_height)
+{
+  __OMP_PARALLEL_FOR__()
+  for(size_t k = 0; k < processed_width * processed_height; k++)
+    for_four_channels(c)
+      outbuf[4 * k + c] = (uint8_t)CLAMPF(roundf(inbuf[4 * k + c] * 255.f), 0.f, 255.f);
+}
+
+
+void _swap_byteorder_float_to_uint8(const float *const restrict inbuf, uint8_t *const outbuf,
+                                    const size_t processed_width, const size_t processed_height)
+{
+  __OMP_PARALLEL_FOR__()
+  for(size_t k = 0; k < processed_width * processed_height; k++)
+  {
+    outbuf[4 * k + 0] = (uint8_t)CLAMPF(roundf(inbuf[4 * k + 2] * 255.f), 0.f, 255.f);
+    outbuf[4 * k + 1] = (uint8_t)CLAMPF(roundf(inbuf[4 * k + 1] * 255.f), 0.f, 255.f);
+    outbuf[4 * k + 2] = (uint8_t)CLAMPF(roundf(inbuf[4 * k + 0] * 255.f), 0.f, 255.f);
+    outbuf[4 * k + 3] = (uint8_t)CLAMPF(roundf(inbuf[4 * k + 3] * 255.f), 0.f, 255.f);
+  }
+}
+
+
+void _export_final_buffer_to_uint16(const float *const restrict inbuf, uint16_t *const outbuf,
+                                    const size_t processed_width, const size_t processed_height)
+{
+  __OMP_PARALLEL_FOR__()
+  for(size_t k = 0; k < processed_width * processed_height; k++)
+    for_four_channels(c)
+      outbuf[4 * k + c] = (uint16_t)CLAMP(roundf(inbuf[4 * k + c] * 65535.f), 0.f, 65535.f);
 }
 
 // internal function: to avoid exif blob reading + 8-bit byteorder flag + high-quality override
-int dt_imageio_export_with_flags(const uint32_t imgid, const char *filename,
+int dt_imageio_export_with_flags(const int32_t imgid, const char *filename,
                                  dt_imageio_module_format_t *format, dt_imageio_module_data_t *format_params,
                                  const gboolean ignore_exif, const gboolean display_byteorder,
-                                 const gboolean high_quality, const gboolean upscale, const gboolean thumbnail_export,
-                                 const char *filter, const gboolean copy_metadata,
+                                 const gboolean high_quality, gboolean is_scaling, const gboolean thumbnail_export,
+                                 const char *filter, const gboolean copy_metadata, const gboolean export_masks,
                                  dt_colorspaces_color_profile_type_t icc_type, const gchar *icc_filename,
-                                 dt_iop_color_intent_t icc_intent,
-                                 dt_imageio_module_storage_t *storage,
-                                 dt_imageio_module_data_t *storage_params, int num, int total)
+                                 dt_iop_color_intent_t icc_intent, dt_imageio_module_storage_t *storage,
+                                 dt_imageio_module_data_t *storage_params, int num, int total,
+                                 dt_export_metadata_t *metadata, dt_atomic_int *shutdown)
 {
+  dt_times_t start;
+  dt_get_times(&start);
+
+  dt_mipmap_buffer_t buf;
+  dt_mipmap_cache_t *cache = darktable.mipmap_cache;
+  void *outbuf = NULL;
+
+  // Get the history, aka sequence of editing changes
   dt_develop_t dev;
   dt_dev_init(&dev, 0);
   dt_dev_load_image(&dev, imgid);
+  dt_ioppr_resync_modules_order(&dev);
 
-  const int buf_is_downscaled
-      = (thumbnail_export && dt_conf_get_bool("plugins/lighttable/low_quality_thumbnails"));
+  // Apply styles on top of current history
+  const gboolean use_style = !thumbnail_export && format_params->style[0] != '\0';
+  //  If a style is to be applied during export, add the iop params into the history
+  if(use_style && _apply_style_before_export(&dev, format_params, imgid))
+    goto error;
 
-  dt_mipmap_buffer_t buf;
-  if(buf_is_downscaled)
-    dt_mipmap_cache_get(darktable.mipmap_cache, &buf, imgid, DT_MIPMAP_F, DT_MIPMAP_BLOCKING, 'r');
-  else
-    dt_mipmap_cache_get(darktable.mipmap_cache, &buf, imgid, DT_MIPMAP_FULL, DT_MIPMAP_BLOCKING, 'r');
+  int width = MAX(format_params->max_width, 0);
+  int height = MAX(format_params->max_height, 0);
+  double scale = 1.;
 
-  const dt_image_t *img = &dev.image_storage;
-
-  if(!buf.buf || !buf.width || !buf.height)
-  {
-    fprintf(stderr, "allocation failed???\n");
-    dt_control_log(_("image `%s' is not available!"), img->filename);
-    goto error_early;
-  }
-
-  const int wd = img->width;
-  const int ht = img->height;
-
-
+  // Get a pipeline, aka sequence of nodes
   int res = 0;
-
-  dt_times_t start;
-  dt_get_times(&start);
   dt_dev_pixelpipe_t pipe;
-  res = thumbnail_export ? dt_dev_pixelpipe_init_thumbnail(&pipe, wd, ht)
-                         : dt_dev_pixelpipe_init_export(&pipe, wd, ht, format->levels(format_params), TRUE); // TODO
-  if(!res)
+  if(thumbnail_export)
+    res = dt_dev_pixelpipe_init_thumbnail(&pipe);
+  else
+    res = dt_dev_pixelpipe_init_export(&pipe, format->levels(format_params), export_masks);
+
+  if(!res) goto error;
+
+  pipe.shutdown_ext = shutdown;
+
+  dt_dev_pixelpipe_create_nodes(&pipe, &dev);
+
+  // Sync history with pipeline nodes
+  // Update the ICC type if DT_COLORSPACE_NONE is passed
+  dt_colorspaces_get_output_profile(imgid, &icc_type, icc_filename);
+  dt_dev_pixelpipe_set_icc(&pipe, icc_type, icc_filename, icc_intent);
+  
+  // Find out what input size we want
+  dt_mipmap_size_t size = DT_MIPMAP_FULL;
+
+  // Take a local copy of the input buffer so we can release the mipmap cache lock immediately
+  dt_mipmap_cache_get(cache, &buf, imgid, size, DT_MIPMAP_BLOCKING, 'r');
+
+  if(IS_NULL_PTR(buf.buf) || buf.width == 0 || buf.height == 0)
   {
-    dt_control_log(
-        _("failed to allocate memory for %s, please lower the threads used for export or buy more memory."),
-        thumbnail_export ? C_("noun", "thumbnail export") : C_("noun", "export"));
+    dt_mipmap_cache_release(cache, &buf);
     goto error;
   }
 
-  //  If a style is to be applied during export, add the iop params into the history
-  if(!thumbnail_export && format_params->style[0] != '\0')
-  {
-    GList *style_items = dt_styles_get_item_list(format_params->style, TRUE, -1);
-    if(!style_items)
-    {
-      dt_control_log(_("cannot find the style '%s' to apply during export."), format_params->style);
-      goto error;
-    }
+  const size_t buf_width = buf.width;
+  const size_t buf_height = buf.height;
+  dt_mipmap_cache_release(cache, &buf);
 
-    GList *modules_used = NULL;
-
-    dt_dev_pop_history_items_ext(&dev, dev.history_end);
-
-    GList *st_items = g_list_last(style_items);
-    while(st_items)
-    {
-      dt_style_item_t *st_item = (dt_style_item_t *)(st_items->data);
-
-      dt_styles_apply_style_item(&dev, st_item, &modules_used, format_params->style_append);
-
-      st_items = g_list_previous(st_items);
-    }
-
-    g_list_free(modules_used);
-    g_list_free_full(style_items, dt_style_item_free);
-  }
-
-  dt_dev_pixelpipe_set_icc(&pipe, icc_type, icc_filename, icc_intent);
-  dt_dev_pixelpipe_set_input(&pipe, &dev, (float *)buf.buf, buf.width, buf.height, buf.iscale);
-  dt_dev_pixelpipe_create_nodes(&pipe, &dev);
+  // Update size with actual input and resync nodes
+  dt_dev_pixelpipe_set_input(&pipe, &dev, imgid, buf_width, buf_height, buf.iscale, size);
   dt_dev_pixelpipe_synch_all(&pipe, &dev);
 
-  if(filter)
-  {
-    if(!strncmp(filter, "pre:", 4)) dt_dev_pixelpipe_disable_after(&pipe, filter + 4);
-    if(!strncmp(filter, "post:", 5)) dt_dev_pixelpipe_disable_before(&pipe, filter + 5);
-  }
+  // Write debug info to stdout
+  _print_export_debug(&pipe, format_params, use_style);
 
-  dt_dev_pixelpipe_get_dimensions(&pipe, &dev, pipe.iwidth, pipe.iheight, &pipe.processed_width,
-                                  &pipe.processed_height);
+  // Remove modules past or prior a certain one.
+  // Useful for partial exports, for technical purposes (HDR merge)
+  _filter_pipeline(filter, &pipe);
+
+  // Get theoritical final size of image, taking distortions and croppings AND borders into account,
+  // considering full-size original input. Meaning we can enlarge or reduce the original image,
+  // even taking full-res input.
+  // Needs to be done after optional filtering, in case we filter out distortion modules
+  dt_dev_pixelpipe_get_roi_out(&pipe, &dev, pipe.iwidth, pipe.iheight, &pipe.processed_width,
+                               &pipe.processed_height);
 
   dt_show_times(&start, "[export] creating pixelpipe");
 
-  // find output color profile for this image:
-  int sRGB = 1;
-  if(icc_type == DT_COLORSPACE_SRGB)
-  {
-    sRGB = 1;
-  }
-  else if(icc_type == DT_COLORSPACE_NONE)
-  {
-    GList *modules = dev.iop;
-    dt_iop_module_t *colorout = NULL;
-    while(modules)
-    {
-      colorout = (dt_iop_module_t *)modules->data;
-      if(colorout->get_p && strcmp(colorout->op, "colorout") == 0)
-      {
-        const dt_colorspaces_color_profile_type_t *type = colorout->get_p(colorout->params, "type");
-        sRGB = (!type || *type == DT_COLORSPACE_SRGB);
-        break; // colorout can't have > 1 instance
-      }
-      modules = g_list_next(modules);
-    }
-  }
-  else
-  {
-    sRGB = 0;
-  }
+  // Compute the actual final sizes that fit within the bounding box width*height
+  // while preserving original image ratio
+  int processed_width = 0;
+  int processed_height = 0;
+  _get_export_size(&dev, &pipe, format_params, is_scaling, &scale, width, height,
+                     &processed_width, &processed_height);
 
-  // get only once at the beginning, in case the user changes it on the way:
-  const gboolean high_quality_processing
-      = ((format_params->max_width == 0 || format_params->max_width >= pipe.processed_width)
-         && (format_params->max_height == 0 || format_params->max_height >= pipe.processed_height))
-            ? FALSE
-            : high_quality;
+  dt_print(DT_DEBUG_IMAGEIO,
+           "[dt_imageio_export] (direct) image input %ix%i, turned to output %ix%i, will be exported to fit %ix%i "
+           "--> final size is %ix%i\n",
+           pipe.iwidth, pipe.iheight, pipe.processed_width, pipe.processed_height, width, height, processed_width,
+           processed_height);
 
-  const int width = format_params->max_width;
-  const int height = format_params->max_height;
-
-  const float max_scale = ( upscale && ( width > 0 || height > 0 )) ? 100.0 : 1.0;
-
-  const double scalex = width > 0 ? fminf(width / (double)pipe.processed_width, max_scale) : max_scale;
-  const double scaley = height > 0 ? fminf(height / (double)pipe.processed_height, max_scale) : max_scale;
-  const double scale = fminf(scalex, scaley);
-
-  const int processed_width = scale * pipe.processed_width + .5f;
-  const int processed_height = scale * pipe.processed_height + .5f;
 
   const int bpp = format->bpp(format_params);
 
+  dt_iop_roi_t roi = (dt_iop_roi_t){ 0, 0, processed_width, processed_height, scale };
+
   dt_get_times(&start);
-  if(high_quality_processing)
+  int err = dt_dev_pixelpipe_process(&pipe, &dev, roi);
+  dt_show_times(&start, thumbnail_export ? "[dev_process_thumbnail] pixel pipeline processing thread"
+                                         : "[dev_process_export] pixel pipeline processing thread");
+
+  if(dt_dev_backbuf_get_hash(&pipe.backbuf) == -1 || err)
   {
-    /*
-     * if high quality processing was requested, downsampling will be done
-     * at the very end of the pipe (just before border and watermark)
-     */
-    dt_dev_pixelpipe_process_no_gamma(&pipe, &dev, 0, 0, processed_width, processed_height, scale);
+    dt_print(DT_DEBUG_IMAGEIO, "[dt_imageio_export_with_flags] no valid output buffer\n");
+    goto error;
   }
-  else
-  {
-    // else, downsampling will be right after demosaic
 
-    // so we need to turn temporarily disable in-pipe late downsampling iop.
+  struct dt_pixel_cache_entry_t *cache_entry;
+  void *data = NULL;
+  if(!dt_dev_pixelpipe_cache_peek(darktable.pixelpipe_cache, dt_dev_backbuf_get_hash(&pipe.backbuf), &data,
+                                  &cache_entry, pipe.devid, NULL))
+    goto error;
 
-    // find the finalscale module
-    dt_dev_pixelpipe_iop_t *finalscale = NULL;
-    {
-      GList *nodes = g_list_last(pipe.nodes);
-      while(nodes)
-      {
-        dt_dev_pixelpipe_iop_t *node = (dt_dev_pixelpipe_iop_t *)(nodes->data);
-        if(!strcmp(node->module->op, "finalscale"))
-        {
-          finalscale = node;
-          break;
-        }
-        nodes = g_list_previous(nodes);
-      }
-    }
+  /* `peek()` only exposes the published cacheline, it does not transfer ownership.
+   * Thumbnail/export conversion borrows the final pipeline output while the pipe backbuffer keeps
+   * its own keepalive reference. Take and release our own explicit cache ref here so we don't
+   * accidentally consume the backbuffer keepalive and free the final output too early. */
+  dt_dev_pixelpipe_cache_ref_count_entry(darktable.pixelpipe_cache, TRUE, cache_entry);
+  dt_dev_pixelpipe_cache_rdlock_entry(darktable.pixelpipe_cache, TRUE, cache_entry);
 
-    if(finalscale) finalscale->enabled = 0;
-
-    // do the processing (8-bit with special treatment, to make sure we can use openmp further down):
-    if(bpp == 8)
-      dt_dev_pixelpipe_process(&pipe, &dev, 0, 0, processed_width, processed_height, scale);
-    else
-      dt_dev_pixelpipe_process_no_gamma(&pipe, &dev, 0, 0, processed_width, processed_height, scale);
-
-    if(finalscale) finalscale->enabled = 1;
-  }
-  dt_show_times(&start, thumbnail_export ? "[dev_process_thumbnail] pixel pipeline processing"
-                                         : "[dev_process_export] pixel pipeline processing");
-
-  uint8_t *outbuf = pipe.backbuf;
-
-  // downconversion to low-precision formats:
+  // Down-conversion to low-precision formats:
+  const size_t pixels = pipe.backbuf.width * pipe.backbuf.height * 4;
   if(bpp == 8)
   {
-    if(display_byteorder)
+    outbuf = dt_pixelpipe_cache_alloc_align_cache(
+        sizeof(uint8_t) * pixels,
+        0);
+    if(outbuf && display_byteorder)
+      _swap_byteorder_float_to_uint8(data, outbuf, pipe.backbuf.width, pipe.backbuf.height);
+    else if(outbuf)
+      _clamp_float_to_uint8(data, outbuf, pipe.backbuf.width, pipe.backbuf.height);
+
+    /* Thumbnail export stores the in-memory RGBA buffer straight into the mipmap cache.
+     * The thumbnail pipeline does not maintain a meaningful alpha contract across all
+     * modules, so random zero/garbage alpha values would make valid RGB thumbnails render
+     * black in consumers that composite the mipmap buffer. Keep thumbnail alpha opaque at
+     * the export boundary and leave RGB untouched. */
+    if(outbuf && thumbnail_export)
     {
-      if(high_quality_processing)
-      {
-        const float *const inbuf = (float *)outbuf;
-        for(size_t k = 0; k < (size_t)processed_width * processed_height; k++)
-        {
-          // convert in place, this is unfortunately very serial..
-          const uint8_t r = CLAMP(inbuf[4 * k + 2] * 0xff, 0, 0xff);
-          const uint8_t g = CLAMP(inbuf[4 * k + 1] * 0xff, 0, 0xff);
-          const uint8_t b = CLAMP(inbuf[4 * k + 0] * 0xff, 0, 0xff);
-          outbuf[4 * k + 0] = r;
-          outbuf[4 * k + 1] = g;
-          outbuf[4 * k + 2] = b;
-        }
-      }
-      // else processing output was 8-bit already, and no need to swap order
-    }
-    else // need to flip
-    {
-      // ldr output: char
-      if(high_quality_processing)
-      {
-        const float *const inbuf = (float *)outbuf;
-        for(size_t k = 0; k < (size_t)processed_width * processed_height; k++)
-        {
-          // convert in place, this is unfortunately very serial..
-          const uint8_t r = CLAMP(inbuf[4 * k + 0] * 0xff, 0, 0xff);
-          const uint8_t g = CLAMP(inbuf[4 * k + 1] * 0xff, 0, 0xff);
-          const uint8_t b = CLAMP(inbuf[4 * k + 2] * 0xff, 0, 0xff);
-          outbuf[4 * k + 0] = r;
-          outbuf[4 * k + 1] = g;
-          outbuf[4 * k + 2] = b;
-        }
-      }
-      else
-      { // !display_byteorder, need to swap:
-        uint8_t *const buf8 = pipe.backbuf;
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(processed_width, processed_height, buf8) \
-  schedule(static)
-#endif
-        // just flip byte order
-        for(size_t k = 0; k < (size_t)processed_width * processed_height; k++)
-        {
-          uint8_t tmp = buf8[4 * k + 0];
-          buf8[4 * k + 0] = buf8[4 * k + 2];
-          buf8[4 * k + 2] = tmp;
-        }
-      }
+      uint8_t *thumbnail_buf = (uint8_t *)outbuf;
+      __OMP_PARALLEL_FOR__()
+      for(size_t k = 0; k < pixels / 4; k++) thumbnail_buf[4 * k + 3] = UINT8_MAX;
     }
   }
   else if(bpp == 16)
   {
-    // uint16_t per color channel
-    float *buff = (float *)outbuf;
-    uint16_t *buf16 = (uint16_t *)outbuf;
-    for(int y = 0; y < processed_height; y++)
-      for(int x = 0; x < processed_width; x++)
-      {
-        // convert in place
-        const size_t k = (size_t)processed_width * y + x;
-        for(int i = 0; i < 3; i++) buf16[4 * k + i] = CLAMP(buff[4 * k + i] * 0x10000, 0, 0xffff);
-      }
-  }
-  // else output float, no further harm done to the pixels :)
+    outbuf = dt_pixelpipe_cache_alloc_align_cache(
+        sizeof(uint16_t) * pixels,
+        0);
+    if(outbuf)
+      _export_final_buffer_to_uint16(data, outbuf, pipe.backbuf.width, pipe.backbuf.height);
 
-  format_params->width = processed_width;
-  format_params->height = processed_height;
+    if(outbuf && thumbnail_export)
+    {
+      uint16_t *thumbnail_buf = (uint16_t *)outbuf;
+      __OMP_PARALLEL_FOR__()
+      for(size_t k = 0; k < pixels / 4; k++) thumbnail_buf[4 * k + 3] = UINT16_MAX;
+    }
+  }
+  else // output float, no further harm done to the pixels :)
+  {
+    outbuf = dt_pixelpipe_cache_alloc_align_cache(
+        sizeof(float_t) * pixels,
+        0);
+    if(outbuf)
+      memcpy(outbuf, data, sizeof(float_t) * pixels);
+
+    if(outbuf && thumbnail_export)
+    {
+      float *thumbnail_buf = (float *)outbuf;
+      __OMP_PARALLEL_FOR__()
+      for(size_t k = 0; k < pixels / 4; k++) thumbnail_buf[4 * k + 3] = 1.0f;
+    }
+  }
+
+  // Decrease ref count on the cache entry and release the read lock
+  dt_dev_pixelpipe_cache_ref_count_entry(darktable.pixelpipe_cache, FALSE, cache_entry);
+  dt_dev_pixelpipe_cache_rdlock_entry(darktable.pixelpipe_cache, FALSE, cache_entry);
+
+  if(IS_NULL_PTR(outbuf)) goto error;
+
+  format_params->width = pipe.backbuf.width;
+  format_params->height = pipe.backbuf.height;
+
+  // Exif data should be 65536 bytes max, but if original size is close to that,
+  // adding new tags could make it go over that... so let it be and see what
+  // happens when we write the image
+  int length = 0;
+  uint8_t *exif_profile = NULL;
 
   if(!ignore_exif)
   {
-    int length;
-    uint8_t *exif_profile = NULL; // Exif data should be 65536 bytes max, but if original size is close to that,
-                                  // adding new tags could make it go over that... so let it be and see what
-                                  // happens when we write the image
-    char pathname[PATH_MAX] = { 0 };
     gboolean from_cache = TRUE;
-    dt_image_full_path(imgid, pathname, sizeof(pathname), &from_cache);
+    char pathname[PATH_MAX] = { 0 };
+    dt_image_full_path(imgid,  pathname,  sizeof(pathname),  &from_cache, __FUNCTION__);
+    // find output color profile for this image:
+    int sRGB = (icc_type == DT_COLORSPACE_SRGB);
     // last param is dng mode, it's false here
-    length = dt_exif_read_blob(&exif_profile, pathname, imgid, sRGB, processed_width, processed_height, 0);
-
-    res = format->write_image(format_params, filename, outbuf, icc_type, icc_filename, exif_profile, length, imgid,
-                              num, total, &pipe);
-
-    free(exif_profile);
+    length = dt_exif_read_blob(&exif_profile, pathname, imgid, sRGB, pipe.backbuf.width, pipe.backbuf.height, 0);
   }
-  else
-  {
-    res = format->write_image(format_params, filename, outbuf, icc_type, icc_filename, NULL, 0, imgid, num, total,
-                              &pipe);
-  }
+
+  // Finally: write image buffer to target container
+  res = format->write_image(format_params, filename, outbuf, icc_type, icc_filename, exif_profile, length, imgid,
+                            num, total, &pipe, export_masks);
+
+  dt_free(exif_profile);
+  if(res) goto error;
 
   dt_dev_pixelpipe_cleanup(&pipe);
   dt_dev_cleanup(&dev);
-  dt_mipmap_cache_release(darktable.mipmap_cache, &buf);
 
   /* now write xmp into that container, if possible */
   if(copy_metadata && (format->flags(format_params) & FORMAT_FLAGS_SUPPORT_XMP))
-  {
-    dt_exif_xmp_attach(imgid, filename);
-    // no need to cancel the export if this fail
-  }
+    dt_exif_xmp_attach_export(imgid, filename, metadata);
 
   if(!thumbnail_export && strcmp(format->mime(format_params), "memory")
     && !(format->flags(format_params) & FORMAT_FLAGS_NO_TMPFILE))
   {
-#ifdef USE_LUA
-    //Synchronous calling of lua intermediate-export-image events
-    dt_lua_lock();
-
-    lua_State *L = darktable.lua_state.state;
-
-    luaA_push(L, dt_lua_image_t, &imgid);
-
-    lua_pushstring(L, filename);
-
-    luaA_push_type(L, format->parameter_lua_type, format_params);
-
-    if (storage)
-      luaA_push_type(L, storage->parameter_lua_type, storage_params);
-    else
-      lua_pushnil(L);
-
-    dt_lua_event_trigger(L, "intermediate-export-image", 4);
-
-    dt_lua_unlock();
-#endif
-
-    dt_control_signal_raise(darktable.signals, DT_SIGNAL_IMAGE_EXPORT_TMPFILE, imgid, filename, format,
+    DT_DEBUG_CONTROL_SIGNAL_RAISE(darktable.signals, DT_SIGNAL_IMAGE_EXPORT_TMPFILE, imgid, filename, format,
                             format_params, storage, storage_params);
   }
 
-  return res;
+  dt_pixelpipe_cache_free_align(outbuf);
+  return 0; // success
 
 error:
+  dt_pixelpipe_cache_free_align(outbuf);
   dt_dev_pixelpipe_cleanup(&pipe);
-error_early:
   dt_dev_cleanup(&dev);
-  dt_mipmap_cache_release(darktable.mipmap_cache, &buf);
   return 1;
 }
 
@@ -949,24 +1185,48 @@ dt_imageio_retval_t dt_imageio_open_exotic(dt_image_t *img, const char *filename
                                            dt_mipmap_buffer_t *buf)
 {
   // if buf is NULL, don't proceed
-  if(!buf) return DT_IMAGEIO_OK;
-#ifdef HAVE_GRAPHICSMAGICK
-  dt_imageio_retval_t ret = dt_imageio_open_gm(img, filename, buf);
-  if(ret == DT_IMAGEIO_OK || ret == DT_IMAGEIO_CACHE_FULL)
-  {
-    img->buf_dsc.cst = iop_cs_rgb;
-    img->buf_dsc.filters = 0u;
-    img->flags &= ~DT_IMAGE_RAW;
-    img->flags &= ~DT_IMAGE_HDR;
-    img->flags |= DT_IMAGE_LDR;
-    img->loader = LOADER_GM;
-    return ret;
-  }
+  if(IS_NULL_PTR(buf))
+    return DT_IMAGEIO_OK;
+
+  dt_imageio_retval_t ret;
+
+#if defined(HAVE_GRAPHICSMAGICK)
+  ret = dt_imageio_open_gm(img, filename, buf);
+#elif defined(HAVE_IMAGEMAGICK)
+  ret = dt_imageio_open_im(img, filename, buf);
+#else
+  ret = DT_IMAGEIO_FILE_CORRUPTED;
 #endif
 
-  return DT_IMAGEIO_FILE_CORRUPTED;
+  return ret;
 }
 
+void dt_imageio_update_monochrome_workflow_tag(int32_t id, int mask)
+{
+  if(mask & (DT_IMAGE_MONOCHROME | DT_IMAGE_MONOCHROME_PREVIEW | DT_IMAGE_MONOCHROME_BAYER))
+  {
+    guint tagid = 0;
+    char tagname[64];
+    snprintf(tagname, sizeof(tagname), "darktable|mode|monochrome");
+    dt_tag_new(tagname, &tagid);
+    dt_tag_attach(tagid, id, FALSE, FALSE);
+  }
+  else
+    dt_tag_detach_by_string("darktable|mode|monochrome", id, FALSE, FALSE);
+
+  DT_DEBUG_CONTROL_SIGNAL_RAISE(darktable.signals, DT_SIGNAL_TAG_CHANGED);
+}
+
+void dt_imageio_set_hdr_tag(dt_image_t *img)
+{
+  guint tagid = 0;
+  char tagname[64];
+  snprintf(tagname, sizeof(tagname), "darktable|mode|hdr");
+  dt_tag_new(tagname, &tagid);
+  dt_tag_attach(tagid, img->id, FALSE, FALSE);
+  img->flags |= DT_IMAGE_HDR;
+  img->flags &= ~DT_IMAGE_LDR;
+}
 
 // =================================================
 //   combined reading
@@ -977,36 +1237,104 @@ dt_imageio_retval_t dt_imageio_open(dt_image_t *img,               // non-const 
                                     dt_mipmap_buffer_t *buf)
 {
   /* first of all, check if file exists, don't bother to test loading if not exists */
-  if(!g_file_test(filename, G_FILE_TEST_IS_REGULAR)) return !DT_IMAGEIO_OK;
+  if(!g_file_test(filename, G_FILE_TEST_IS_REGULAR))
+    return !DT_IMAGEIO_OK;
+
+  const int32_t was_hdr = (img->flags & DT_IMAGE_HDR);
+  const int32_t was_bw = dt_image_monochrome_flags(img);
 
   dt_imageio_retval_t ret = DT_IMAGEIO_FILE_CORRUPTED;
   img->loader = LOADER_UNKNOWN;
 
-  /* check if file is ldr using magic's */
-  if(dt_imageio_is_ldr(filename)) ret = dt_imageio_open_ldr(img, filename, buf);
+  // Start with extensions that are supposed to work.
+  // If they don't, they are corrupted.
 
-  /* silly check using file extensions: */
-  if(ret != DT_IMAGEIO_OK && ret != DT_IMAGEIO_CACHE_FULL && dt_imageio_is_hdr(filename))
-    ret = dt_imageio_open_hdr(img, filename, buf);
-
-  /* use rawspeed to load the raw */
-  if(ret != DT_IMAGEIO_OK && ret != DT_IMAGEIO_CACHE_FULL)
+  if(dt_imageio_is_raster(filename))
   {
-    ret = dt_imageio_open_rawspeed(img, filename, buf);
-    if(ret == DT_IMAGEIO_OK)
+    ret = dt_imageio_open_raster(img, filename, buf);
+    if(ret != DT_IMAGEIO_OK)
     {
-      img->buf_dsc.cst = iop_cs_RAW;
-      img->loader = LOADER_RAWSPEED;
+      fprintf(stderr, "[imageio] The file %s is corrupted. Abort.\n", filename);
+      dt_control_log(_("The file `%s` is corrupted."), filename);
+      return ret;
     }
   }
 
-  /* fallback that tries to open file via GraphicsMagick */
+  if(dt_imageio_is_raw(filename))
+  {
+    ret = dt_imageio_open_raw(img, filename, buf);
+    if(ret != DT_IMAGEIO_OK)
+    {
+      fprintf(stderr, "[imageio] The file %s is corrupted. Abort.\n", filename);
+      dt_control_log(_("The file `%s` is corrupted."), filename);
+      return ret;
+    }
+  }
+
+  if(dt_imageio_is_hdr(filename))
+  {
+    ret = dt_imageio_open_hdr(img, filename, buf);
+    if(ret != DT_IMAGEIO_OK)
+    {
+      fprintf(stderr, "[imageio] The file %s is corrupted. Abort.\n", filename);
+      dt_control_log(_("The file `%s` is corrupted."), filename);
+      return ret;
+    }
+  }
+
+  // fallback: bruteforce everything hoping for a miracle
+  // Most likely, it's a format we never heard of.
   if(ret != DT_IMAGEIO_OK && ret != DT_IMAGEIO_CACHE_FULL)
-    ret = dt_imageio_open_exotic(img, filename, buf);
+    ret = dt_imageio_open_raster(img, filename, buf);
+
+  if(ret != DT_IMAGEIO_OK && ret != DT_IMAGEIO_CACHE_FULL)
+    ret = dt_imageio_open_raw(img, filename, buf);
+
+  if(ret != DT_IMAGEIO_OK && ret != DT_IMAGEIO_CACHE_FULL)
+    ret = dt_imageio_open_hdr(img, filename, buf);
+
+  // Final check and abort
+  if(ret != DT_IMAGEIO_OK)
+  {
+    fprintf(stderr, "[imageio] The file %s is supported by none of our decoders.\n", filename);
+    dt_control_log(_("The file `%s` is supported by none of our decoders."), filename);
+    return ret;
+  }
+
+  if((ret == DT_IMAGEIO_OK) && !was_hdr && (img->flags & DT_IMAGE_HDR))
+    dt_imageio_set_hdr_tag(img);
+
+  if((ret == DT_IMAGEIO_OK) && (was_bw != dt_image_monochrome_flags(img)))
+    dt_imageio_update_monochrome_workflow_tag(img->id, dt_image_monochrome_flags(img));
+
+  img->p_width = img->width - img->crop_x - img->crop_width;
+  img->p_height = img->height - img->crop_y - img->crop_height;
 
   return ret;
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+gboolean dt_imageio_lookup_makermodel(const char *maker, const char *model,
+                                      char *mk, int mk_len, char *md, int md_len,
+                                      char *al, int al_len)
+{
+  // At this stage, we can't tell which loader is used to open the image.
+  gboolean found = dt_rawspeed_lookup_makermodel(maker, model,
+                                                 mk, mk_len,
+                                                 md, md_len,
+                                                 al, al_len);
+  if(found == FALSE)
+  {
+    // Special handling for CR3 raw files via libraw
+    found = dt_libraw_lookup_makermodel(maker, model,
+                                        mk, mk_len,
+                                        md, md_len,
+                                        al, al_len);
+  }
+  return found;
+}
+
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

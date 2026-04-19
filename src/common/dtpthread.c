@@ -1,17 +1,23 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2014 johannes hanika.
-
+    Copyright (C) 2016-2017 Peter Budai.
+    Copyright (C) 2016-2017 Roman Lebedev.
+    Copyright (C) 2017 Tobias Ellinghaus.
+    Copyright (C) 2019 Heiko Bauke.
+    Copyright (C) 2020 Pascal Obry.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2025 Aurélien PIERRE.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -22,17 +28,24 @@
 #include "config.h"
 #endif
 
+#include "control/conf.h"
+#include "common/fp_mode.h"
+
+#include <sched.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <inttypes.h>
+#include <glib.h>
 
 #ifdef _WIN32
 #include "win/dtwin.h"
 #endif // _WIN32
 
-int dt_pthread_create(pthread_t *thread, void *(*start_routine)(void *), void *arg)
+int dt_pthread_create(pthread_t *thread, void *(*start_routine)(void *), void *arg, const gboolean realtime)
 {
+  dt_fp_init(dt_conf_get_int("cpu_fp_mode"));
+
   int ret;
 
   pthread_attr_t attr;
@@ -67,6 +80,34 @@ int dt_pthread_create(pthread_t *thread, void *(*start_routine)(void *), void *a
     }
   }
 
+  if(ret != 0 && realtime)
+  {
+    // Set SCHED_RR policy: realtime round robin
+    ret = pthread_attr_setschedpolicy(&attr, SCHED_FIFO);
+    if(ret != 0)
+    {
+      fprintf(stderr, "setschedpolicy: %s\n", strerror(ret));
+      exit(EXIT_FAILURE);
+    }
+
+    // Set thread priority (between 1 and 99)
+    struct sched_param param = { .sched_priority = 80 };
+    ret = pthread_attr_setschedparam(&attr, &param);
+    if(ret != 0)
+    {
+      fprintf(stderr, "setschedparam: %s\n", strerror(ret));
+      exit(EXIT_FAILURE);
+    }
+
+    // Make sure the thread uses the explicitly set policy and param
+    ret = pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+    if(ret != 0)
+    {
+      fprintf(stderr, "setinheritsched: %s\n", strerror(ret));
+      exit(EXIT_FAILURE);
+    }
+  }
+
   ret = pthread_create(thread, &attr, start_routine, arg);
 
   pthread_attr_destroy(&attr);
@@ -94,6 +135,8 @@ void dt_pthread_setname(const char *name)
 }
 
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
-// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-space on;
+// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

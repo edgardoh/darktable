@@ -1,26 +1,55 @@
 /*
-http://www.youtube.com/watch?v=JVoUgR6bhBc
- */
-
-/*
     This file is part of darktable,
-    copyright (c) 2013 tobias ellinghaus.
-    copyright (c) 2018 Aurélien Pierre.
-
+    Copyright (C) 2013-2016 Roman Lebedev.
+    Copyright (C) 2013-2014, 2016-2019 Tobias Ellinghaus.
+    Copyright (C) 2013-2014 Ulrich Pegelow.
+    Copyright (C) 2015 Pedro Côrte-Real.
+    Copyright (C) 2016 johannes hanika.
+    Copyright (C) 2017 Heiko Bauke.
+    Copyright (C) 2018-2020, 2022-2023, 2025-2026 Aurélien PIERRE.
+    Copyright (C) 2018-2019 Edgardo Hoszowski.
+    Copyright (C) 2018 Matthieu Moy.
+    Copyright (C) 2018 Maurizio Paglia.
+    Copyright (C) 2018-2022 Pascal Obry.
+    Copyright (C) 2018 rawfiner.
+    Copyright (C) 2019 Andreas Schneider.
+    Copyright (C) 2019-2020, 2022 Diederik Ter Rahe.
+    Copyright (C) 2019 Diederik ter Rahe.
+    Copyright (C) 2019 luzpaz.
+    Copyright (C) 2019 msdm.
+    Copyright (C) 2020 Aldric Renaudin.
+    Copyright (C) 2020-2021 Chris Elston.
+    Copyright (C) 2020 Marco.
+    Copyright (C) 2020-2021 Ralf Brown.
+    Copyright (C) 2021 Dan Torop.
+    Copyright (C) 2021 Hubert Kowalski.
+    Copyright (C) 2021 Miloš Komarčević.
+    Copyright (C) 2022 Hanno Schwalm.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 Nicolas Auffray.
+    Copyright (C) 2022 Philipp Lutz.
+    Copyright (C) 2022 Victor Forsiuk.
+    Copyright (C) 2023 Luca Zulberti.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
+/*
+http://www.youtube.com/watch?v=JVoUgR6bhBc
+ */
+
 #ifdef HAVE_CONFIG_H
+#include "common/darktable.h"
 #include "config.h"
 #endif
 // our includes go first:
@@ -31,8 +60,9 @@ http://www.youtube.com/watch?v=JVoUgR6bhBc
 #include "develop/blend.h"
 #include "develop/imageop.h"
 #include "develop/imageop_math.h"
+#include "develop/imageop_gui.h"
 #include "dtgtk/gradientslider.h"
-#include "gui/accelerators.h"
+
 #include "gui/gtk.h"
 #include "gui/presets.h"
 #include "gui/color_picker_proxy.h"
@@ -57,9 +87,9 @@ DT_MODULE_INTROSPECTION(3, dt_iop_colorbalance_params_t)
 
 typedef enum dt_iop_colorbalance_mode_t
 {
-  LIFT_GAMMA_GAIN = 0,
-  SLOPE_OFFSET_POWER = 1,
-  LEGACY = 2
+  LIFT_GAMMA_GAIN = 0,    // $DESCRIPTION: "lift, gamma, gain (ProPhoto RGB)"
+  SLOPE_OFFSET_POWER = 1, // $DESCRIPTION: "slope, offset, power (ProPhoto RGB)"
+  LEGACY = 2              // $DESCRIPTION: "lift, gamma, gain (sRGB)"
 } dt_iop_colorbalance_mode_t;
 
 typedef enum _colorbalance_channel_t
@@ -93,31 +123,23 @@ typedef enum _colorbalance_patch_t
   AUTO_SELECTED
 } _colorbalance_patch_t;
 
-typedef enum dt_iop_colorbalance_pickcolor_type_t
-{
-  DT_PICKCOLBAL_NONE = 0,
-  DT_PICKCOLBAL_HUE_LIFT = 1,
-  DT_PICKCOLBAL_HUE_GAMMA = 2,
-  DT_PICKCOLBAL_HUE_GAIN = 3,
-  DT_PICKCOLBAL_LIFT_FACTOR = 4,
-  DT_PICKCOLBAL_GAMMA_FACTOR = 5,
-  DT_PICKCOLBAL_GAIN_FACTOR = 6,
-  DT_PICKCOLBAL_GREY = 7,
-  DT_PICKCOLBAL_AUTOLUMA = 8,
-  DT_PICKCOLBAL_AUTOCOLOR = 9
-} dt_iop_colorbalance_pickcolor_type_t;
-
 typedef struct dt_iop_colorbalance_params_t
 {
-  dt_iop_colorbalance_mode_t mode;
-  float lift[CHANNEL_SIZE], gamma[CHANNEL_SIZE], gain[CHANNEL_SIZE];
-  float saturation, contrast, grey, saturation_out;
+  dt_iop_colorbalance_mode_t mode; // $DEFAULT: SLOPE_OFFSET_POWER
+  float lift[CHANNEL_SIZE], gamma[CHANNEL_SIZE], gain[CHANNEL_SIZE]; // $MIN: 0.0 $MAX: 2.0 $DEFAULT: 1.0
+  float saturation;     // $MIN: 0.0 $MAX: 2.0 $DEFAULT: 1.0 $DESCRIPTION: "input saturation"
+  float contrast;       // $MIN: 0.01 $MAX: 1.99 $DEFAULT: 1.0
+  float grey;           // $MIN: 0.1 $MAX: 100.0 $DEFAULT: 18.0 $DESCRIPTION: "contrast fulcrum"
+  float saturation_out; // $MIN: 0.0 $MAX: 2.0 $DEFAULT: 1.0 $DESCRIPTION: "output saturation"
 } dt_iop_colorbalance_params_t;
 
 typedef struct dt_iop_colorbalance_gui_data_t
 {
-  dt_pthread_mutex_t lock;
   GtkWidget *master_box;
+  GtkWidget *main_label;
+  GtkWidget *main_box;
+  GtkWidget *blocks[3];
+  GtkWidget *optimizer_box;
   GtkWidget *mode;
   GtkWidget *controls;
   GtkWidget *hue_lift, *hue_gamma, *hue_gain;
@@ -126,8 +148,6 @@ typedef struct dt_iop_colorbalance_gui_data_t
   GtkWidget *gamma_r, *gamma_g, *gamma_b, *gamma_factor;
   GtkWidget *gain_r, *gain_g, *gain_b, *gain_factor;
   GtkWidget *saturation, *contrast, *grey, *saturation_out;
-  GtkWidget *masterbox;
-  GtkWidget *optim_label;
   GtkWidget *auto_luma;
   GtkWidget *auto_color;
   float color_patches_lift[3];
@@ -136,7 +156,6 @@ typedef struct dt_iop_colorbalance_gui_data_t
   _colorbalance_patch_t color_patches_flags[LEVELS];
   float luma_patches[LEVELS];
   _colorbalance_patch_t luma_patches_flags[LEVELS];
-  dt_iop_color_picker_t color_picker;
 } dt_iop_colorbalance_gui_data_t;
 
 typedef struct dt_iop_colorbalance_data_t
@@ -159,14 +178,23 @@ const char *name()
   return _("color balance");
 }
 
-const char *description()
+const char *aliases()
 {
-  return _("lift/gamma/gain controls as seen in video editors");
+  return _("lift gamma gain|cdl|color grading|contrast|saturation|hue");
+}
+
+const char **description(struct dt_iop_module_t *self)
+{
+  return dt_iop_set_description(self, _("affect color, brightness and contrast"),
+                                      _("corrective or creative"),
+                                      _("linear, Lab, scene-referred"),
+                                      _("non-linear, RGB"),
+                                      _("non-linear, Lab, scene-referred"));
 }
 
 int flags()
 {
-  return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING;
+  return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING| IOP_FLAGS_DEPRECATED;
 }
 
 int default_group()
@@ -174,9 +202,17 @@ int default_group()
   return IOP_GROUP_COLOR;
 }
 
-int default_colorspace(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
+int default_colorspace(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece)
 {
-  return iop_cs_Lab;
+  return IOP_CS_LAB;
+}
+
+void input_format(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece,
+                  dt_iop_buffer_dsc_t *dsc)
+{
+  default_input_format(self, pipe, piece, dsc);
+  dsc->channels = 4;
+  dsc->datatype = TYPE_FLOAT;
 }
 
 int legacy_params(dt_iop_module_t *self, const void *const old_params, const int old_version, void *new_params,
@@ -251,22 +287,22 @@ static void add_preset(dt_iop_module_so_t *self, const char *name,
     if(dt_develop_blend_legacy_params_from_so(self, bp, blendop_version, bp_new, dt_develop_blend_version(),
       blen) == 0)
     {
-      free(bp);
+      dt_free(bp);
       bp = bp_new;
       blen = sizeof(dt_develop_blend_params_t);
     }
     else
     {
-      free(bp);
-      free(bp_new);
+      dt_free(bp);
+      dt_free(bp_new);
       bp = NULL;
     }
   }
 
   if(p && bp)
     dt_gui_presets_add_with_blendop(name, self->op, version, p, len, bp, 1);
-  free(bp);
-  free(p);
+  dt_free(bp);
+  dt_free(p);
 }
 
 void init_presets(dt_iop_module_so_t *self)
@@ -296,20 +332,6 @@ void init_presets(dt_iop_module_so_t *self)
              "gz11eJxjYGBgkGAAgRNODGiAEV0AJ2iwh+CRxQcA5qIZBA==", 8);
 }
 
-void init_key_accels(dt_iop_module_so_t *self)
-{
-  dt_accel_register_slider_iop(self, FALSE, NC_("accel", "mode"));
-  dt_accel_register_slider_iop(self, FALSE, NC_("accel", "controls"));
-}
-
-void connect_key_accels(dt_iop_module_t *self)
-{
-  dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
-
-  dt_accel_connect_slider_iop(self, "mode", GTK_WIDGET(g->mode));
-  dt_accel_connect_slider_iop(self, "controls", GTK_WIDGET(g->controls));
-}
-
 static inline float CDL(float x, float slope, float offset, float power)
 {
   float out;
@@ -319,17 +341,20 @@ static inline float CDL(float x, float slope, float offset, float power)
 }
 
 // see http://www.brucelindbloom.com/Eqn_RGB_XYZ_Matrix.html for the transformation matrices
-void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
-             void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+__DT_CLONE_TARGETS__
+int process(struct dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
+             void *const ovoid)
 {
+  const dt_iop_roi_t *const roi_in = &piece->roi_in;
+  const dt_iop_roi_t *const roi_out = &piece->roi_out;
   dt_iop_colorbalance_data_t *d = (dt_iop_colorbalance_data_t *)piece->data;
-  const int ch = piece->colors;
+  const int ch = 4;
 
   // these are RGB values!
-  const float gain[3] = { d->gain[CHANNEL_RED] * d->gain[CHANNEL_FACTOR],
-                          d->gain[CHANNEL_GREEN] * d->gain[CHANNEL_FACTOR],
-                          d->gain[CHANNEL_BLUE] * d->gain[CHANNEL_FACTOR] },
-              contrast = (d->contrast != 0.0f) ? 1.0f / d->contrast : 1000000.0f,
+  const dt_aligned_pixel_t gain = { d->gain[CHANNEL_RED] * d->gain[CHANNEL_FACTOR],
+                                    d->gain[CHANNEL_GREEN] * d->gain[CHANNEL_FACTOR],
+                                    d->gain[CHANNEL_BLUE] * d->gain[CHANNEL_FACTOR] };
+  const float contrast = (d->contrast != 0.0f) ? 1.0f / d->contrast : 1000000.0f,
               grey = d->grey / 100.0f;
 
   // For neutral parameters, skip the computations doing x^1 or (x-a)*1 + a to save time
@@ -342,23 +367,16 @@ void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const 
     case LEGACY:
     {
       // these are RGB values!
-      const float lift[3] = { 2.0 - (d->lift[CHANNEL_RED] * d->lift[CHANNEL_FACTOR]),
-                              2.0 - (d->lift[CHANNEL_GREEN] * d->lift[CHANNEL_FACTOR]),
-                              2.0 - (d->lift[CHANNEL_BLUE] * d->lift[CHANNEL_FACTOR]) },
-                 gamma[3] = { d->gamma[CHANNEL_RED] * d->gamma[CHANNEL_FACTOR],
-                              d->gamma[CHANNEL_GREEN] * d->gamma[CHANNEL_FACTOR],
-                              d->gamma[CHANNEL_BLUE] * d->gamma[CHANNEL_FACTOR] },
-             gamma_inv[3] = { (gamma[0] != 0.0) ? 1.0 / gamma[0] : 1000000.0,
-                              (gamma[1] != 0.0) ? 1.0 / gamma[1] : 1000000.0,
-                              (gamma[2] != 0.0) ? 1.0 / gamma[2] : 1000000.0 };
-
-#ifdef _OPENMP
-#pragma omp parallel for SIMD() default(none) \
-      dt_omp_firstprivate(ch, gain, gamma_inv, lift, ivoid, ovoid, roi_in, \
-                          roi_out) \
-      shared(d) \
-      schedule(static)
-#endif
+      const dt_aligned_pixel_t lift = { 2.0 - (d->lift[CHANNEL_RED] * d->lift[CHANNEL_FACTOR]),
+                                        2.0 - (d->lift[CHANNEL_GREEN] * d->lift[CHANNEL_FACTOR]),
+                                        2.0 - (d->lift[CHANNEL_BLUE] * d->lift[CHANNEL_FACTOR]) },
+                              gamma = { d->gamma[CHANNEL_RED] * d->gamma[CHANNEL_FACTOR],
+                                        d->gamma[CHANNEL_GREEN] * d->gamma[CHANNEL_FACTOR],
+                                        d->gamma[CHANNEL_BLUE] * d->gamma[CHANNEL_FACTOR] },
+                          gamma_inv = { (gamma[0] != 0.0) ? 1.0 / gamma[0] : 1000000.0,
+                                        (gamma[1] != 0.0) ? 1.0 / gamma[1] : 1000000.0,
+                                        (gamma[2] != 0.0) ? 1.0 / gamma[2] : 1000000.0 };
+      __OMP_PARALLEL_FOR_SIMD__()
       for(size_t k = 0; k < (size_t)ch * roi_in->width * roi_out->height; k += ch)
       {
         float *in = ((float *)ivoid) + k;
@@ -366,11 +384,11 @@ void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const 
 
         // transform the pixel to sRGB:
         // Lab -> XYZ
-        float XYZ[3] = { 0.0f };
+        dt_aligned_pixel_t XYZ = { 0.0f };
         dt_Lab_to_XYZ(in, XYZ);
 
         // XYZ -> sRGB
-        float rgb[3] = { 0.0f };
+        dt_aligned_pixel_t rgb = { 0.0f };
         dt_XYZ_to_sRGB(XYZ, rgb);
 
         // do the calculation in RGB space
@@ -393,24 +411,16 @@ void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const 
     case LIFT_GAMMA_GAIN:
     {
       // these are RGB values!
-      const float lift[3] = { 2.0 - (d->lift[CHANNEL_RED] * d->lift[CHANNEL_FACTOR]),
-                              2.0 - (d->lift[CHANNEL_GREEN] * d->lift[CHANNEL_FACTOR]),
-                              2.0 - (d->lift[CHANNEL_BLUE] * d->lift[CHANNEL_FACTOR]) },
-                 gamma[3] = { d->gamma[CHANNEL_RED] * d->gamma[CHANNEL_FACTOR],
-                              d->gamma[CHANNEL_GREEN] * d->gamma[CHANNEL_FACTOR],
-                              d->gamma[CHANNEL_BLUE] * d->gamma[CHANNEL_FACTOR] },
-             gamma_inv[3] = { (gamma[0] != 0.0) ? 1.0 / gamma[0] : 1000000.0,
-                              (gamma[1] != 0.0) ? 1.0 / gamma[1] : 1000000.0,
-                              (gamma[2] != 0.0) ? 1.0 / gamma[2] : 1000000.0 };
-
-#ifdef _OPENMP
-#pragma omp parallel for SIMD() default(none) \
-      dt_omp_firstprivate(ch, contrast, gain, gamma_inv, grey, ivoid, lift, \
-                          ovoid, roi_in, roi_out, run_contrast, \
-                          run_saturation, run_saturation_out) \
-      shared(d) \
-      schedule(static)
-#endif
+      const dt_aligned_pixel_t lift = { 2.0 - (d->lift[CHANNEL_RED] * d->lift[CHANNEL_FACTOR]),
+                                        2.0 - (d->lift[CHANNEL_GREEN] * d->lift[CHANNEL_FACTOR]),
+                                        2.0 - (d->lift[CHANNEL_BLUE] * d->lift[CHANNEL_FACTOR]) },
+                              gamma = { d->gamma[CHANNEL_RED] * d->gamma[CHANNEL_FACTOR],
+                                        d->gamma[CHANNEL_GREEN] * d->gamma[CHANNEL_FACTOR],
+                                        d->gamma[CHANNEL_BLUE] * d->gamma[CHANNEL_FACTOR] },
+                          gamma_inv = { (gamma[0] != 0.0) ? 1.0 / gamma[0] : 1000000.0,
+                                        (gamma[1] != 0.0) ? 1.0 / gamma[1] : 1000000.0,
+                                        (gamma[2] != 0.0) ? 1.0 / gamma[2] : 1000000.0 };
+      __OMP_PARALLEL_FOR_SIMD__()
       for(size_t k = 0; k < (size_t)ch * roi_in->width * roi_out->height; k += ch)
       {
         float *in = ((float *)ivoid) + k;
@@ -418,11 +428,11 @@ void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const 
 
         // transform the pixel to sRGB:
         // Lab -> XYZ
-        float XYZ[3] = { 0.0f };
+        dt_aligned_pixel_t XYZ = { 0.0f };
         dt_Lab_to_XYZ(in, XYZ);
 
         // XYZ -> sRGB
-        float rgb[3] = { 0.0f };
+        dt_aligned_pixel_t rgb = { 0.0f };
         dt_XYZ_to_prophotorgb(XYZ, rgb);
 
         float luma = XYZ[1]; // the Y channel is the relative luminance
@@ -465,21 +475,13 @@ void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const 
     {
       // these are RGB values!
 
-      const float lift[3] = { ( d->lift[CHANNEL_RED] + d->lift[CHANNEL_FACTOR] - 2.0f),
-                              ( d->lift[CHANNEL_GREEN] + d->lift[CHANNEL_FACTOR] - 2.0f),
-                              ( d->lift[CHANNEL_BLUE] + d->lift[CHANNEL_FACTOR] - 2.0f)},
-                 gamma[3] = { (2.0f - d->gamma[CHANNEL_RED]) * (2.0f - d->gamma[CHANNEL_FACTOR]),
-                              (2.0f - d->gamma[CHANNEL_GREEN]) * (2.0f - d->gamma[CHANNEL_FACTOR]),
-                              (2.0f - d->gamma[CHANNEL_BLUE]) * (2.0f - d->gamma[CHANNEL_FACTOR])};
-
-#ifdef _OPENMP
-#pragma omp parallel for SIMD() default(none) \
-      dt_omp_firstprivate(ch, contrast, gain, gamma, grey, ivoid, lift, ovoid, \
-                          roi_in, roi_out, run_contrast, run_saturation, \
-                          run_saturation_out) \
-      shared(d) \
-      schedule(static)
-#endif
+      const dt_aligned_pixel_t lift = { ( d->lift[CHANNEL_RED] + d->lift[CHANNEL_FACTOR] - 2.0f),
+                                        ( d->lift[CHANNEL_GREEN] + d->lift[CHANNEL_FACTOR] - 2.0f),
+                                        ( d->lift[CHANNEL_BLUE] + d->lift[CHANNEL_FACTOR] - 2.0f)},
+                              gamma = { (2.0f - d->gamma[CHANNEL_RED]) * (2.0f - d->gamma[CHANNEL_FACTOR]),
+                                        (2.0f - d->gamma[CHANNEL_GREEN]) * (2.0f - d->gamma[CHANNEL_FACTOR]),
+                                        (2.0f - d->gamma[CHANNEL_BLUE]) * (2.0f - d->gamma[CHANNEL_FACTOR])};
+      __OMP_PARALLEL_FOR_SIMD__()
       for(size_t k = 0; k < (size_t)ch * roi_in->width * roi_out->height; k += ch)
       {
         float *in = ((float *)ivoid) + k;
@@ -487,11 +489,11 @@ void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const 
 
         // transform the pixel to RGB:
         // Lab -> XYZ
-        float XYZ[3];
+        dt_aligned_pixel_t XYZ;
         dt_Lab_to_XYZ(in, XYZ);
 
         // XYZ -> RGB
-        float rgb[3];
+        dt_aligned_pixel_t rgb;
         dt_XYZ_to_prophotorgb(XYZ, rgb);
 
         float luma = XYZ[1]; // the Y channel is the RGB luminance
@@ -527,253 +529,22 @@ void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const 
       break;
     }
   }
-  if(piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK) dt_iop_alpha_copy(ivoid, ovoid, roi_out->width, roi_out->height);
+  if(pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK) dt_iop_alpha_copy(ivoid, ovoid, roi_out->width, roi_out->height);
+  return 0;
 }
-
-#if defined(__SSE__)
-void process_sse2(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
-             void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_colorbalance_data_t *d = (dt_iop_colorbalance_data_t *)piece->data;
-  const int ch = piece->colors;
-  const __m128 gain = _mm_setr_ps(d->gain[CHANNEL_RED] * d->gain[CHANNEL_FACTOR],
-                                  d->gain[CHANNEL_GREEN] * d->gain[CHANNEL_FACTOR],
-                                  d->gain[CHANNEL_BLUE] * d->gain[CHANNEL_FACTOR],
-                                  0.0f);
-
-  float contrast_inv = (d->contrast != 0.0f) ? 1.0f / d->contrast : 1000000.0f;
-  const __m128 contrast = _mm_setr_ps(contrast_inv, contrast_inv, contrast_inv, 0.0f);
-  float grey_corr = d->grey / 100.0f;
-  const __m128 grey = _mm_setr_ps(grey_corr, grey_corr, grey_corr, 0.0f);
-  const __m128 saturation = _mm_setr_ps(d->saturation, d->saturation, d->saturation, 0.0f);
-  const __m128 saturation_out = _mm_setr_ps(d->saturation_out, d->saturation_out, d->saturation_out, 0.0f);
-  const __m128 zero = _mm_setzero_ps();
-  const __m128 one = _mm_set1_ps(1.0);
-
-  // For neutral parameters, skip the computations doing x^1 or (x-a)*1 + a to save time
-  const int run_contrast = (d->contrast == 1.0f) ? 0 : 1;
-  const int run_saturation = (d->saturation == 1.0f) ? 0: 1;
-  const int run_saturation_out = (d->saturation_out == 1.0f) ? 0: 1;
-
-  switch (d->mode)
-  {
-    case LEGACY:
-    {
-      // these are RGB values!
-      const __m128 lift = _mm_setr_ps(2.0 - (d->lift[CHANNEL_RED] * d->lift[CHANNEL_FACTOR]),
-                                      2.0 - (d->lift[CHANNEL_GREEN] * d->lift[CHANNEL_FACTOR]),
-                                      2.0 - (d->lift[CHANNEL_BLUE] * d->lift[CHANNEL_FACTOR]),
-                                      0.0f);
-
-      const __m128 gamma = _mm_setr_ps(d->gamma[CHANNEL_RED] * d->gamma[CHANNEL_FACTOR],
-                                   d->gamma[CHANNEL_GREEN] * d->gamma[CHANNEL_FACTOR],
-                                   d->gamma[CHANNEL_BLUE] * d->gamma[CHANNEL_FACTOR],
-                                   0.0f);
-
-      const __m128 gamma_inv = _mm_setr_ps((gamma[0] != 0.0) ? 1.0 / gamma[0] : 1000000.0,
-                                       (gamma[1] != 0.0) ? 1.0 / gamma[1] : 1000000.0,
-                                       (gamma[2] != 0.0) ? 1.0 / gamma[2] : 1000000.0,
-                                       0.0f);
-
-#ifdef _OPENMP
-#pragma omp parallel for SIMD() default(none) \
-      dt_omp_firstprivate(ch, gain, gamma_inv, ivoid, lift, one, ovoid, roi_in, roi_out, zero) \
-      schedule(static)
-#endif
-      for(size_t k = 0; k < (size_t)ch * roi_in->width * roi_out->height; k += ch)
-      {
-        float *in = ((float *)ivoid) + k;
-        float *out = ((float *)ovoid) + k;
-
-        // transform the pixel to sRGB:
-        // Lab -> XYZ
-        __m128 XYZ = dt_Lab_to_XYZ_sse2(_mm_load_ps(in));
-        // XYZ -> sRGB
-        __m128 rgb = dt_XYZ_to_sRGB_sse2(XYZ);
-
-        // do the calculation in RGB space
-        // regular lift gamma gain
-        rgb = ((rgb - one) * lift + one) * gain;
-        rgb = _mm_max_ps(rgb, zero);
-        rgb = _mm_pow_ps(rgb, gamma_inv);
-
-        // transform the result back to Lab
-        // sRGB -> XYZ
-        XYZ = dt_sRGB_to_XYZ_sse2(rgb);
-        // XYZ -> Lab
-        _mm_stream_ps(out, dt_XYZ_to_Lab_sse2(XYZ));
-      }
-      break;
-    }
-
-    case LIFT_GAMMA_GAIN:
-    {
-      // these are RGB values!
-      const __m128 lift = _mm_setr_ps(2.0f - (d->lift[CHANNEL_RED] * d->lift[CHANNEL_FACTOR]),
-                                      2.0f - (d->lift[CHANNEL_GREEN] * d->lift[CHANNEL_FACTOR]),
-                                      2.0f - (d->lift[CHANNEL_BLUE] * d->lift[CHANNEL_FACTOR]),
-                                      0.0f);
-      const __m128 gamma = _mm_setr_ps(d->gamma[CHANNEL_RED] * d->gamma[CHANNEL_FACTOR],
-                                       d->gamma[CHANNEL_GREEN] * d->gamma[CHANNEL_FACTOR],
-                                       d->gamma[CHANNEL_BLUE] * d->gamma[CHANNEL_FACTOR],
-                                       0.0f);
-      const __m128 gamma_inv = _mm_setr_ps((gamma[0] != 0.0) ? 1.0 / gamma[0] : 1000000.0,
-                                           (gamma[1] != 0.0) ? 1.0 / gamma[1] : 1000000.0,
-                                           (gamma[2] != 0.0) ? 1.0 / gamma[2] : 1000000.0,
-                                           0.0f);
-
-      const __m128 gamma_RGB = _mm_set1_ps(2.2f);
-      const __m128 gamma_inv_RGB = _mm_set1_ps(1.0f/2.2f);
-
-#ifdef _OPENMP
-#pragma omp parallel for SIMD() default(none) \
-      dt_omp_firstprivate(ch, contrast, gain, gamma_inv, gamma_inv_RGB, \
-                          gamma_RGB, grey, ivoid, lift, one, ovoid, roi_in, \
-                          roi_out, run_contrast, run_saturation, \
-                          run_saturation_out, saturation, saturation_out, \
-                          zero) \
-      schedule(static)
-#endif
-      for(size_t k = 0; k < (size_t)ch * roi_in->width * roi_out->height; k += ch)
-      {
-        float *in = ((float *)ivoid) + k;
-        float *out = ((float *)ovoid) + k;
-
-        // transform the pixel to sRGB:
-        // Lab -> XYZ
-        __m128 XYZ = dt_Lab_to_XYZ_sse2(_mm_load_ps(in));
-        // XYZ -> sRGB
-        __m128 rgb = dt_XYZ_to_prophotoRGB_sse2(XYZ);
-
-        __m128 luma;
-
-        // adjust main saturation input
-        if (run_saturation)
-        {
-          luma = _mm_set1_ps(XYZ[1]); // the Y channel is the relative luminance
-          rgb = luma + saturation * (rgb - luma);
-        }
-
-        // RGB gamma adjustment
-        rgb = _mm_pow_ps(_mm_max_ps(rgb, zero), gamma_inv_RGB);
-
-        // regular lift gamma gain
-        rgb = ((rgb - one) * lift + one) * gain;
-        rgb = _mm_max_ps(rgb, zero);
-        rgb = _mm_pow_ps(rgb, gamma_inv * gamma_RGB);
-
-        // adjust main saturation output
-        if (run_saturation_out)
-        {
-          XYZ = dt_prophotoRGB_to_XYZ_sse2(rgb);
-          luma = _mm_set1_ps(XYZ[1]); // the Y channel is the relative luminance
-          rgb = luma + saturation_out * (rgb - luma);
-        }
-
-        // fulcrum contrast
-        if (run_contrast)
-        {
-          rgb = _mm_max_ps(rgb, zero);
-          rgb = _mm_pow_ps(rgb / grey, contrast) * grey;
-        }
-
-        // transform the result back to Lab
-        // sRGB -> XYZ
-        XYZ = dt_prophotoRGB_to_XYZ_sse2(rgb);
-        // XYZ -> Lab
-        _mm_stream_ps(out, dt_XYZ_to_Lab_sse2(XYZ));
-      }
-
-      break;
-    }
-
-    case SLOPE_OFFSET_POWER:
-    {
-      // these are RGB values!
-      const __m128 lift = _mm_setr_ps((d->lift[CHANNEL_RED] + d->lift[CHANNEL_FACTOR] - 2.f),
-                                      (d->lift[CHANNEL_GREEN] + d->lift[CHANNEL_FACTOR] - 2.f),
-                                      (d->lift[CHANNEL_BLUE] + d->lift[CHANNEL_FACTOR] - 2.f),
-                                      0.0f);
-      const __m128 gamma = _mm_setr_ps((2.0f - d->gamma[CHANNEL_RED]) * (2.0f - d->gamma[CHANNEL_FACTOR]),
-                                      (2.0f - d->gamma[CHANNEL_GREEN]) * (2.0f - d->gamma[CHANNEL_FACTOR]),
-                                      (2.0f - d->gamma[CHANNEL_BLUE]) * (2.0f - d->gamma[CHANNEL_FACTOR]),
-                                      0.0f);
-
-#ifdef _OPENMP
-#pragma omp parallel for SIMD() default(none) \
-      dt_omp_firstprivate(ch, contrast, gain, gamma, grey, ivoid, lift, ovoid, \
-                          roi_in, roi_out, run_contrast, run_saturation, \
-                          run_saturation_out, saturation, saturation_out, \
-                          zero) \
-      schedule(static)
-#endif
-      for(size_t k = 0; k < (size_t)ch * roi_in->width * roi_out->height; k += ch)
-      {
-        float *in = ((float *)ivoid) + k;
-        float *out = ((float *)ovoid) + k;
-
-        // transform the pixel to sRGB:
-        // Lab -> XYZ
-        __m128 XYZ = dt_Lab_to_XYZ_sse2(_mm_load_ps(in));
-        // XYZ -> sRGB
-        __m128 rgb = dt_XYZ_to_prophotoRGB_sse2(XYZ);
-
-        __m128 luma;
-
-        // adjust main saturation
-        if (run_saturation)
-        {
-          luma = _mm_set1_ps(XYZ[1]); // the Y channel is the relative luminance
-          rgb = luma + saturation * (rgb - luma);
-        }
-
-        // slope offset
-        rgb = rgb * gain + lift;
-
-        //power
-        rgb = _mm_max_ps(rgb, zero);
-        rgb = _mm_pow_ps(rgb, gamma);
-
-        // adjust main saturation output
-        if (run_saturation_out)
-        {
-          XYZ = dt_prophotoRGB_to_XYZ_sse2(rgb);
-          luma = _mm_set1_ps(XYZ[1]); // the Y channel is the relative luminance
-          rgb = luma + saturation_out * (rgb - luma);
-        }
-
-        // fulcrum contrast
-        if (run_contrast)
-        {
-          rgb = _mm_max_ps(rgb, zero);
-          rgb = _mm_pow_ps(rgb / grey, contrast) * grey;
-        }
-
-        // transform the result back to Lab
-        // sRGB -> XYZ
-        XYZ = dt_prophotoRGB_to_XYZ_sse2(rgb);
-        // XYZ -> Lab
-        _mm_stream_ps(out, dt_XYZ_to_Lab_sse2(XYZ));
-      }
-      break;
-    }
-  }
-  if(piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK) dt_iop_alpha_copy(ivoid, ovoid, roi_out->width, roi_out->height);
-}
-#endif
 
 #ifdef HAVE_OPENCL
-int process_cl(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+int process_cl(struct dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out)
 {
+  const dt_iop_roi_t *const roi_in = &piece->roi_in;
   dt_iop_colorbalance_data_t *d = (dt_iop_colorbalance_data_t *)piece->data;
   dt_iop_colorbalance_global_data_t *gd = (dt_iop_colorbalance_global_data_t *)self->global_data;
 
   cl_int err = -999;
-  const int devid = piece->pipe->devid;
+  const int devid = pipe->devid;
   const int width = roi_in->width;
   const int height = roi_in->height;
-  size_t sizes[] = { ROUNDUPWD(width), ROUNDUPHT(height), 1 };
+  size_t sizes[] = { ROUNDUPDWD(width, devid), ROUNDUPDHT(height, devid), 1 };
 
   switch (d->mode)
   {
@@ -893,7 +664,7 @@ error:
 
 static inline void update_saturation_slider_color(GtkWidget *slider, float hue)
 {
-  float rgb[3];
+  dt_aligned_pixel_t rgb;
   if(hue != -1)
   {
     hsl2rgb(rgb, hue, 1.0, 0.5);
@@ -907,7 +678,7 @@ static inline void update_saturation_slider_color(GtkWidget *slider, float hue)
 static inline void set_RGB_sliders(GtkWidget *R, GtkWidget *G, GtkWidget *B, float hsl[3], float *p, int mode)
 {
 
-  float rgb[3] = { 0.0f };
+  dt_aligned_pixel_t rgb = { 0.0f };
   hsl2rgb(rgb, hsl[0], hsl[1], hsl[2]);
 
   if(hsl[0] != -1)
@@ -916,12 +687,11 @@ static inline void set_RGB_sliders(GtkWidget *R, GtkWidget *G, GtkWidget *B, flo
     p[CHANNEL_GREEN] = rgb[1] * 2.0f;
     p[CHANNEL_BLUE] = rgb[2] * 2.0f;
 
-    const int reset = darktable.gui->reset;
-    darktable.gui->reset = 1;
-    dt_bauhaus_slider_set_soft(R, p[CHANNEL_RED] - 1.0f);
-    dt_bauhaus_slider_set_soft(G, p[CHANNEL_GREEN] - 1.0f);
-    dt_bauhaus_slider_set_soft(B, p[CHANNEL_BLUE] - 1.0f);
-    darktable.gui->reset = reset;
+    ++darktable.gui->reset;
+    dt_bauhaus_slider_set(R, p[CHANNEL_RED]);
+    dt_bauhaus_slider_set(G, p[CHANNEL_GREEN]);
+    dt_bauhaus_slider_set(B, p[CHANNEL_BLUE]);
+    --darktable.gui->reset;
   }
 }
 
@@ -931,22 +701,22 @@ static inline void set_HSL_sliders(GtkWidget *hue, GtkWidget *sat, float RGB[4])
   * Only the RGB values are saved and used in the computations.
   * The HSL sliders are merely an interface.
   */
-  float RGB_norm[3] = { (RGB[CHANNEL_RED] / 2.0f), (RGB[CHANNEL_GREEN] / 2.0f), (RGB[CHANNEL_BLUE] / 2.0f) };
+  dt_aligned_pixel_t RGB_norm = { (RGB[CHANNEL_RED] / 2.0f), (RGB[CHANNEL_GREEN] / 2.0f), (RGB[CHANNEL_BLUE] / 2.0f) };
 
   float h, s, l;
   rgb2hsl(RGB_norm, &h, &s, &l);
 
   if(h != -1.0f)
   {
-    dt_bauhaus_slider_set_soft(hue, h * 360.0f);
-    dt_bauhaus_slider_set_soft(sat, s * 100.0f);
+    dt_bauhaus_slider_set(hue, h * 360.0f);
+    dt_bauhaus_slider_set(sat, s * 100.0f);
     update_saturation_slider_color(GTK_WIDGET(sat), h);
     gtk_widget_queue_draw(GTK_WIDGET(sat));
   }
   else
   {
-    dt_bauhaus_slider_set_soft(hue, -1.0f);
-    dt_bauhaus_slider_set_soft(sat, 0.0f);
+    dt_bauhaus_slider_set(hue, -1.0f);
+    dt_bauhaus_slider_set(sat, 0.0f);
     gtk_widget_queue_draw(GTK_WIDGET(sat));
   }
 }
@@ -957,39 +727,39 @@ static inline void _check_tuner_picker_labels(dt_iop_module_t *self)
 
   if(g->luma_patches_flags[GAIN] == USER_SELECTED && g->luma_patches_flags[GAMMA] == USER_SELECTED
      && g->luma_patches_flags[LIFT] == USER_SELECTED)
-    dt_bauhaus_widget_set_label(g->auto_luma, NULL, _("optimize luma from patches"));
+    dt_bauhaus_widget_set_label(g->auto_luma, N_("optimize luma from patches"));
   else
-    dt_bauhaus_widget_set_label(g->auto_luma, NULL, _("optimize luma"));
+    dt_bauhaus_widget_set_label(g->auto_luma, N_("optimize luma"));
 
   if(g->color_patches_flags[GAIN] == USER_SELECTED && g->color_patches_flags[GAMMA] == USER_SELECTED
      && g->color_patches_flags[LIFT] == USER_SELECTED)
-    dt_bauhaus_widget_set_label(g->auto_color, NULL, _("neutralize colors from patches"));
+    dt_bauhaus_widget_set_label(g->auto_color, N_("neutralize colors from patches"));
   else
-    dt_bauhaus_widget_set_label(g->auto_color, NULL, _("neutralize colors"));
+    dt_bauhaus_widget_set_label(g->auto_color, N_("neutralize colors"));
 }
 
 
 static void apply_autogrey(dt_iop_module_t *self)
 {
-  if(self->dt->gui->reset) return;
+  if(darktable.gui->reset) return;
   dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
   dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
 
-  float XYZ[3] = { 0.0f };
-  float rgb[3] = { 0.0f };
+  dt_aligned_pixel_t XYZ = { 0.0f };
+  dt_aligned_pixel_t rgb = { 0.0f };
   dt_Lab_to_XYZ((const float *)self->picked_color, XYZ);
   dt_XYZ_to_prophotorgb((const float *)XYZ, rgb);
 
-  const float lift[3]
+  const dt_aligned_pixel_t lift
       = { (p->lift[CHANNEL_RED] + p->lift[CHANNEL_FACTOR] - 2.0f),
           (p->lift[CHANNEL_GREEN] + p->lift[CHANNEL_FACTOR] - 2.0f),
           (p->lift[CHANNEL_BLUE] + p->lift[CHANNEL_FACTOR] - 2.0f) },
-      gamma[3]
+      gamma
       = { p->gamma[CHANNEL_RED] * p->gamma[CHANNEL_FACTOR],
           p->gamma[CHANNEL_GREEN] * p->gamma[CHANNEL_FACTOR],
           p->gamma[CHANNEL_BLUE] * p->gamma[CHANNEL_FACTOR] },
-      gain[3] = { p->gain[CHANNEL_RED] * p->gain[CHANNEL_FACTOR], p->gain[CHANNEL_GREEN] * p->gain[CHANNEL_FACTOR],
-                  p->gain[CHANNEL_BLUE] * p->gain[CHANNEL_FACTOR] };
+      gain = { p->gain[CHANNEL_RED] * p->gain[CHANNEL_FACTOR], p->gain[CHANNEL_GREEN] * p->gain[CHANNEL_FACTOR],
+               p->gain[CHANNEL_BLUE] * p->gain[CHANNEL_FACTOR] };
 
   for(int c = 0; c < 3; c++)
   {
@@ -1001,23 +771,22 @@ static void apply_autogrey(dt_iop_module_t *self)
 
   p->grey = XYZ[1] * 100.0f;
 
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-  dt_bauhaus_slider_set_soft(g->grey, p->grey);
-  darktable.gui->reset = reset;
+  ++darktable.gui->reset;
+  dt_bauhaus_slider_set(g->grey, p->grey);
+  --darktable.gui->reset;
 
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
 }
 
 static void apply_lift_neutralize(dt_iop_module_t *self)
 {
-  if(self->dt->gui->reset) return;
+  if(darktable.gui->reset) return;
   dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
   dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
 
-  float XYZ[3] = { 0.0f };
+  dt_aligned_pixel_t XYZ = { 0.0f };
   dt_Lab_to_XYZ((const float *)self->picked_color, XYZ);
-  float RGB[3] = { 0.0f };
+  dt_aligned_pixel_t RGB = { 0.0f };
   dt_XYZ_to_prophotorgb((const float *)XYZ, RGB);
 
 // Save the patch color for the optimization
@@ -1038,26 +807,25 @@ static void apply_lift_neutralize(dt_iop_module_t *self)
   p->lift[CHANNEL_GREEN] = RGB[1] + 1.0f;
   p->lift[CHANNEL_BLUE] = RGB[2] + 1.0f;
 
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-  dt_bauhaus_slider_set_soft(g->lift_r, RGB[0]);
-  dt_bauhaus_slider_set_soft(g->lift_g, RGB[1]);
-  dt_bauhaus_slider_set_soft(g->lift_b, RGB[2]);
+  ++darktable.gui->reset;
+  dt_bauhaus_slider_set(g->lift_r, p->lift[CHANNEL_RED]);
+  dt_bauhaus_slider_set(g->lift_g, p->lift[CHANNEL_GREEN]);
+  dt_bauhaus_slider_set(g->lift_b, p->lift[CHANNEL_BLUE]);
   set_HSL_sliders(g->hue_lift, g->sat_lift, p->lift);
-  darktable.gui->reset = reset;
+  --darktable.gui->reset;
 
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
 }
 
 static void apply_gamma_neutralize(dt_iop_module_t *self)
 {
-  if(self->dt->gui->reset) return;
+  if(darktable.gui->reset) return;
   dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
   dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
 
-  float XYZ[3] = { 0.0f };
+  dt_aligned_pixel_t XYZ = { 0.0f };
   dt_Lab_to_XYZ((const float *)self->picked_color, XYZ);
-  float RGB[3] = { 0.0f };
+  dt_aligned_pixel_t RGB = { 0.0f };
   dt_XYZ_to_prophotorgb((const float *)XYZ, RGB);
 
 // Save the patch color for the optimization
@@ -1078,26 +846,25 @@ static void apply_gamma_neutralize(dt_iop_module_t *self)
   p->gamma[CHANNEL_GREEN] = CLAMP(2.0 - RGB[1], 0.0001f, 2.0f);
   p->gamma[CHANNEL_BLUE] = CLAMP(2.0 - RGB[2], 0.0001f, 2.0f);
 
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-  dt_bauhaus_slider_set_soft(g->gamma_r, -RGB[0] + 1.0f);
-  dt_bauhaus_slider_set_soft(g->gamma_g, -RGB[1] + 1.0f);
-  dt_bauhaus_slider_set_soft(g->gamma_b, -RGB[2] + 1.0f);
+  ++darktable.gui->reset;
+  dt_bauhaus_slider_set(g->gamma_r, p->gamma[CHANNEL_RED]);
+  dt_bauhaus_slider_set(g->gamma_g, p->gamma[CHANNEL_GREEN]);
+  dt_bauhaus_slider_set(g->gamma_b, p->gamma[CHANNEL_BLUE]);
   set_HSL_sliders(g->hue_gamma, g->sat_gamma, p->gamma);
-  darktable.gui->reset = reset;
+  --darktable.gui->reset;
 
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
 }
 
 static void apply_gain_neutralize(dt_iop_module_t *self)
 {
-  if(self->dt->gui->reset) return;
+  if(darktable.gui->reset) return;
   dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
   dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
 
-  float XYZ[3] = { 0.0f };
+  dt_aligned_pixel_t XYZ = { 0.0f };
   dt_Lab_to_XYZ((const float *)self->picked_color, XYZ);
-  float RGB[3] = { 0.0f };
+  dt_aligned_pixel_t RGB = { 0.0f };
   dt_XYZ_to_prophotorgb((const float *)XYZ, RGB);
 
 // Save the patch color for the optimization
@@ -1118,91 +885,87 @@ static void apply_gain_neutralize(dt_iop_module_t *self)
   p->gain[CHANNEL_GREEN] = RGB[1];
   p->gain[CHANNEL_BLUE] = RGB[2];
 
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-  dt_bauhaus_slider_set_soft(g->gain_r, RGB[0] - 1.0f);
-  dt_bauhaus_slider_set_soft(g->gain_g, RGB[1] - 1.0f);
-  dt_bauhaus_slider_set_soft(g->gain_b, RGB[2] - 1.0f);
+  ++darktable.gui->reset;
+  dt_bauhaus_slider_set(g->gain_r, p->gain[CHANNEL_RED]);
+  dt_bauhaus_slider_set(g->gain_g, p->gain[CHANNEL_GREEN]);
+  dt_bauhaus_slider_set(g->gain_b, p->gain[CHANNEL_BLUE]);
   set_HSL_sliders(g->hue_gain, g->sat_gain, p->gain);
-  darktable.gui->reset = reset;
+  --darktable.gui->reset;
 
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
 }
 
 static void apply_lift_auto(dt_iop_module_t *self)
 {
-  if(self->dt->gui->reset) return;
+  if(darktable.gui->reset) return;
   dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
   dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
 
-  float XYZ[3] = { 0.0f };
+  dt_aligned_pixel_t XYZ = { 0.0f };
   dt_Lab_to_XYZ((const float *)self->picked_color_min, XYZ);
 
   g->luma_patches[LIFT] = XYZ[1];
   g->luma_patches_flags[LIFT] = USER_SELECTED;
 
-  float RGB[3] = { 0.0f };
+  dt_aligned_pixel_t RGB = { 0.0f };
   dt_XYZ_to_prophotorgb((const float *)XYZ, RGB);
 
   p->lift[CHANNEL_FACTOR] = -p->gain[CHANNEL_FACTOR] * XYZ[1] + 1.0f;
 
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-  dt_bauhaus_slider_set_soft(g->lift_factor, (p->lift[CHANNEL_FACTOR] - 1.0f) * 100.0f);
-  darktable.gui->reset = reset;
+  ++darktable.gui->reset;
+  dt_bauhaus_slider_set(g->lift_factor, p->lift[CHANNEL_FACTOR]);
+  --darktable.gui->reset;
 
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
 }
 
 static void apply_gamma_auto(dt_iop_module_t *self)
 {
-  if(self->dt->gui->reset) return;
+  if(darktable.gui->reset) return;
   dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
   dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
 
-  float XYZ[3] = { 0.0f };
+  dt_aligned_pixel_t XYZ = { 0.0f };
   dt_Lab_to_XYZ((const float *)self->picked_color, XYZ);
 
   g->luma_patches[GAMMA] = XYZ[1];
   g->luma_patches_flags[GAMMA] = USER_SELECTED;
 
-  float RGB[3] = { 0.0f };
+  dt_aligned_pixel_t RGB = { 0.0f };
   dt_XYZ_to_prophotorgb((const float *)XYZ, RGB);
 
   p->gamma[CHANNEL_FACTOR]
       = 2.0f - logf(0.1842f) / logf(MAX(p->gain[CHANNEL_FACTOR] * XYZ[1] + p->lift[CHANNEL_FACTOR] - 1.0f, 0.000001f));
 
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-  dt_bauhaus_slider_set_soft(g->gamma_factor, (p->gamma[CHANNEL_FACTOR] - 1.0f) * 100.0f);
-  darktable.gui->reset = reset;
+  ++darktable.gui->reset;
+  dt_bauhaus_slider_set(g->gamma_factor, p->gamma[CHANNEL_FACTOR]);
+  --darktable.gui->reset;
 
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
 }
 
 static void apply_gain_auto(dt_iop_module_t *self)
 {
-  if(self->dt->gui->reset) return;
+  if(darktable.gui->reset) return;
   dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
   dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
 
-  float XYZ[3] = { 0.0f };
+  dt_aligned_pixel_t XYZ = { 0.0f };
   dt_Lab_to_XYZ((const float *)self->picked_color_max, XYZ);
 
   g->luma_patches[GAIN] = XYZ[1];
   g->luma_patches_flags[GAIN] = USER_SELECTED;
 
-  float RGB[3] = { 0.0f };
+  dt_aligned_pixel_t RGB = { 0.0f };
   dt_XYZ_to_prophotorgb((const float *)XYZ, RGB);
 
   p->gain[CHANNEL_FACTOR] = p->lift[CHANNEL_FACTOR] / (XYZ[1]);
 
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-  dt_bauhaus_slider_set_soft(g->gain_factor, (p->gain[CHANNEL_FACTOR] - 1.0f) * 100.0f);
-  darktable.gui->reset = reset;
+  ++darktable.gui->reset;
+  dt_bauhaus_slider_set(g->gain_factor, p->gain[CHANNEL_FACTOR]);
+  --darktable.gui->reset;
 
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
 }
 
 static void apply_autocolor(dt_iop_module_t *self)
@@ -1217,9 +980,9 @@ static void apply_autocolor(dt_iop_module_t *self)
      * Some color patches were not picked by the user. Take a
      * picture-wide patch for these.
      */
-    float XYZ[3] = { 0.0f };
+    dt_aligned_pixel_t XYZ = { 0.0f };
     dt_Lab_to_XYZ((const float *)self->picked_color, XYZ);
-    float RGB[3] = { 0.0f };
+    dt_aligned_pixel_t RGB = { 0.0f };
     dt_XYZ_to_prophotorgb((const float *)XYZ, RGB);
 
     // Save the patch color for the optimization
@@ -1243,9 +1006,9 @@ static void apply_autocolor(dt_iop_module_t *self)
   dt_iop_color_picker_reset(self, TRUE);
 
   // Build the CDL-corrected samples (after the factors)
-  float samples_lift[3] = { 0.f };
-  float samples_gamma[3] = { 0.f };
-  float samples_gain[3] = { 0.f };
+  dt_aligned_pixel_t samples_lift = { 0.f };
+  dt_aligned_pixel_t samples_gamma = { 0.f };
+  dt_aligned_pixel_t samples_gain = { 0.f };
 
   for (int c = 0; c < 3; ++c)
   {
@@ -1255,8 +1018,8 @@ static void apply_autocolor(dt_iop_module_t *self)
   }
 
   // Get the average patches luma value (= neutral grey equivalents) after the CDL factors
-  float greys[3] = { 0.0 };
-  float XYZ[3] = { 0.0 };
+  dt_aligned_pixel_t greys = { 0.0 };
+  dt_aligned_pixel_t XYZ = { 0.0 };
   dt_prophotorgb_to_XYZ((const float *)samples_lift, (float *)XYZ);
   greys[0] = XYZ[1];
   dt_prophotorgb_to_XYZ((const float *)samples_gamma, (float *)XYZ);
@@ -1265,9 +1028,9 @@ static void apply_autocolor(dt_iop_module_t *self)
   greys[2] = XYZ[1];
 
   // Get the current params
-  float RGB_lift[3] = { p->lift[CHANNEL_RED] - 1.0f, p->lift[CHANNEL_GREEN] - 1.0f, p->lift[CHANNEL_BLUE] - 1.0f };
-  float RGB_gamma[3] = { p->gamma[CHANNEL_RED], p->gamma[CHANNEL_GREEN], p->gamma[CHANNEL_BLUE] };
-  float RGB_gain[3] = { p->gain[CHANNEL_RED], p->gain[CHANNEL_GREEN], p->gain[CHANNEL_BLUE] };
+  dt_aligned_pixel_t RGB_lift = { p->lift[CHANNEL_RED] - 1.0f, p->lift[CHANNEL_GREEN] - 1.0f, p->lift[CHANNEL_BLUE] - 1.0f };
+  dt_aligned_pixel_t RGB_gamma = { p->gamma[CHANNEL_RED], p->gamma[CHANNEL_GREEN], p->gamma[CHANNEL_BLUE] };
+  dt_aligned_pixel_t RGB_gain = { p->gain[CHANNEL_RED], p->gain[CHANNEL_GREEN], p->gain[CHANNEL_BLUE] };
 
   /** Optimization loop :
   * We try to find the CDL curves that neutralize the 3 input color patches, while not affecting the overall lightness.
@@ -1302,26 +1065,25 @@ static void apply_autocolor(dt_iop_module_t *self)
   p->gain[CHANNEL_GREEN] = RGB_gain[1];
   p->gain[CHANNEL_BLUE] = RGB_gain[2];
 
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-  dt_bauhaus_slider_set_soft(g->lift_r, RGB_lift[0]);
-  dt_bauhaus_slider_set_soft(g->lift_g, RGB_lift[1]);
-  dt_bauhaus_slider_set_soft(g->lift_b, RGB_lift[2]);
+  ++darktable.gui->reset;
+  dt_bauhaus_slider_set(g->lift_r, p->lift[CHANNEL_RED]);
+  dt_bauhaus_slider_set(g->lift_g, p->lift[CHANNEL_GREEN]);
+  dt_bauhaus_slider_set(g->lift_b, p->lift[CHANNEL_BLUE]);
 
-  dt_bauhaus_slider_set_soft(g->gamma_r, RGB_gamma[0] - 1.0f);
-  dt_bauhaus_slider_set_soft(g->gamma_g, RGB_gamma[1] - 1.0f);
-  dt_bauhaus_slider_set_soft(g->gamma_b, RGB_gamma[2] - 1.0f);
+  dt_bauhaus_slider_set(g->gamma_r, p->gamma[CHANNEL_RED]);
+  dt_bauhaus_slider_set(g->gamma_g, p->gamma[CHANNEL_GREEN]);
+  dt_bauhaus_slider_set(g->gamma_b, p->gamma[CHANNEL_BLUE]);
 
-  dt_bauhaus_slider_set_soft(g->gain_r, RGB_gain[0] - 1.0f);
-  dt_bauhaus_slider_set_soft(g->gain_g, RGB_gain[1] - 1.0f);
-  dt_bauhaus_slider_set_soft(g->gain_b, RGB_gain[2] - 1.0f);
+  dt_bauhaus_slider_set(g->gain_r, p->gain[CHANNEL_RED]);
+  dt_bauhaus_slider_set(g->gain_g, p->gain[CHANNEL_GREEN]);
+  dt_bauhaus_slider_set(g->gain_b, p->gain[CHANNEL_BLUE]);
 
   set_HSL_sliders(g->hue_lift, g->sat_lift, p->lift);
   set_HSL_sliders(g->hue_gamma, g->sat_gamma, p->gamma);
   set_HSL_sliders(g->hue_gain, g->sat_gain, p->gain);
-  darktable.gui->reset = reset;
+  --darktable.gui->reset;
 
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
 }
 
 static void apply_autoluma(dt_iop_module_t *self)
@@ -1335,21 +1097,21 @@ static void apply_autoluma(dt_iop_module_t *self)
    */
   if(g->luma_patches_flags[LIFT] == INVALID)
   {
-    float XYZ[3] = { 0.0f };
+    dt_aligned_pixel_t XYZ = { 0.0f };
     dt_Lab_to_XYZ((const float *)self->picked_color_min, XYZ);
     g->luma_patches[LIFT] = XYZ[1];
     g->luma_patches_flags[LIFT] = AUTO_SELECTED;
   }
   if(g->luma_patches_flags[GAMMA] == INVALID)
   {
-    float XYZ[3] = { 0.0f };
+    dt_aligned_pixel_t XYZ = { 0.0f };
     dt_Lab_to_XYZ((const float *)self->picked_color, XYZ);
     g->luma_patches[GAMMA] = XYZ[1];
     g->luma_patches_flags[GAMMA] = AUTO_SELECTED;
   }
   if(g->luma_patches_flags[GAIN] == INVALID)
   {
-    float XYZ[3] = { 0.0f };
+    dt_aligned_pixel_t XYZ = { 0.0f };
     dt_Lab_to_XYZ((const float *)self->picked_color_max, XYZ);
     g->luma_patches[GAIN] = XYZ[1];
     g->luma_patches_flags[GAIN] = AUTO_SELECTED;
@@ -1367,129 +1129,40 @@ static void apply_autoluma(dt_iop_module_t *self)
     p->gamma[CHANNEL_FACTOR] = CLAMP(2.0f - logf(0.1842f) / logf(MAX(p->gain[CHANNEL_FACTOR] * g->luma_patches[GAMMA] + p->lift[CHANNEL_FACTOR] - 1.0f, 0.000001f)), 0.0f, 2.0f);
   }
 
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-  dt_bauhaus_slider_set_soft(g->lift_factor, (p->lift[CHANNEL_FACTOR] - 1.0f) * 100.0f);
-  dt_bauhaus_slider_set_soft(g->gamma_factor, (p->gamma[CHANNEL_FACTOR] - 1.0f) * 100.0f);
-  dt_bauhaus_slider_set_soft(g->gain_factor, (p->gain[CHANNEL_FACTOR] - 1.0f) * 100.0f);
-  darktable.gui->reset = reset;
+  ++darktable.gui->reset;
+  dt_bauhaus_slider_set(g->lift_factor, p->lift[CHANNEL_FACTOR]);
+  dt_bauhaus_slider_set(g->gamma_factor, p->gamma[CHANNEL_FACTOR]);
+  dt_bauhaus_slider_set(g->gain_factor, p->gain[CHANNEL_FACTOR]);
+  --darktable.gui->reset;
 
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
 }
 
-static void _iop_color_picker_update(dt_iop_module_t *self)
+void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
   dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
-  const int which_colorpicker = g->color_picker.current_picker;
-
-  dt_bauhaus_widget_set_quad_active(g->hue_lift, which_colorpicker == DT_PICKCOLBAL_HUE_LIFT);
-  dt_bauhaus_widget_set_quad_active(g->hue_gamma, which_colorpicker == DT_PICKCOLBAL_HUE_GAMMA);
-  dt_bauhaus_widget_set_quad_active(g->hue_gain, which_colorpicker == DT_PICKCOLBAL_HUE_GAIN);
-  dt_bauhaus_widget_set_quad_active(g->lift_factor, which_colorpicker == DT_PICKCOLBAL_LIFT_FACTOR);
-  dt_bauhaus_widget_set_quad_active(g->gamma_factor, which_colorpicker == DT_PICKCOLBAL_GAMMA_FACTOR);
-  dt_bauhaus_widget_set_quad_active(g->gain_factor, which_colorpicker == DT_PICKCOLBAL_GAIN_FACTOR);
-  dt_bauhaus_widget_set_quad_active(g->grey, which_colorpicker == DT_PICKCOLBAL_GREY);
-  dt_bauhaus_widget_set_quad_active(g->auto_luma, which_colorpicker == DT_PICKCOLBAL_AUTOLUMA);
-  dt_bauhaus_widget_set_quad_active(g->auto_color, which_colorpicker == DT_PICKCOLBAL_AUTOCOLOR);
-}
-
-static void _iop_color_picker_apply(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece)
-{
-  dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
-  switch(g->color_picker.current_picker)
-  {
-    case DT_PICKCOLBAL_HUE_LIFT:
-      apply_lift_neutralize(self);
-      break;
-    case DT_PICKCOLBAL_HUE_GAMMA:
-      apply_gamma_neutralize(self);
-      break;
-    case DT_PICKCOLBAL_HUE_GAIN:
-      apply_gain_neutralize(self);
-      break;
-    case DT_PICKCOLBAL_LIFT_FACTOR:
-      apply_lift_auto(self);
-      break;
-    case DT_PICKCOLBAL_GAMMA_FACTOR:
-      apply_gamma_auto(self);
-      break;
-    case DT_PICKCOLBAL_GAIN_FACTOR:
-      apply_gain_auto(self);
-      break;
-    case DT_PICKCOLBAL_GREY:
-      apply_autogrey(self);
-      break;
-    case DT_PICKCOLBAL_AUTOLUMA:
-      apply_autoluma(self);
-      break;
-    case DT_PICKCOLBAL_AUTOCOLOR:
-      apply_autocolor(self);
-      break;
-    default:
-      break;
-  }
-  _check_tuner_picker_labels(self);
-}
-
-static int _iop_color_picker_get_set(dt_iop_module_t *self, GtkWidget *button)
-{
-  dt_iop_colorbalance_gui_data_t *g =  (dt_iop_colorbalance_gui_data_t *)self->gui_data;
-  const int current_picker = g->color_picker.current_picker;
-
-  if(button == g->hue_lift)
-    g->color_picker.current_picker = DT_PICKCOLBAL_HUE_LIFT;
-  else if(button == g->hue_gamma)
-    g->color_picker.current_picker = DT_PICKCOLBAL_HUE_GAMMA;
-  else if(button == g->hue_gain)
-    g->color_picker.current_picker = DT_PICKCOLBAL_HUE_GAIN;
-  else if(button == g->lift_factor)
-    g->color_picker.current_picker = DT_PICKCOLBAL_LIFT_FACTOR;
-  else if(button == g->gamma_factor)
-    g->color_picker.current_picker = DT_PICKCOLBAL_GAMMA_FACTOR;
-  else if(button == g->gain_factor)
-    g->color_picker.current_picker = DT_PICKCOLBAL_GAIN_FACTOR;
-  else if(button == g->grey)
-    g->color_picker.current_picker = DT_PICKCOLBAL_GREY;
-  else if(button == g->auto_luma)
-    g->color_picker.current_picker = DT_PICKCOLBAL_AUTOLUMA;
-  else if(button == g->auto_color)
-    g->color_picker.current_picker = DT_PICKCOLBAL_AUTOCOLOR;
-
-  if (current_picker == g->color_picker.current_picker)
-    return DT_COLOR_PICKER_ALREADY_SELECTED;
+  if     (picker == g->hue_lift)
+    apply_lift_neutralize(self);
+  else if(picker == g->hue_gamma)
+    apply_gamma_neutralize(self);
+  else if(picker == g->hue_gain)
+    apply_gain_neutralize(self);
+  else if(picker == g->lift_factor)
+    apply_lift_auto(self);
+  else if(picker == g->gamma_factor)
+    apply_gamma_auto(self);
+  else if(picker == g->gain_factor)
+    apply_gain_auto(self);
+  else if(picker == g->grey)
+    apply_autogrey(self);
+  else if(picker == g->auto_luma)
+    apply_autoluma(self);
+  else if(picker == g->auto_color)
+    apply_autocolor(self);
   else
-    return g->color_picker.current_picker;
-}
+    fprintf(stderr, "[colorbalance] unknown color picker\n");
 
-void gui_focus(struct dt_iop_module_t *self, gboolean in)
-{
-  if(!in) dt_iop_color_picker_reset(self, TRUE);
-}
-
-void init(dt_iop_module_t *module)
-{
-  module->params = calloc(1, sizeof(dt_iop_colorbalance_params_t));
-  module->default_params = calloc(1, sizeof(dt_iop_colorbalance_params_t));
-  module->default_enabled = 0;
-  module->params_size = sizeof(dt_iop_colorbalance_params_t);
-  module->gui_data = NULL;
-  dt_iop_colorbalance_params_t tmp = (dt_iop_colorbalance_params_t){ SLOPE_OFFSET_POWER,
-                                                                     { 1.0f, 1.0f, 1.0f, 1.0f },
-                                                                     { 1.0f, 1.0f, 1.0f, 1.0f },
-                                                                     { 1.0f, 1.0f, 1.0f, 1.0f },
-                                                                     1.0f,
-                                                                     1.0f,
-                                                                     18.0f,
-                                                                     1.0f };
-
-  memcpy(module->params, &tmp, sizeof(dt_iop_colorbalance_params_t));
-  memcpy(module->default_params, &tmp, sizeof(dt_iop_colorbalance_params_t));
-}
-
-void cleanup(dt_iop_module_t *module)
-{
-  free(module->params);
-  module->params = NULL;
+  _check_tuner_picker_labels(self);
 }
 
 void init_global(dt_iop_module_so_t *module)
@@ -1509,8 +1182,7 @@ void cleanup_global(dt_iop_module_so_t *module)
   dt_opencl_free_kernel(gd->kernel_colorbalance);
   dt_opencl_free_kernel(gd->kernel_colorbalance_lgg);
   dt_opencl_free_kernel(gd->kernel_colorbalance_cdl);
-  free(module->data);
-  module->data = NULL;
+  dt_free(module->data);
 }
 
 void commit_params(struct dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
@@ -1521,26 +1193,30 @@ void commit_params(struct dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pix
 
   d->mode = p->mode;
 
+  const dt_aligned_pixel_t lift = { p->lift[CHANNEL_RED], p->lift[CHANNEL_GREEN], p->lift[CHANNEL_BLUE] };
+  const dt_aligned_pixel_t gamma = { p->gamma[CHANNEL_RED], p->gamma[CHANNEL_GREEN], p->gamma[CHANNEL_BLUE] };
+  const dt_aligned_pixel_t gain = { p->gain[CHANNEL_RED], p->gain[CHANNEL_GREEN], p->gain[CHANNEL_BLUE] };
+
   switch(d->mode)
   {
     case SLOPE_OFFSET_POWER:
     {
       // Correct the luminance in RGB parameters so we don't affect it
-      float XYZ[3];
+      dt_aligned_pixel_t XYZ;
 
-      dt_prophotorgb_to_XYZ((const float *)&p->lift[CHANNEL_RED], XYZ);
+      dt_prophotorgb_to_XYZ(lift, XYZ);
       d->lift[CHANNEL_FACTOR] = p->lift[CHANNEL_FACTOR];
       d->lift[CHANNEL_RED] = (p->lift[CHANNEL_RED] - XYZ[1]) + 1.f;
       d->lift[CHANNEL_GREEN] = (p->lift[CHANNEL_GREEN] - XYZ[1]) + 1.f;
       d->lift[CHANNEL_BLUE] = (p->lift[CHANNEL_BLUE] - XYZ[1]) + 1.f;
 
-      dt_prophotorgb_to_XYZ((const float *)&p->gamma[CHANNEL_RED], XYZ);
+      dt_prophotorgb_to_XYZ(gamma, XYZ);
       d->gamma[CHANNEL_FACTOR] = p->gamma[CHANNEL_FACTOR];
       d->gamma[CHANNEL_RED] = (p->gamma[CHANNEL_RED] - XYZ[1]) + 1.f;
       d->gamma[CHANNEL_GREEN] = (p->gamma[CHANNEL_GREEN] - XYZ[1]) + 1.f;
       d->gamma[CHANNEL_BLUE] = (p->gamma[CHANNEL_BLUE] - XYZ[1]) + 1.f;
 
-      dt_prophotorgb_to_XYZ((const float *)&p->gain[CHANNEL_RED], XYZ);
+      dt_prophotorgb_to_XYZ(gain, XYZ);
       d->gain[CHANNEL_FACTOR] = p->gain[CHANNEL_FACTOR];
       d->gain[CHANNEL_RED] = (p->gain[CHANNEL_RED] - XYZ[1]) + 1.f;
       d->gain[CHANNEL_GREEN] = (p->gain[CHANNEL_GREEN] - XYZ[1]) + 1.f;
@@ -1565,20 +1241,21 @@ void commit_params(struct dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pix
     case LIFT_GAMMA_GAIN:
     {
       // Correct the luminance in RGB parameters so we don't affect it
-      float XYZ[3];
-      dt_prophotorgb_to_XYZ((const float *)&p->lift[CHANNEL_RED], XYZ);
+      dt_aligned_pixel_t XYZ;
+
+      dt_prophotorgb_to_XYZ(lift, XYZ);
       d->lift[CHANNEL_FACTOR] = p->lift[CHANNEL_FACTOR];
       d->lift[CHANNEL_RED] = (p->lift[CHANNEL_RED] - XYZ[1]) + 1.f;
       d->lift[CHANNEL_GREEN] = (p->lift[CHANNEL_GREEN] - XYZ[1]) + 1.f;
       d->lift[CHANNEL_BLUE] = (p->lift[CHANNEL_BLUE] - XYZ[1]) + 1.f;
 
-      dt_prophotorgb_to_XYZ((const float *)&p->gamma[CHANNEL_RED], XYZ);
+      dt_prophotorgb_to_XYZ(gamma, XYZ);
       d->gamma[CHANNEL_FACTOR] = p->gamma[CHANNEL_FACTOR];
       d->gamma[CHANNEL_RED] = (p->gamma[CHANNEL_RED] - XYZ[1]) + 1.f;
       d->gamma[CHANNEL_GREEN] = (p->gamma[CHANNEL_GREEN] - XYZ[1]) + 1.f;
       d->gamma[CHANNEL_BLUE] = (p->gamma[CHANNEL_BLUE] - XYZ[1]) + 1.f;
 
-      dt_prophotorgb_to_XYZ((const float *)&p->gain[CHANNEL_RED], XYZ);
+      dt_prophotorgb_to_XYZ(gain, XYZ);
       d->gain[CHANNEL_FACTOR] = p->gain[CHANNEL_FACTOR];
       d->gain[CHANNEL_RED] = (p->gain[CHANNEL_RED] - XYZ[1]) + 1.f;
       d->gain[CHANNEL_GREEN] = (p->gain[CHANNEL_GREEN] - XYZ[1]) + 1.f;
@@ -1596,141 +1273,55 @@ void commit_params(struct dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pix
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = calloc(1, sizeof(dt_iop_colorbalance_data_t));
-  self->commit_params(self, self->default_params, pipe, piece);
+  piece->data = dt_calloc_align(sizeof(dt_iop_colorbalance_data_t));
+  piece->data_size = sizeof(dt_iop_colorbalance_data_t);
 }
 
 void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  free(piece->data);
+  dt_free_align(piece->data);
   piece->data = NULL;
+}
+
+void set_visible_widgets(dt_iop_colorbalance_gui_data_t *g)
+{
+  const int mode = dt_bauhaus_combobox_get(g->mode);
+  const int control_mode = dt_bauhaus_combobox_get(g->controls);
+
+  gtk_widget_set_visible(g->master_box, mode != LEGACY);
+
+  dt_conf_set_string("plugins/darkroom/colorbalance/controls",
+                     control_mode == RGBL ? "RGBL" :
+                     control_mode == BOTH ? "BOTH" : "HSL");
+  gboolean show_rgbl = (control_mode == RGBL) || (control_mode == BOTH);
+  gboolean show_hsl  = (control_mode == HSL)  || (control_mode == BOTH);
+
+  gtk_widget_set_visible(g->lift_r,  show_rgbl);
+  gtk_widget_set_visible(g->lift_g,  show_rgbl);
+  gtk_widget_set_visible(g->lift_b,  show_rgbl);
+  gtk_widget_set_visible(g->gamma_r, show_rgbl);
+  gtk_widget_set_visible(g->gamma_g, show_rgbl);
+  gtk_widget_set_visible(g->gamma_b, show_rgbl);
+  gtk_widget_set_visible(g->gain_r,  show_rgbl);
+  gtk_widget_set_visible(g->gain_g,  show_rgbl);
+  gtk_widget_set_visible(g->gain_b,  show_rgbl);
+
+  gtk_widget_set_visible(g->hue_lift,  show_hsl);
+  gtk_widget_set_visible(g->sat_lift,  show_hsl);
+  gtk_widget_set_visible(g->hue_gamma, show_hsl);
+  gtk_widget_set_visible(g->sat_gamma, show_hsl);
+  gtk_widget_set_visible(g->hue_gain,  show_hsl);
+  gtk_widget_set_visible(g->sat_gain,  show_hsl);
+
+  gtk_widget_set_visible(g->optimizer_box, mode == SLOPE_OFFSET_POWER);
 }
 
 void gui_update(dt_iop_module_t *self)
 {
-  dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
-  dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
-
-  self->color_picker_box[0] = self->color_picker_box[1] = .25f;
-  self->color_picker_box[2] = self->color_picker_box[3] = .75f;
-  self->color_picker_point[0] = self->color_picker_point[1] = 0.5f;
-
-  dt_bauhaus_combobox_set(g->mode, p->mode);
-
-  dt_bauhaus_slider_set_soft(g->grey, p->grey);
-  dt_bauhaus_slider_set_soft(g->saturation, p->saturation * 100.0);
-  dt_bauhaus_slider_set_soft(g->saturation_out, p->saturation_out * 100.0f);
-  dt_bauhaus_slider_set_soft(g->contrast, (1.0f - p->contrast) * 100.0f);
-
-  dt_bauhaus_slider_set_soft(g->lift_factor, (p->lift[CHANNEL_FACTOR] - 1.0f) * 100.0f);
-  dt_bauhaus_slider_set_soft(g->lift_r, p->lift[CHANNEL_RED] - 1.0f);
-  dt_bauhaus_slider_set_soft(g->lift_g, p->lift[CHANNEL_GREEN] - 1.0f);
-  dt_bauhaus_slider_set_soft(g->lift_b, p->lift[CHANNEL_BLUE] - 1.0f);
-
-  dt_bauhaus_slider_set_soft(g->gamma_factor, (p->gamma[CHANNEL_FACTOR] - 1.0f) * 100.0f);
-  dt_bauhaus_slider_set_soft(g->gamma_r, p->gamma[CHANNEL_RED] - 1.0f);
-  dt_bauhaus_slider_set_soft(g->gamma_g, p->gamma[CHANNEL_GREEN] - 1.0f);
-  dt_bauhaus_slider_set_soft(g->gamma_b, p->gamma[CHANNEL_BLUE] - 1.0f);
-
-  dt_bauhaus_slider_set_soft(g->gain_factor, (p->gain[CHANNEL_FACTOR] - 1.0f) * 100.0f);
-  dt_bauhaus_slider_set_soft(g->gain_r, p->gain[CHANNEL_RED] - 1.0f);
-  dt_bauhaus_slider_set_soft(g->gain_g, p->gain[CHANNEL_GREEN] - 1.0f);
-  dt_bauhaus_slider_set_soft(g->gain_b, p->gain[CHANNEL_BLUE] - 1.0f);
-
-  if(p->mode == LEGACY || p->mode == LIFT_GAMMA_GAIN)
-  {
-    gtk_widget_set_visible(g->optim_label, FALSE);
-    gtk_widget_set_visible(g->auto_color, FALSE);
-    gtk_widget_set_visible(g->auto_luma, FALSE);
-  }
-  else
-  {
-    gtk_widget_set_visible(g->optim_label, TRUE);
-    gtk_widget_set_visible(g->auto_color, TRUE);
-    gtk_widget_set_visible(g->auto_luma, TRUE);
-  }
-
   dt_iop_color_picker_reset(self, TRUE);
   _check_tuner_picker_labels(self);
 
-  if(p->mode == LEGACY)
-  {
-    gtk_widget_set_visible(g->master_box, FALSE);
-  }
-  else
-  {
-    gtk_widget_set_visible(g->master_box, TRUE);
-  }
-
-  set_HSL_sliders(g->hue_lift, g->sat_lift, p->lift);
-  set_HSL_sliders(g->hue_gamma, g->sat_gamma, p->gamma);
-  set_HSL_sliders(g->hue_gain, g->sat_gain, p->gain);
-
-  const int control_mode = dt_bauhaus_combobox_get(g->controls);
-
-  switch (control_mode)
-  {
-    case HSL:
-    {
-      gtk_widget_set_visible(g->lift_r, FALSE);
-      gtk_widget_set_visible(g->lift_g, FALSE);
-      gtk_widget_set_visible(g->lift_b, FALSE);
-      gtk_widget_set_visible(g->gamma_r, FALSE);
-      gtk_widget_set_visible(g->gamma_g, FALSE);
-      gtk_widget_set_visible(g->gamma_b, FALSE);
-      gtk_widget_set_visible(g->gain_r, FALSE);
-      gtk_widget_set_visible(g->gain_g, FALSE);
-      gtk_widget_set_visible(g->gain_b, FALSE);
-
-      gtk_widget_set_visible(g->hue_lift, TRUE);
-      gtk_widget_set_visible(g->sat_lift, TRUE);
-      gtk_widget_set_visible(g->hue_gamma, TRUE);
-      gtk_widget_set_visible(g->sat_gamma, TRUE);
-      gtk_widget_set_visible(g->hue_gain, TRUE);
-      gtk_widget_set_visible(g->sat_gain, TRUE);
-      break;
-    }
-    case RGBL:
-    {
-      gtk_widget_set_visible(g->lift_r, TRUE);
-      gtk_widget_set_visible(g->lift_g, TRUE);
-      gtk_widget_set_visible(g->lift_b, TRUE);
-      gtk_widget_set_visible(g->gamma_r, TRUE);
-      gtk_widget_set_visible(g->gamma_g, TRUE);
-      gtk_widget_set_visible(g->gamma_b, TRUE);
-      gtk_widget_set_visible(g->gain_r, TRUE);
-      gtk_widget_set_visible(g->gain_g, TRUE);
-      gtk_widget_set_visible(g->gain_b, TRUE);
-
-      gtk_widget_set_visible(g->hue_lift, FALSE);
-      gtk_widget_set_visible(g->sat_lift, FALSE);
-      gtk_widget_set_visible(g->hue_gamma, FALSE);
-      gtk_widget_set_visible(g->sat_gamma, FALSE);
-      gtk_widget_set_visible(g->hue_gain, FALSE);
-      gtk_widget_set_visible(g->sat_gain, FALSE);
-      break;
-    }
-    case BOTH:
-    {
-      gtk_widget_set_visible(g->lift_r, TRUE);
-      gtk_widget_set_visible(g->lift_g, TRUE);
-      gtk_widget_set_visible(g->lift_b, TRUE);
-      gtk_widget_set_visible(g->gamma_r, TRUE);
-      gtk_widget_set_visible(g->gamma_g, TRUE);
-      gtk_widget_set_visible(g->gamma_b, TRUE);
-      gtk_widget_set_visible(g->gain_r, TRUE);
-      gtk_widget_set_visible(g->gain_g, TRUE);
-      gtk_widget_set_visible(g->gain_b, TRUE);
-
-      gtk_widget_set_visible(g->hue_lift, TRUE);
-      gtk_widget_set_visible(g->sat_lift, TRUE);
-      gtk_widget_set_visible(g->hue_gamma, TRUE);
-      gtk_widget_set_visible(g->sat_gamma, TRUE);
-      gtk_widget_set_visible(g->hue_gain, TRUE);
-      gtk_widget_set_visible(g->sat_gain, TRUE);
-      break;
-    }
-  }
+  gui_changed(self, NULL, NULL);
 }
 
 void gui_reset(dt_iop_module_t *self)
@@ -1746,472 +1337,48 @@ void gui_reset(dt_iop_module_t *self)
 
   dt_bauhaus_combobox_set(g->controls, HSL);
 
-  gtk_widget_set_visible(g->lift_r, FALSE);
-  gtk_widget_set_visible(g->lift_g, FALSE);
-  gtk_widget_set_visible(g->lift_b, FALSE);
-  gtk_widget_set_visible(g->gamma_r, FALSE);
-  gtk_widget_set_visible(g->gamma_g, FALSE);
-  gtk_widget_set_visible(g->gamma_b, FALSE);
-  gtk_widget_set_visible(g->gain_r, FALSE);
-  gtk_widget_set_visible(g->gain_g, FALSE);
-  gtk_widget_set_visible(g->gain_b, FALSE);
-
-  gtk_widget_set_visible(g->hue_lift, TRUE);
-  gtk_widget_set_visible(g->sat_lift, TRUE);
-  gtk_widget_set_visible(g->hue_gamma, TRUE);
-  gtk_widget_set_visible(g->sat_gamma, TRUE);
-  gtk_widget_set_visible(g->hue_gain, TRUE);
-  gtk_widget_set_visible(g->sat_gain, TRUE);
+  set_visible_widgets(g);
 
   dt_iop_color_picker_reset(self, TRUE);
 }
 
-static void mode_callback(GtkWidget *combo, dt_iop_module_t *self)
+static void _configure_slider_blocks(gpointer instance, dt_iop_module_t *self);
+
+void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
 {
   dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
-  if(self->dt->gui->reset) return;
-
-  p->mode = dt_bauhaus_combobox_get(combo);
   dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
 
-  if (p->mode == LEGACY || p->mode == LIFT_GAMMA_GAIN)
+  if(IS_NULL_PTR(w) || w == g->mode)
   {
-    gtk_widget_set_visible(g->optim_label, FALSE);
-    gtk_widget_set_visible(g->auto_color, FALSE);
-    gtk_widget_set_visible(g->auto_luma, FALSE);
-  }
-  else
-  {
-    gtk_widget_set_visible(g->optim_label, TRUE);
-    gtk_widget_set_visible(g->auto_color, TRUE);
-    gtk_widget_set_visible(g->auto_luma, TRUE);
+    set_visible_widgets(g);
+    _configure_slider_blocks(NULL, self);
   }
 
-  dt_iop_color_picker_reset(self, TRUE);
+  ++darktable.gui->reset;
 
-  if (p->mode == LEGACY)
-  {
-    gtk_widget_set_visible(g->master_box, FALSE);
-  }
-  else
-  {
-    gtk_widget_set_visible(g->master_box, TRUE);
-  }
+  if(IS_NULL_PTR(w) || w == g->lift_r  || w == g->lift_g  || w == g->lift_b)
+    set_HSL_sliders(g->hue_lift, g->sat_lift, p->lift);
+  if(IS_NULL_PTR(w) || w == g->gamma_r || w == g->gamma_g || w == g->gamma_b)
+    set_HSL_sliders(g->hue_gamma, g->sat_gamma, p->gamma);
+  if(IS_NULL_PTR(w) || w == g->gain_r  || w == g->gain_g  || w == g->gain_b)
+    set_HSL_sliders(g->hue_gain, g->sat_gain, p->gain);
 
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  --darktable.gui->reset;
 }
 
 static void controls_callback(GtkWidget *combo, dt_iop_module_t *self)
 {
+  if(darktable.gui->reset) return;
+
   dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
-  if(self->dt->gui->reset) return;
-  const int control_mode = dt_bauhaus_combobox_get(combo);
 
-  switch (control_mode)
-  {
-    case HSL:
-    {
-      gtk_widget_set_visible(g->lift_r, FALSE);
-      gtk_widget_set_visible(g->lift_g, FALSE);
-      gtk_widget_set_visible(g->lift_b, FALSE);
-      gtk_widget_set_visible(g->gamma_r, FALSE);
-      gtk_widget_set_visible(g->gamma_g, FALSE);
-      gtk_widget_set_visible(g->gamma_b, FALSE);
-      gtk_widget_set_visible(g->gain_r, FALSE);
-      gtk_widget_set_visible(g->gain_g, FALSE);
-      gtk_widget_set_visible(g->gain_b, FALSE);
+  set_visible_widgets(g);
 
-      gtk_widget_set_visible(g->hue_lift, TRUE);
-      gtk_widget_set_visible(g->sat_lift, TRUE);
-      gtk_widget_set_visible(g->hue_gamma, TRUE);
-      gtk_widget_set_visible(g->sat_gamma, TRUE);
-      gtk_widget_set_visible(g->hue_gain, TRUE);
-      gtk_widget_set_visible(g->sat_gain, TRUE);
-      break;
-    }
-    case RGBL:
-    {
-      gtk_widget_set_visible(g->lift_r, TRUE);
-      gtk_widget_set_visible(g->lift_g, TRUE);
-      gtk_widget_set_visible(g->lift_b, TRUE);
-      gtk_widget_set_visible(g->gamma_r, TRUE);
-      gtk_widget_set_visible(g->gamma_g, TRUE);
-      gtk_widget_set_visible(g->gamma_b, TRUE);
-      gtk_widget_set_visible(g->gain_r, TRUE);
-      gtk_widget_set_visible(g->gain_g, TRUE);
-      gtk_widget_set_visible(g->gain_b, TRUE);
-
-      gtk_widget_set_visible(g->hue_lift, FALSE);
-      gtk_widget_set_visible(g->sat_lift, FALSE);
-      gtk_widget_set_visible(g->hue_gamma, FALSE);
-      gtk_widget_set_visible(g->sat_gamma, FALSE);
-      gtk_widget_set_visible(g->hue_gain, FALSE);
-      gtk_widget_set_visible(g->sat_gain, FALSE);
-      break;
-    }
-    case BOTH:
-    {
-      gtk_widget_set_visible(g->lift_r, TRUE);
-      gtk_widget_set_visible(g->lift_g, TRUE);
-      gtk_widget_set_visible(g->lift_b, TRUE);
-      gtk_widget_set_visible(g->gamma_r, TRUE);
-      gtk_widget_set_visible(g->gamma_g, TRUE);
-      gtk_widget_set_visible(g->gamma_b, TRUE);
-      gtk_widget_set_visible(g->gain_r, TRUE);
-      gtk_widget_set_visible(g->gain_g, TRUE);
-      gtk_widget_set_visible(g->gain_b, TRUE);
-
-      gtk_widget_set_visible(g->hue_lift, TRUE);
-      gtk_widget_set_visible(g->sat_lift, TRUE);
-      gtk_widget_set_visible(g->hue_gamma, TRUE);
-      gtk_widget_set_visible(g->sat_gamma, TRUE);
-      gtk_widget_set_visible(g->hue_gain, TRUE);
-      gtk_widget_set_visible(g->sat_gain, TRUE);
-    }
-  }
   dt_iop_color_picker_reset(self, TRUE);
 }
 
-static void hue_lift_callback(GtkWidget *slider, gpointer user_data)
-{
-  dt_iop_module_t *self = (dt_iop_module_t *)user_data;
-  dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
-  dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
-  if(self->dt->gui->reset) return;
-
-  dt_iop_color_picker_reset(self, TRUE);
-
-  float hsl[3] = {dt_bauhaus_slider_get(slider) / 360.0f,
-                  dt_bauhaus_slider_get(g->sat_lift) / 100.0f,
-                  0.5f};
-
-  update_saturation_slider_color(g->sat_lift, hsl[0]);
-  set_RGB_sliders(g->lift_r, g->lift_g, g->lift_b, hsl, p->lift, p->mode);
-
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-
-static void sat_lift_callback(GtkWidget *slider, gpointer user_data)
-{
-  dt_iop_module_t *self = (dt_iop_module_t *)user_data;
-  dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
-  dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
-  if(self->dt->gui->reset) return;
-
-  dt_iop_color_picker_reset(self, TRUE);
-
-  float hsl[3] = {dt_bauhaus_slider_get(g->hue_lift) / 360.0f,
-                  dt_bauhaus_slider_get(slider) / 100.0f,
-                  0.5f};
-
-  set_RGB_sliders(g->lift_r, g->lift_g, g->lift_b, hsl, p->lift, p->mode);
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-static void hue_gamma_callback(GtkWidget *slider, gpointer user_data)
-{
-  dt_iop_module_t *self = (dt_iop_module_t *)user_data;
-  dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
-  dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
-  if(self->dt->gui->reset) return;
-
-  dt_iop_color_picker_reset(self, TRUE);
-
-  float hsl[3] = {dt_bauhaus_slider_get(slider) / 360.0f,
-                  dt_bauhaus_slider_get(g->sat_gamma) / 100.0f,
-                  0.5f};
-
-  update_saturation_slider_color(g->sat_gamma, hsl[0]);
-  set_RGB_sliders(g->gamma_r, g->gamma_g, g->gamma_b, hsl, p->gamma, p->mode);
-
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-
-static void sat_gamma_callback(GtkWidget *slider, gpointer user_data)
-{
-  dt_iop_module_t *self = (dt_iop_module_t *)user_data;
-  dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
-  dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
-  if(self->dt->gui->reset) return;
-
-  dt_iop_color_picker_reset(self, TRUE);
-
-  float hsl[3] = {dt_bauhaus_slider_get(g->hue_gamma) / 360.0f,
-                  dt_bauhaus_slider_get(slider) / 100.0f,
-                  0.5f};
-
-  set_RGB_sliders(g->gamma_r, g->gamma_g, g->gamma_b, hsl, p->gamma, p->mode);
-
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-static void hue_gain_callback(GtkWidget *slider, gpointer user_data)
-{
-  dt_iop_module_t *self = (dt_iop_module_t *)user_data;
-  dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
-  dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
-  if(self->dt->gui->reset) return;
-
-  dt_iop_color_picker_reset(self, TRUE);
-
-  float hsl[3] = {dt_bauhaus_slider_get(slider) / 360.0f,
-                  dt_bauhaus_slider_get(g->sat_gain) / 100.0f,
-                  0.5f};
-
-  update_saturation_slider_color(g->sat_gain, hsl[0]);
-  set_RGB_sliders(g->gain_r, g->gain_g, g->gain_b, hsl, p->gain, p->mode);
-
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-
-static void sat_gain_callback(GtkWidget *slider, gpointer user_data)
-{
-  dt_iop_module_t *self = (dt_iop_module_t *)user_data;
-  dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
-  dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
-  if(self->dt->gui->reset) return;
-
-  dt_iop_color_picker_reset(self, TRUE);
-
-  float hsl[3] = {dt_bauhaus_slider_get(g->hue_gain) / 360.0f,
-                  dt_bauhaus_slider_get(slider) / 100.0f,
-                  0.5f};
-
-  set_RGB_sliders(g->gain_r, g->gain_g, g->gain_b, hsl, p->gain, p->mode);
-
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-static void saturation_callback(GtkWidget *slider, dt_iop_module_t *self)
-{
-  dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
-  if(self->dt->gui->reset) return;
-
-  dt_iop_color_picker_reset(self, TRUE);
-
-  p->saturation = dt_bauhaus_slider_get(slider) / 100.0f;
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-static void saturation_out_callback(GtkWidget *slider, dt_iop_module_t *self)
-{
-  dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
-  if(self->dt->gui->reset) return;
-
-  dt_iop_color_picker_reset(self, TRUE);
-
-  p->saturation_out = dt_bauhaus_slider_get(slider) / 100.0f;
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-static void contrast_callback(GtkWidget *slider, dt_iop_module_t *self)
-{
-  dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
-  if(self->dt->gui->reset) return;
-
-  dt_iop_color_picker_reset(self, TRUE);
-
-  p->contrast = - dt_bauhaus_slider_get(slider) / 100.0f + 1.0f;
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-static void grey_callback(GtkWidget *slider, dt_iop_module_t *self)
-{
-  dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
-  if(self->dt->gui->reset) return;
-
-  dt_iop_color_picker_reset(self, TRUE);
-
-  p->grey = dt_bauhaus_slider_get(slider);
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-static void lift_factor_callback(GtkWidget *slider, dt_iop_module_t *self)
-{
-  dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
-  if(self->dt->gui->reset) return;
-
-  dt_iop_color_picker_reset(self, TRUE);
-
-  p->lift[CHANNEL_FACTOR] = dt_bauhaus_slider_get(slider) / 100.0f + 1.0f;
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-static void lift_red_callback(GtkWidget *slider, dt_iop_module_t *self)
-{
-  dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
-  dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
-  if(self->dt->gui->reset) return;
-
-  dt_iop_color_picker_reset(self, TRUE);
-
-  p->lift[CHANNEL_RED] = dt_bauhaus_slider_get(slider) + 1.0f;
-
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-  set_HSL_sliders(g->hue_lift, g->sat_lift, p->lift);
-  darktable.gui->reset = reset;
-
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-static void lift_green_callback(GtkWidget *slider, dt_iop_module_t *self)
-{
-  dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
-  dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
-  if(self->dt->gui->reset) return;
-
-  dt_iop_color_picker_reset(self, TRUE);
-
-  p->lift[CHANNEL_GREEN] = dt_bauhaus_slider_get(slider) + 1.0f;
-
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-  set_HSL_sliders(g->hue_lift, g->sat_lift, p->lift);
-  darktable.gui->reset = reset;
-
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-static void lift_blue_callback(GtkWidget *slider, dt_iop_module_t *self)
-{
-  dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
-  dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
-  if(self->dt->gui->reset) return;
-
-  dt_iop_color_picker_reset(self, TRUE);
-
-  p->lift[CHANNEL_BLUE] = dt_bauhaus_slider_get(slider) + 1.0f;
-
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-  set_HSL_sliders(g->hue_lift, g->sat_lift, p->lift);
-  darktable.gui->reset = reset;
-
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-static void gamma_factor_callback(GtkWidget *slider, dt_iop_module_t *self)
-{
-  dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
-  if(self->dt->gui->reset) return;
-
-  dt_iop_color_picker_reset(self, TRUE);
-
-  p->gamma[CHANNEL_FACTOR] = dt_bauhaus_slider_get(slider) / 100.0f + 1.0f;
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-static void gamma_red_callback(GtkWidget *slider, dt_iop_module_t *self)
-{
-  dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
-  dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
-  if(self->dt->gui->reset) return;
-
-  dt_iop_color_picker_reset(self, TRUE);
-
-  p->gamma[CHANNEL_RED] = dt_bauhaus_slider_get(slider) + 1.0f;
-
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-  set_HSL_sliders(g->hue_gamma, g->sat_gamma, p->gamma);
-  darktable.gui->reset = reset;
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-static void gamma_green_callback(GtkWidget *slider, dt_iop_module_t *self)
-{
-  dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
-  dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
-  if(self->dt->gui->reset) return;
-
-  dt_iop_color_picker_reset(self, TRUE);
-
-  p->gamma[CHANNEL_GREEN] = dt_bauhaus_slider_get(slider) + 1.0f;
-
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-  set_HSL_sliders(g->hue_gamma, g->sat_gamma, p->gamma);
-  darktable.gui->reset = reset;
-
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-static void gamma_blue_callback(GtkWidget *slider, dt_iop_module_t *self)
-{
-  dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
-  dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
-  if(self->dt->gui->reset) return;
-
-  dt_iop_color_picker_reset(self, TRUE);
-
-  p->gamma[CHANNEL_BLUE] = dt_bauhaus_slider_get(slider) + 1.0f;
-
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-  set_HSL_sliders(g->hue_gamma, g->sat_gamma, p->gamma);
-  darktable.gui->reset = reset;
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-static void gain_factor_callback(GtkWidget *slider, dt_iop_module_t *self)
-{
-  dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
-  if(self->dt->gui->reset) return;
-
-  dt_iop_color_picker_reset(self, TRUE);
-
-  p->gain[CHANNEL_FACTOR] = dt_bauhaus_slider_get(slider) / 100.0f + 1.0f;
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-static void gain_red_callback(GtkWidget *slider, dt_iop_module_t *self)
-{
-  dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
-  dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
-  if(self->dt->gui->reset) return;
-
-  dt_iop_color_picker_reset(self, TRUE);
-
-  p->gain[CHANNEL_RED] = dt_bauhaus_slider_get(slider) + 1.0f;
-
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-  set_HSL_sliders(g->hue_gain, g->sat_gain, p->gain);
-  darktable.gui->reset = reset;
-
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-static void gain_green_callback(GtkWidget *slider, dt_iop_module_t *self)
-{
-  dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
-  dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
-  if(self->dt->gui->reset) return;
-
-  dt_iop_color_picker_reset(self, TRUE);
-
-  p->gain[CHANNEL_GREEN] = dt_bauhaus_slider_get(slider) + 1.0f;
-
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-  set_HSL_sliders(g->hue_gain, g->sat_gain, p->gain);
-  darktable.gui->reset = reset;
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-static void gain_blue_callback(GtkWidget *slider, dt_iop_module_t *self)
-{
-  dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
-  dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
-  if(self->dt->gui->reset) return;
-
-  dt_iop_color_picker_reset(self, TRUE);
-
-  p->gain[CHANNEL_BLUE] = dt_bauhaus_slider_get(slider) + 1.0f;
-
-  const int reset = darktable.gui->reset;
-  darktable.gui->reset = 1;
-  set_HSL_sliders(g->hue_gain, g->sat_gain, p->gain);
-  darktable.gui->reset = reset;
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-#if 0
+#ifdef SHOW_COLOR_WHEELS
 static gboolean dt_iop_area_draw(GtkWidget *widget, cairo_t *cr, dt_iop_module_t *self)
 {
   float flt_bg = 0.5;
@@ -2269,7 +1436,7 @@ static gboolean dt_iop_area_draw(GtkWidget *widget, cairo_t *cr, dt_iop_module_t
 
       double hue = angle / (2.0 * M_PI);
 
-      float rgb[3];
+      dt_aligned_pixel_t rgb;
       hsl2rgb(rgb, hue, 1.0, 0.5);
 
       *p++ = (((int)floor(rgb[0] * 255 + 0.5) << 16) | ((int)floor(rgb[1] * 255 + 0.5) << 8)
@@ -2282,7 +1449,7 @@ static gboolean dt_iop_area_draw(GtkWidget *widget, cairo_t *cr, dt_iop_module_t
 
   cairo_set_source_surface(cr, source, 0.0, 0.0);
   cairo_paint(cr);
-  free(buf);
+  dt_free(buf);
 
   // draw border
   float line_width = 1;
@@ -2332,22 +1499,84 @@ static gboolean dt_iop_area_draw(GtkWidget *widget, cairo_t *cr, dt_iop_module_t
 }
 #endif
 
-static void draw_hue_slider(GtkWidget *slider)
+static void _configure_slider_blocks(gpointer instance, dt_iop_module_t *self)
 {
-  dt_bauhaus_slider_set_stop(slider, 0.0f, 1.0f, 0.0f, 0.0f);
-  dt_bauhaus_slider_set_stop(slider, 0.166f, 1.0f, 1.0f, 0.0f);
-  dt_bauhaus_slider_set_stop(slider, 0.322f, 0.0f, 1.0f, 0.0f);
-  dt_bauhaus_slider_set_stop(slider, 0.498f, 0.0f, 1.0f, 1.0f);
-  dt_bauhaus_slider_set_stop(slider, 0.664f, 0.0f, 0.0f, 1.0f);
-  dt_bauhaus_slider_set_stop(slider, 0.830f, 1.0f, 0.0f, 1.0f);
-  dt_bauhaus_slider_set_stop(slider, 1.0f, 1.0f, 0.0f, 0.0f);
+  dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
+
+  GtkWidget *new_container = NULL;
+  GtkWidget *old_container = gtk_bin_get_child(GTK_BIN(g->main_box));
+
+  for(int i=0; i<3; i++)
+  {
+    g_object_ref(G_OBJECT(g->blocks[i]));
+    if(old_container) gtk_container_remove(GTK_CONTAINER(old_container), g->blocks[i]);
+  }
+
+  if(old_container) gtk_widget_destroy(old_container);
+
+  const gchar *long_label[]
+     = { N_("shadows: lift / offset"),
+         N_("mid-tones: gamma / power"),
+         N_("highlights: gain / slope") };
+
+  gchar *layout = dt_conf_get_string("plugins/darkroom/colorbalance/layout");
+  new_container = gtk_box_new(GTK_ORIENTATION_VERTICAL, DT_BAUHAUS_SPACE);
+
+  for(int i=0; i<3; i++)
+  {
+    if(i == 0)
+      gtk_label_set_text(GTK_LABEL(g->main_label), _(long_label[0]));
+    else
+    {
+      GtkWidget *label = dt_ui_section_label_new(_(long_label[i]));
+      gtk_container_add(GTK_CONTAINER(new_container), label);
+      if(old_container) gtk_widget_show(label);
+    }
+
+    gtk_container_add(GTK_CONTAINER(new_container), g->blocks[i]);
+  }
+
+  dt_free(layout);
+
+  for(int i=0; i<3; i++) g_object_unref(G_OBJECT(g->blocks[i]));
+
+  gtk_container_add(GTK_CONTAINER(g->main_box), new_container);
+  if(old_container) gtk_widget_show(new_container);
 }
+
+static void _cycle_layout_callback(GtkWidget *label, GdkEventButton *event, dt_iop_module_t *self)
+{
+  _configure_slider_blocks(NULL, self);
+}
+
+#define HSL_CALLBACK(which)                                                             \
+static void which##_callback(GtkWidget *slider, gpointer user_data)                     \
+{                                                                                       \
+  dt_iop_module_t *self = (dt_iop_module_t *)user_data;                                 \
+  dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;       \
+  dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data; \
+                                                                                        \
+  if(darktable.gui->reset) return;                                                      \
+                                                                                        \
+  dt_iop_color_picker_reset(self, TRUE);                                                \
+                                                                                        \
+  float hsl[3] = {dt_bauhaus_slider_get(g->hue_##which) / 360.0f,                       \
+                  dt_bauhaus_slider_get(g->sat_##which) / 100.0f,                       \
+                  0.5f};                                                                \
+                                                                                        \
+  if(slider == g->hue_##which)                                                          \
+    update_saturation_slider_color(g->sat_##which, hsl[0]);                             \
+  set_RGB_sliders(g->which##_r, g->which##_g, g->which##_b, hsl, p->which, p->mode);    \
+  dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);                               \
+}
+
+HSL_CALLBACK(lift)
+HSL_CALLBACK(gamma)
+HSL_CALLBACK(gain)
 
 void gui_init(dt_iop_module_t *self)
 {
-  self->gui_data = malloc(sizeof(dt_iop_colorbalance_gui_data_t));
-  dt_iop_colorbalance_gui_data_t *g = (dt_iop_colorbalance_gui_data_t *)self->gui_data;
-  dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)self->params;
+  dt_iop_colorbalance_gui_data_t *g = IOP_GUI_ALLOC(colorbalance);
 
   g->mode = NULL;
 
@@ -2357,80 +1586,64 @@ void gui_init(dt_iop_module_t *self)
     g->luma_patches_flags[k] = INVALID;
   }
 
-  self->widget = gtk_box_new(GTK_ORIENTATION_VERTICAL, DT_BAUHAUS_SPACE);
-  dt_gui_add_help_link(self->widget, dt_get_help_url(self->op));
+  GtkWidget *mode_box = self->widget = gtk_box_new(GTK_ORIENTATION_VERTICAL, DT_BAUHAUS_SPACE);
 
   // mode choice
-  g->mode = dt_bauhaus_combobox_new(self);
-  dt_bauhaus_widget_set_label(g->mode, NULL, _("mode"));
-  dt_bauhaus_combobox_add(g->mode, _("lift, gamma, gain (ProPhotoRGB)"));
-  dt_bauhaus_combobox_add(g->mode, _("slope, offset, power (ProPhotoRGB)"));
-  dt_bauhaus_combobox_add(g->mode, _("lift, gamma, gain (sRGB)"));
-  gtk_box_pack_start(GTK_BOX(self->widget), GTK_WIDGET(g->mode), TRUE, TRUE, 0);
+  g->mode = dt_bauhaus_combobox_from_params(self, N_("mode"));
   gtk_widget_set_tooltip_text(g->mode, _("color-grading mapping method"));
-  g_signal_connect(G_OBJECT(g->mode), "value-changed", G_CALLBACK(mode_callback), self);
 
   // control choice
-  g->controls = dt_bauhaus_combobox_new(self);
-  dt_bauhaus_widget_set_label(g->controls, NULL, _("color control sliders"));
+  g->controls = dt_bauhaus_combobox_new(darktable.bauhaus, DT_GUI_MODULE(self));
+  dt_bauhaus_widget_set_label(g->controls, N_("color control sliders"));
   dt_bauhaus_combobox_add(g->controls, _("HSL"));
   dt_bauhaus_combobox_add(g->controls, _("RGBL"));
   dt_bauhaus_combobox_add(g->controls, _("both"));
-  dt_bauhaus_combobox_set_default(g->controls, HSL);
   gtk_box_pack_start(GTK_BOX(self->widget), GTK_WIDGET(g->controls), TRUE, TRUE, 0);
   gtk_widget_set_tooltip_text(g->controls, _("color-grading mapping method"));
   g_signal_connect(G_OBJECT(g->controls), "value-changed", G_CALLBACK(controls_callback), self);
 
-  // master
-  g->master_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, DT_BAUHAUS_SPACE);
-  gtk_box_pack_start(GTK_BOX(self->widget), GTK_WIDGET(g->master_box), TRUE, TRUE, 0);
+  const char *mode = dt_conf_get_string_const("plugins/darkroom/colorbalance/controls");
+  dt_bauhaus_combobox_set(g->controls, !g_strcmp0(mode, "RGBL") ? RGBL :
+                                       !g_strcmp0(mode, "BOTH") ? BOTH : HSL);
+
+  g->master_box = self->widget = gtk_box_new(GTK_ORIENTATION_VERTICAL, DT_BAUHAUS_SPACE);
 
   gtk_box_pack_start(GTK_BOX(g->master_box), dt_ui_section_label_new(_("master")), FALSE, FALSE, 0);
 
-  g->saturation = dt_bauhaus_slider_new_with_range(self, 50.0, 150.0, 0.5, p->saturation * 100.0, 2);
-  dt_bauhaus_slider_enable_soft_boundaries(g->saturation, 0.0f, 200.0f);
-  dt_bauhaus_slider_set_format(g->saturation, "%.2f %%");
-  dt_bauhaus_widget_set_label(g->saturation, NULL, _("input saturation"));
-  gtk_box_pack_start(GTK_BOX(g->master_box), g->saturation, TRUE, TRUE, 0);
+  g->saturation = dt_bauhaus_slider_from_params(self, "saturation");
+  dt_bauhaus_slider_set_soft_range(g->saturation, 0.5f, 1.5f);
+  dt_bauhaus_slider_set_digits(g->saturation, 4);
+  dt_bauhaus_slider_set_format(g->saturation, "%");
   gtk_widget_set_tooltip_text(g->saturation, _("saturation correction before the color balance"));
-  g_signal_connect(G_OBJECT(g->saturation), "value-changed", G_CALLBACK(saturation_callback), self);
 
-  g->saturation_out = dt_bauhaus_slider_new_with_range(self, 50.0, 150.0, 0.5, p->saturation_out * 100.0, 2);
-  dt_bauhaus_slider_set_format(g->saturation_out, "%.2f %%");
-  dt_bauhaus_slider_enable_soft_boundaries(g->saturation_out, 0.0, 200.0f);
-  dt_bauhaus_widget_set_label(g->saturation_out, NULL, _("output saturation"));
-  gtk_box_pack_start(GTK_BOX(g->master_box), g->saturation_out, TRUE, TRUE, 0);
+  g->saturation_out = dt_bauhaus_slider_from_params(self, "saturation_out");
+  dt_bauhaus_slider_set_soft_range(g->saturation_out, 0.5f, 1.5f);
+  dt_bauhaus_slider_set_digits(g->saturation_out, 4);
+  dt_bauhaus_slider_set_format(g->saturation_out, "%");
   gtk_widget_set_tooltip_text(g->saturation_out, _("saturation correction after the color balance"));
-  g_signal_connect(G_OBJECT(g->saturation_out), "value-changed", G_CALLBACK(saturation_out_callback), self);
 
-  g->grey = dt_bauhaus_slider_new_with_range(self, 0.1, 100., 0.5, p->grey, 2);
-  dt_bauhaus_widget_set_label(g->grey, NULL, _("contrast fulcrum"));
-  gtk_box_pack_start(GTK_BOX(g->master_box), g->grey, TRUE, TRUE, 0);
-  dt_bauhaus_slider_set_format(g->grey, "%.2f %%");
+  g->grey = dt_color_picker_new(self, DT_COLOR_PICKER_AREA,
+            dt_bauhaus_slider_from_params(self, "grey"));
+  dt_bauhaus_slider_set_format(g->grey, "%");
   gtk_widget_set_tooltip_text(g->grey, _("adjust to match a neutral tone"));
-  g_signal_connect(G_OBJECT(g->grey), "value-changed", G_CALLBACK(grey_callback), self);
-  dt_bauhaus_widget_set_quad_paint(g->grey, dtgtk_cairo_paint_colorpicker, CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
-  dt_bauhaus_widget_set_quad_toggle(g->grey, TRUE);
-  g_signal_connect(G_OBJECT(g->grey), "quad-pressed", G_CALLBACK(dt_iop_color_picker_callback), &g->color_picker);
 
-  g->contrast = dt_bauhaus_slider_new_with_range(self, -50, 50, 0.5, (p->contrast - 1.0f)*100.0f, 2);
-  dt_bauhaus_slider_enable_soft_boundaries(g->contrast, -99, 99);
-  dt_bauhaus_slider_set_format(g->contrast, "%+.2f %%");
-  dt_bauhaus_widget_set_label(g->contrast, NULL, _("contrast"));
-  gtk_box_pack_start(GTK_BOX(g->master_box), g->contrast, TRUE, TRUE, 0);
+  g->contrast = dt_bauhaus_slider_from_params(self, N_("contrast"));
+  dt_bauhaus_slider_set_soft_range(g->contrast, 0.5f, 1.5f);
+  dt_bauhaus_slider_set_digits(g->contrast, 4);
+  dt_bauhaus_slider_set_factor(g->contrast, -100.0f);
+  dt_bauhaus_slider_set_offset(g->contrast, 100.0f);
+  dt_bauhaus_slider_set_format(g->contrast, "%");
   gtk_widget_set_tooltip_text(g->contrast, _("contrast"));
-  g_signal_connect(G_OBJECT(g->contrast), "value-changed", G_CALLBACK(contrast_callback), self);
 
-
+#ifdef SHOW_COLOR_WHEELS
   GtkWidget *hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, DT_BAUHAUS_SPACE);
   gtk_box_pack_start(GTK_BOX(self->widget), hbox, FALSE, FALSE, 0);
 
-#if 0//def SHOW_COLOR_WHEELS
   GtkWidget *area = dtgtk_drawing_area_new_with_aspect_ratio(1.0);
   gtk_box_pack_start(GTK_BOX(hbox), area, TRUE, TRUE, 0);
 
   //   gtk_widget_add_events(g->area,
-  //                         GDK_POINTER_MOTION_MASK | GDK_POINTER_MOTION_HINT_MASK |
+  //                         GDK_POINTER_MOTION_MASK |
   //                         GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK | GDK_LEAVE_NOTIFY_MASK);
   g_signal_connect(G_OBJECT(area), "draw", G_CALLBACK(dt_iop_area_draw), self);
   //   g_signal_connect (G_OBJECT (area), "button-press-event",
@@ -2444,7 +1657,7 @@ void gui_init(dt_iop_module_t *self)
   gtk_box_pack_start(GTK_BOX(hbox), area, TRUE, TRUE, 0);
 
   //   gtk_widget_add_events(g->area,
-  //                         GDK_POINTER_MOTION_MASK | GDK_POINTER_MOTION_HINT_MASK |
+  //                         GDK_POINTER_MOTION_MASK |
   //                         GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK | GDK_LEAVE_NOTIFY_MASK);
   g_signal_connect(G_OBJECT(area), "draw", G_CALLBACK(dt_iop_area_draw), self);
   //   g_signal_connect (G_OBJECT (area), "button-press-event",
@@ -2458,7 +1671,7 @@ void gui_init(dt_iop_module_t *self)
   gtk_box_pack_start(GTK_BOX(hbox), area, TRUE, TRUE, 0);
 
   //   gtk_widget_add_events(g->area,
-  //                         GDK_POINTER_MOTION_MASK | GDK_POINTER_MOTION_HINT_MASK |
+  //                         GDK_POINTER_MOTION_MASK |
   //                         GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK | GDK_LEAVE_NOTIFY_MASK);
   g_signal_connect(G_OBJECT(area), "draw", G_CALLBACK(dt_iop_area_draw), self);
 //   g_signal_connect (G_OBJECT (area), "button-press-event",
@@ -2469,246 +1682,146 @@ void gui_init(dt_iop_module_t *self)
 //                     G_CALLBACK (dt_iop_colorbalance_leave_notify), self);
 #endif
 
-#define ADD_FACTOR(which)                                                                                         \
-  g->which##_factor = dt_bauhaus_slider_new_with_range_and_feedback(self, -50.0, 50.0, 0.5,                      \
-                                                                    (p->which[CHANNEL_FACTOR] - 1.0f) * 100.0f, 2, 0);       \
-  dt_bauhaus_slider_enable_soft_boundaries(g->which##_factor, -100.0, 100.0);                                         \
-  dt_bauhaus_slider_set_format(g->which##_factor, "%.2f %%");                                                     \
-  dt_bauhaus_slider_set_stop(g->which##_factor, 0.0, 0.0, 0.0, 0.0);                                              \
-  dt_bauhaus_slider_set_stop(g->which##_factor, 1.0, 1.0, 1.0, 1.0);                                              \
-  gtk_widget_set_tooltip_text(g->which##_factor, _("factor of " #which));                                         \
-  dt_bauhaus_widget_set_label(g->which##_factor, _(#which), _("factor"));                                         \
-  g_signal_connect(G_OBJECT(g->which##_factor), "value-changed", G_CALLBACK(which##_factor_callback), self);      \
-  gtk_box_pack_start(GTK_BOX(self->widget), g->which##_factor, TRUE, TRUE, 0);                                    \
-  dt_bauhaus_widget_set_quad_paint(g->which##_factor, dtgtk_cairo_paint_colorpicker,                              \
-                                   CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);                                 \
-  dt_bauhaus_widget_set_quad_toggle(g->which##_factor, TRUE);                                                     \
-  g_signal_connect(G_OBJECT(g->which##_factor), "quad-pressed", G_CALLBACK(dt_iop_color_picker_callback), &g->color_picker);
+  g->main_label = dt_ui_section_label_new(""); // is set in _configure_slider_blocks
+  gtk_widget_set_tooltip_text(g->main_label, _("click to cycle layout"));
+  GtkWidget *main_label_box = gtk_event_box_new();
+  gtk_container_add(GTK_CONTAINER(main_label_box), g->main_label);
+  g_signal_connect(G_OBJECT(main_label_box), "button-release-event", G_CALLBACK(_cycle_layout_callback), self);
 
-#define ADD_CHANNEL(which, c, n, N) \
-  g->which##_##c = dt_bauhaus_slider_new_with_range_and_feedback(self, -0.5, 0.5, 0.0005, p->which[CHANNEL_##N] - 1.0f, 5, 0);\
-  dt_bauhaus_slider_enable_soft_boundaries(g->which##_##c, -1.0, 1.0); \
-  gtk_widget_set_tooltip_text(g->which##_##c, _("factor of " #n " for " #which));\
-  dt_bauhaus_widget_set_label(g->which##_##c, _(#which), _(#n));\
-  g_signal_connect(G_OBJECT(g->which##_##c), "value-changed", G_CALLBACK(which##_##n##_callback), self);\
-  gtk_box_pack_start(GTK_BOX(self->widget), g->which##_##c, TRUE, TRUE, 0);
+  g->main_box = gtk_event_box_new(); // is filled in _configure_slider_blocks
 
-  /* lift */
-  gtk_box_pack_start(GTK_BOX(self->widget), dt_ui_section_label_new(_("shadows : lift / offset")), FALSE, FALSE, 0);
+  char field_name[10];
 
-  static const char *lift_messages[] = { N_("factor of lift"), N_("lift") };
-  (void)lift_messages;
-  ADD_FACTOR(lift)
+#define ADD_CHANNEL(which, section, c, n, N, text, span)                    \
+  sprintf(field_name, "%s[%d]", #which, CHANNEL_##N);                       \
+  g->which##_##c = dt_bauhaus_slider_from_params(self, field_name);         \
+  dt_bauhaus_slider_set_soft_range(g->which##_##c, -span+1.0, span+1.0);    \
+  dt_bauhaus_slider_set_digits(g->which##_##c, 5);                          \
+  dt_bauhaus_slider_set_offset(g->which##_##c, -1.0);                       \
+  dt_bauhaus_slider_set_feedback(g->which##_##c, 0);                        \
+  gtk_widget_set_tooltip_text(g->which##_##c, _(text[CHANNEL_##N]));        \
+  dt_bauhaus_widget_set_label(g->which##_##c, #n);                 \
 
-  g->hue_lift = dt_bauhaus_slider_new_with_range_and_feedback(self, 0.0f, 360.0f, 0.5f, 0.0f, 2, 0);
-  dt_bauhaus_widget_set_label(g->hue_lift, NULL, _("hue"));
-  dt_bauhaus_slider_set_format(g->hue_lift, "%.2f °");
-  draw_hue_slider(g->hue_lift);
-  gtk_widget_set_tooltip_text(g->hue_lift, _("select the hue"));
-  gtk_box_pack_start(GTK_BOX(self->widget), g->hue_lift, TRUE, TRUE, 0);
-  g_signal_connect(G_OBJECT(g->hue_lift), "value-changed", G_CALLBACK(hue_lift_callback), self);
-  dt_bauhaus_widget_set_quad_paint(g->hue_lift, dtgtk_cairo_paint_colorpicker, CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
-  dt_bauhaus_widget_set_quad_toggle(g->hue_lift, TRUE);
-  g_signal_connect(G_OBJECT(g->hue_lift), "quad-pressed", G_CALLBACK(dt_iop_color_picker_callback), &g->color_picker);
+#define ADD_BLOCK(blk, which, section, text, span, satspan)                 \
+  g->blocks[blk] = self->widget = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0); \
+                                                                            \
+  sprintf(field_name, "%s[%d]", #which, CHANNEL_FACTOR);                    \
+  g->which##_factor = dt_color_picker_new(self, DT_COLOR_PICKER_AREA,       \
+                      dt_bauhaus_slider_from_params(self, field_name));     \
+  dt_bauhaus_slider_set_soft_range(g->which##_factor, -span+1.0, span+1.0); \
+  dt_bauhaus_slider_set_digits(g->which##_factor, 4);                       \
+  dt_bauhaus_slider_set_factor(g->which##_factor, 100.0);                   \
+  dt_bauhaus_slider_set_offset(g->which##_factor, - 100.0);                 \
+  dt_bauhaus_slider_set_format(g->which##_factor,"%");                      \
+  dt_bauhaus_slider_set_feedback(g->which##_factor, 0);                     \
+  dt_bauhaus_slider_set_stop(g->which##_factor, 0.0, 0.0, 0.0, 0.0);        \
+  dt_bauhaus_slider_set_stop(g->which##_factor, 1.0, 1.0, 1.0, 1.0);        \
+  gtk_widget_set_tooltip_text(g->which##_factor, _(text[CHANNEL_FACTOR]));  \
+  dt_bauhaus_widget_set_label(g->which##_factor, N_("factor"));    \
+                                                                            \
+  g->hue_##which = dt_color_picker_new(self, DT_COLOR_PICKER_AREA,          \
+                   dt_bauhaus_slider_new_with_range_and_feedback(darktable.bauhaus, DT_GUI_MODULE(self),      \
+                   0.0f, 360.0f, 0, 0.0f, 2, 0));                           \
+  dt_bauhaus_widget_set_label(g->hue_##which, N_("hue"));          \
+  dt_bauhaus_slider_set_format(g->hue_##which, "\302\260");                        \
+  dt_bauhaus_slider_set_stop(g->hue_##which, 0.0f,   1.0f, 0.0f, 0.0f);     \
+  dt_bauhaus_slider_set_stop(g->hue_##which, 0.166f, 1.0f, 1.0f, 0.0f);     \
+  dt_bauhaus_slider_set_stop(g->hue_##which, 0.322f, 0.0f, 1.0f, 0.0f);     \
+  dt_bauhaus_slider_set_stop(g->hue_##which, 0.498f, 0.0f, 1.0f, 1.0f);     \
+  dt_bauhaus_slider_set_stop(g->hue_##which, 0.664f, 0.0f, 0.0f, 1.0f);     \
+  dt_bauhaus_slider_set_stop(g->hue_##which, 0.830f, 1.0f, 0.0f, 1.0f);     \
+  dt_bauhaus_slider_set_stop(g->hue_##which, 1.0f,   1.0f, 0.0f, 0.0f);     \
+  gtk_widget_set_tooltip_text(g->hue_##which, _("select the hue"));         \
+  g_signal_connect(G_OBJECT(g->hue_##which), "value-changed",               \
+                   G_CALLBACK(which##_callback), self);                     \
+  gtk_box_pack_start(GTK_BOX(self->widget), g->hue_##which, TRUE, TRUE, 0); \
+                                                                            \
+  g->sat_##which = dt_bauhaus_slider_new_with_range_and_feedback(darktable.bauhaus, DT_GUI_MODULE(self),      \
+                   0.0f, 100.0f, 0, 0.0f, 2, 0);                            \
+  dt_bauhaus_slider_set_soft_max(g->sat_##which, satspan);                  \
+  dt_bauhaus_widget_set_label(g->sat_##which, N_("saturation"));   \
+  dt_bauhaus_slider_set_format(g->sat_##which, "%");                        \
+  dt_bauhaus_slider_set_stop(g->sat_##which, 0.0f, 0.2f, 0.2f, 0.2f);       \
+  dt_bauhaus_slider_set_stop(g->sat_##which, 1.0f, 1.0f, 1.0f, 1.0f);       \
+  gtk_widget_set_tooltip_text(g->sat_##which, _("select the saturation"));  \
+  g_signal_connect(G_OBJECT(g->sat_##which), "value-changed",               \
+                   G_CALLBACK(which##_callback), self);                     \
+  gtk_box_pack_start(GTK_BOX(self->widget), g->sat_##which, TRUE, TRUE, 0); \
+                                                                            \
+  ADD_CHANNEL(which, section, r, red, RED, text, span)                      \
+  dt_bauhaus_slider_set_stop(g->which##_r, 0.0, 0.0, 1.0, 1.0);             \
+  dt_bauhaus_slider_set_stop(g->which##_r, 0.5, 1.0, 1.0, 1.0);             \
+  dt_bauhaus_slider_set_stop(g->which##_r, 1.0, 1.0, 0.0, 0.0);             \
+  ADD_CHANNEL(which, section, g, green, GREEN, text, span)                  \
+  dt_bauhaus_slider_set_stop(g->which##_g, 0.0, 1.0, 0.0, 1.0);             \
+  dt_bauhaus_slider_set_stop(g->which##_g, 0.5, 1.0, 1.0, 1.0);             \
+  dt_bauhaus_slider_set_stop(g->which##_g, 1.0, 0.0, 1.0, 0.0);             \
+  ADD_CHANNEL(which, section, b, blue, BLUE, text, span)                    \
+  dt_bauhaus_slider_set_stop(g->which##_b, 0.0, 1.0, 1.0, 0.0);             \
+  dt_bauhaus_slider_set_stop(g->which##_b, 0.5, 1.0, 1.0, 1.0);             \
+  dt_bauhaus_slider_set_stop(g->which##_b, 1.0, 0.0, 0.0, 1.0);             \
 
-  g->sat_lift = dt_bauhaus_slider_new_with_range_and_feedback(self, 0.0f, 25.0f, 0.5f, 0.0f, 2, 0);
-  dt_bauhaus_slider_set_format(g->sat_lift, "%.2f %%");
-  dt_bauhaus_slider_enable_soft_boundaries(g->sat_lift, 0.0f, 100.0f);
-  dt_bauhaus_widget_set_label(g->sat_lift, NULL, _("saturation"));
-  dt_bauhaus_slider_set_stop(g->sat_lift, 0.0f, 0.2f, 0.2f, 0.2f);
-  dt_bauhaus_slider_set_stop(g->sat_lift, 1.0f, 1.0f, 1.0f, 1.0f);
-  gtk_widget_set_tooltip_text(g->sat_lift, _("select the saturation"));
-  gtk_box_pack_start(GTK_BOX(self->widget), g->sat_lift, TRUE, TRUE, 0);
-  g_signal_connect(G_OBJECT(g->sat_lift), "value-changed", G_CALLBACK(sat_lift_callback), self);
+  static const char *lift_messages[]
+    = { N_("factor of lift/offset"),
+        N_("factor of red for lift/offset"),
+        N_("factor of green for lift/offset"),
+        N_("factor of blue for lift/offset") };
 
+  static const char *gamma_messages[]
+    = { N_("factor of gamma/power"),
+        N_("factor of red for gamma/power"),
+        N_("factor of green for gamma/power"),
+        N_("factor of blue for gamma/power") };
 
-  static const char *lift_red_messages[] = { N_("factor of red for lift"), N_("red") };
-  (void)lift_red_messages;
-  ADD_CHANNEL(lift, r, red, RED)
-  dt_bauhaus_slider_set_stop(g->lift_r, 0.0, 0.0, 1.0, 1.0);
-  dt_bauhaus_slider_set_stop(g->lift_r, 0.5, 1.0, 1.0, 1.0);
-  dt_bauhaus_slider_set_stop(g->lift_r, 1.0, 1.0, 0.0, 0.0);
+  static const char *gain_messages[]
+    = { N_("factor of gain/slope"),
+        N_("factor of red for gain/slope"),
+        N_("factor of green for gain/slope"),
+        N_("factor of blue for gain/slope") };
 
-  static const char *lift_green_messages[] = { N_("factor of green for lift"), N_("green") };
-  (void)lift_green_messages;
-  ADD_CHANNEL(lift, g, green, GREEN)
-  dt_bauhaus_slider_set_stop(g->lift_g, 0.0, 1.0, 0.0, 1.0);
-  dt_bauhaus_slider_set_stop(g->lift_g, 0.5, 1.0, 1.0, 1.0);
-  dt_bauhaus_slider_set_stop(g->lift_g, 1.0, 0.0, 1.0, 0.0);
+  ADD_BLOCK(0, lift,  N_("shadows"), lift_messages, 0.05f,  5.0f)
+  ADD_BLOCK(1, gamma, N_("mid-tones"), gamma_messages, 0.5f, 20.0f)
+  ADD_BLOCK(2, gain,  N_("highlights"), gain_messages,  0.5f, 25.0f)
+  _configure_slider_blocks(NULL, self);
 
-  static const char *lift_blue_messages[] = { N_("factor of blue for lift"), N_("blue") };
-  (void)lift_blue_messages;
-  ADD_CHANNEL(lift, b, blue, BLUE)
-  dt_bauhaus_slider_set_stop(g->lift_b, 0.0, 1.0, 1.0, 0.0);
-  dt_bauhaus_slider_set_stop(g->lift_b, 0.5, 1.0, 1.0, 1.0);
-  dt_bauhaus_slider_set_stop(g->lift_b, 1.0, 0.0, 0.0, 1.0);
+  g->optimizer_box = self->widget = gtk_box_new(GTK_ORIENTATION_VERTICAL, DT_BAUHAUS_SPACE);
 
-  /* gamma */
-  gtk_box_pack_start(GTK_BOX(self->widget), dt_ui_section_label_new(_("mid-tones : gamma / power")), FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(self->widget), dt_ui_section_label_new(_("auto optimizers")), FALSE, FALSE, 0);
 
-  static const char *gamma_messages[] = { N_("factor of gamma"), N_("gamma") };
-  (void)gamma_messages;
-  ADD_FACTOR(gamma)
-
-  g->hue_gamma = dt_bauhaus_slider_new_with_range_and_feedback(self, 0.0f, 360.0f, 0.5f, 0.0f, 2, 0);
-  dt_bauhaus_widget_set_label(g->hue_gamma, NULL, _("hue"));
-  dt_bauhaus_slider_set_format(g->hue_gamma, "%.2f °");
-  draw_hue_slider(g->hue_gamma);
-  gtk_widget_set_tooltip_text(g->hue_gamma, _("select the hue"));
-  gtk_box_pack_start(GTK_BOX(self->widget), g->hue_gamma, TRUE, TRUE, 0);
-  g_signal_connect(G_OBJECT(g->hue_gamma), "value-changed", G_CALLBACK(hue_gamma_callback), self);
-  dt_bauhaus_widget_set_quad_paint(g->hue_gamma, dtgtk_cairo_paint_colorpicker, CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
-  dt_bauhaus_widget_set_quad_toggle(g->hue_gamma, TRUE);
-  g_signal_connect(G_OBJECT(g->hue_gamma), "quad-pressed", G_CALLBACK(dt_iop_color_picker_callback), &g->color_picker);
-
-  g->sat_gamma = dt_bauhaus_slider_new_with_range_and_feedback(self, 0.0f, 25.0f, 0.5f, 0.0f, 2, 0);
-  dt_bauhaus_slider_set_format(g->sat_gamma, "%.2f %%");
-  dt_bauhaus_slider_enable_soft_boundaries(g->sat_gamma, 0.0f, 100.0f);
-  dt_bauhaus_widget_set_label(g->sat_gamma, NULL, _("saturation"));
-  dt_bauhaus_slider_set_stop(g->sat_gamma, 0.0f, 0.2f, 0.2f, 0.2f);
-  dt_bauhaus_slider_set_stop(g->sat_gamma, 1.0f, 1.0f, 1.0f, 1.0f);
-  gtk_widget_set_tooltip_text(g->sat_gamma, _("select the saturation"));
-  gtk_box_pack_start(GTK_BOX(self->widget), g->sat_gamma, TRUE, TRUE, 0);
-  g_signal_connect(G_OBJECT(g->sat_gamma), "value-changed", G_CALLBACK(sat_gamma_callback), self);
-
-  static const char *gamma_red_messages[] = { N_("factor of red for gamma") };
-  (void)gamma_red_messages;
-  ADD_CHANNEL(gamma, r, red, RED)
-  dt_bauhaus_slider_set_stop(g->gamma_r, 0.0, 0.0, 1.0, 1.0);
-  dt_bauhaus_slider_set_stop(g->gamma_r, 0.5, 1.0, 1.0, 1.0);
-  dt_bauhaus_slider_set_stop(g->gamma_r, 1.0, 1.0, 0.0, 0.0);
-
-  static const char *gamma_green_messages[] = { N_("factor of green for gamma") };
-  (void)gamma_green_messages;
-  ADD_CHANNEL(gamma, g, green, GREEN)
-  dt_bauhaus_slider_set_stop(g->gamma_g, 0.0, 1.0, 0.0, 1.0);
-  dt_bauhaus_slider_set_stop(g->gamma_g, 0.5, 1.0, 1.0, 1.0);
-  dt_bauhaus_slider_set_stop(g->gamma_g, 1.0, 0.0, 1.0, 0.0);
-
-  static const char *gamma_blue_messages[] = { N_("factor of blue for gamma") };
-  (void)gamma_blue_messages;
-  ADD_CHANNEL(gamma, b, blue, BLUE)
-  dt_bauhaus_slider_set_stop(g->gamma_b, 0.0, 1.0, 1.0, 0.0);
-  dt_bauhaus_slider_set_stop(g->gamma_b, 0.5, 1.0, 1.0, 1.0);
-  dt_bauhaus_slider_set_stop(g->gamma_b, 1.0, 0.0, 0.0, 1.0);
-
-  /* gain */
-  gtk_box_pack_start(GTK_BOX(self->widget), dt_ui_section_label_new(_("highlights : gain / slope")), FALSE, FALSE, 0);
-
-  static const char *gain_messages[] = { N_("factor of gain"), N_("gain") };
-  (void)gain_messages;
-  ADD_FACTOR(gain)
-
-  g->hue_gain = dt_bauhaus_slider_new_with_range_and_feedback(self, 0.0f, 360.0f, 0.05f, 0.0f, 2, 0);
-  dt_bauhaus_widget_set_label(g->hue_gain, NULL, _("hue"));
-  dt_bauhaus_slider_set_format(g->hue_gain, "%.2f °");
-  draw_hue_slider(g->hue_gain);
-  gtk_widget_set_tooltip_text(g->hue_gain, _("select the hue"));
-  gtk_box_pack_start(GTK_BOX(self->widget), g->hue_gain, TRUE, TRUE, 0);
-  g_signal_connect(G_OBJECT(g->hue_gain), "value-changed", G_CALLBACK(hue_gain_callback), self);
-  dt_bauhaus_widget_set_quad_paint(g->hue_gain, dtgtk_cairo_paint_colorpicker, CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
-  dt_bauhaus_widget_set_quad_toggle(g->hue_gain, TRUE);
-  g_signal_connect(G_OBJECT(g->hue_gain), "quad-pressed", G_CALLBACK(dt_iop_color_picker_callback), &g->color_picker);
-
-  g->sat_gain = dt_bauhaus_slider_new_with_range_and_feedback(self, 0.0f, 25.0f, 0.5f, 0.0f, 2, 0);
-  dt_bauhaus_slider_set_format(g->sat_gain, "%.2f %%");
-  dt_bauhaus_slider_enable_soft_boundaries(g->sat_gain, 0.0f, 100.0f);
-  dt_bauhaus_widget_set_label(g->sat_gain, NULL, _("saturation"));
-  dt_bauhaus_slider_set_stop(g->sat_gain, 0.0f, 0.2f, 0.2f, 0.2f);
-  dt_bauhaus_slider_set_stop(g->sat_gain, 1.0f, 1.0f, 1.0f, 1.0f);
-  gtk_widget_set_tooltip_text(g->sat_gain, _("select the saturation"));
-  gtk_box_pack_start(GTK_BOX(self->widget), g->sat_gain, TRUE, TRUE, 0);
-  g_signal_connect(G_OBJECT(g->sat_gain), "value-changed", G_CALLBACK(sat_gain_callback), self);
-
-  static const char *gain_red_messages[] = { N_("factor of red for gain") };
-  (void)gain_red_messages;
-  ADD_CHANNEL(gain, r, red, RED)
-  dt_bauhaus_slider_set_stop(g->gain_r, 0.0, 0.0, 1.0, 1.0);
-  dt_bauhaus_slider_set_stop(g->gain_r, 0.5, 1.0, 1.0, 1.0);
-  dt_bauhaus_slider_set_stop(g->gain_r, 1.0, 1.0, 0.0, 0.0);
-
-  static const char *gain_green_messages[] = { N_("factor of green for gain") };
-  (void)gain_green_messages;
-  ADD_CHANNEL(gain, g, green, GREEN)
-  dt_bauhaus_slider_set_stop(g->gain_g, 0.0, 1.0, 0.0, 1.0);
-  dt_bauhaus_slider_set_stop(g->gain_g, 0.5, 1.0, 1.0, 1.0);
-  dt_bauhaus_slider_set_stop(g->gain_g, 1.0, 0.0, 1.0, 0.0);
-
-  static const char *gain_blue_messages[] = { N_("factor of blue for gain") };
-  (void)gain_blue_messages;
-  ADD_CHANNEL(gain, b, blue, BLUE)
-  dt_bauhaus_slider_set_stop(g->gain_b, 0.0, 1.0, 1.0, 0.0);
-  dt_bauhaus_slider_set_stop(g->gain_b, 0.5, 1.0, 1.0, 1.0);
-  dt_bauhaus_slider_set_stop(g->gain_b, 1.0, 0.0, 0.0, 1.0);
-
-  g->optim_label =  dt_ui_section_label_new(_("auto optimizers"));
-  gtk_box_pack_start(GTK_BOX(self->widget), g->optim_label, FALSE, FALSE, 0);
-
-  GtkBox *box = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0));
-  gtk_box_pack_start(GTK_BOX(self->widget), GTK_WIDGET(box), TRUE, TRUE, 0);
-
-  g->auto_luma = dt_bauhaus_combobox_new(self);
-  dt_bauhaus_widget_set_label(g->auto_luma, NULL, _("optimize luma"));
-  dt_bauhaus_widget_set_quad_paint(g->auto_luma, dtgtk_cairo_paint_colorpicker,
-                                   CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
-  dt_bauhaus_widget_set_quad_toggle(g->auto_luma, TRUE);
-  g_signal_connect(G_OBJECT(g->auto_luma), "quad-pressed", G_CALLBACK(dt_iop_color_picker_callback), &g->color_picker);
+  g->auto_luma = dt_color_picker_new(self, DT_COLOR_PICKER_AREA,
+                 dt_bauhaus_combobox_new(darktable.bauhaus, DT_GUI_MODULE(self)));
+  dt_bauhaus_widget_set_label(g->auto_luma, N_("optimize luma"));
   gtk_widget_set_tooltip_text(g->auto_luma, _("fit the whole histogram and center the average luma"));
-  gtk_box_pack_start(GTK_BOX(self->widget), g->auto_luma, TRUE, TRUE, 0);
+  gtk_box_pack_start(GTK_BOX(self->widget), g->auto_luma, FALSE, FALSE, 0);
 
-  g->auto_color = dt_bauhaus_combobox_new(self);
-  dt_bauhaus_widget_set_label(g->auto_color, NULL, _("neutralize colors"));
-  dt_bauhaus_widget_set_quad_paint(g->auto_color, dtgtk_cairo_paint_colorpicker,
-                                   CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
-  dt_bauhaus_widget_set_quad_toggle(g->auto_color, TRUE);
-  g_signal_connect(G_OBJECT(g->auto_color), "quad-pressed", G_CALLBACK(dt_iop_color_picker_callback), &g->color_picker);
+  g->auto_color = dt_color_picker_new(self, DT_COLOR_PICKER_AREA,
+                  dt_bauhaus_combobox_new(darktable.bauhaus, DT_GUI_MODULE(self)));
+  dt_bauhaus_widget_set_label(g->auto_color, N_("neutralize colors"));
   gtk_widget_set_tooltip_text(g->auto_color, _("optimize the RGB curves to remove color casts"));
-  gtk_box_pack_start(GTK_BOX(self->widget), g->auto_color, TRUE, TRUE, 0);
+  gtk_box_pack_start(GTK_BOX(self->widget), g->auto_color, FALSE, FALSE, 0);
 
-  // default control is HSL
-  gtk_widget_set_visible(g->lift_r, FALSE);
-  gtk_widget_set_visible(g->lift_g, FALSE);
-  gtk_widget_set_visible(g->lift_b, FALSE);
-  gtk_widget_set_visible(g->gamma_r, FALSE);
-  gtk_widget_set_visible(g->gamma_g, FALSE);
-  gtk_widget_set_visible(g->gamma_b, FALSE);
-  gtk_widget_set_visible(g->gain_r, FALSE);
-  gtk_widget_set_visible(g->gain_g, FALSE);
-  gtk_widget_set_visible(g->gain_b, FALSE);
+  // start building top level widget
+  self->widget = gtk_box_new(GTK_ORIENTATION_VERTICAL, DT_BAUHAUS_SPACE);
 
-  gtk_widget_set_visible(g->hue_lift, TRUE);
-  gtk_widget_set_visible(g->sat_lift, TRUE);
-  gtk_widget_set_visible(g->hue_gamma, TRUE);
-  gtk_widget_set_visible(g->sat_gamma, TRUE);
-  gtk_widget_set_visible(g->hue_gain, TRUE);
-  gtk_widget_set_visible(g->sat_gain, TRUE);
+  gtk_box_pack_start(GTK_BOX(self->widget), GTK_WIDGET(mode_box), TRUE, TRUE, 0);
+  gtk_box_pack_start(GTK_BOX(self->widget), GTK_WIDGET(g->master_box), TRUE, TRUE, 0);
+  gtk_box_pack_start(GTK_BOX(self->widget), GTK_WIDGET(main_label_box), TRUE, TRUE, 0);
+  gtk_box_pack_start(GTK_BOX(self->widget), GTK_WIDGET(g->main_box), TRUE, TRUE, 0);
+  gtk_box_pack_start(GTK_BOX(self->widget), GTK_WIDGET(g->optimizer_box), TRUE, TRUE, 0);
 
-#undef ADD_FACTOR
-#undef ADD_CHANNEL
-
-  dt_iop_init_picker(&g->color_picker,
-              self,
-              DT_COLOR_PICKER_AREA,
-              _iop_color_picker_get_set,
-              _iop_color_picker_apply,
-              _iop_color_picker_update);
-
+  DT_DEBUG_CONTROL_SIGNAL_CONNECT(darktable.signals, DT_SIGNAL_PREFERENCES_CHANGE,
+                                  G_CALLBACK(_configure_slider_blocks), (gpointer)self);
 }
 
-void gui_cleanup(dt_iop_module_t *self)
+void gui_cleanup(struct dt_iop_module_t *self)
 {
-  // nothing else necessary, gtk will clean up the slider.
-  free(self->gui_data);
-  self->gui_data = NULL;
+  DT_DEBUG_CONTROL_SIGNAL_DISCONNECT(darktable.signals, G_CALLBACK(_configure_slider_blocks), self);
+
+  IOP_GUI_FREE;
 }
 
-/** additional, optional callbacks to capture darkroom center events. */
-// int mouse_moved(dt_iop_module_t *self, double x, double y, double pressure, int which);
-// int button_pressed(dt_iop_module_t *self, double x, double y, double pressure, int which, int type,
-// uint32_t state);
-// int button_released(struct dt_iop_module_t *self, double x, double y, int which, uint32_t state);
-// int scrolled(dt_iop_module_t *self, double x, double y, int up, uint32_t state);
-
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

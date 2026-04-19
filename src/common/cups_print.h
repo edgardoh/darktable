@@ -1,17 +1,22 @@
 /*
     This file is part of darktable,
-    copyright (c) 2014-2017 pascal obry.
-
+    Copyright (C) 2014-2015, 2017, 2020-2021 Pascal Obry.
+    Copyright (C) 2015 Jérémy Rosen.
+    Copyright (C) 2016 Roman Lebedev.
+    Copyright (C) 2016 Tobias Ellinghaus.
+    Copyright (C) 2018 Dan Torop.
+    Copyright (C) 2022 Martin Bařinka.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -48,7 +53,6 @@ typedef struct dt_medium_info_t
 typedef struct dt_page_setup_t
 {
   gboolean landscape;
-  dt_alignment_t alignment;
   double margin_top, margin_bottom, margin_left, margin_right;
 } dt_page_setup_t;
 
@@ -95,18 +99,21 @@ dt_medium_info_t *dt_get_medium(GList *media, const char *name);
 // print filename using the printer and the page size and setup
 void dt_print_file(const int32_t imgid, const char *filename, const char *job_title, const dt_print_info_t *pinfo);
 
-// given the page settings (media size and border) and the printer (hardware margins) returns the page, image
-// and printable area layout in the area_width and area_height (the area that dt allocate for the central display).
+// given the page settings (media size and border) and the printer (hardware margins) returns the
+// page and printable area layout in the area_width and area_height (the area that dt allocate
+// for the central display).
 //  - the page area (px, py, pwidth, pheight)
 //  - the printable area (ax, ay, awidth and aheight), the area without the borders
-//  - the image position (ix, iy, iwidth, iheight)
 // there is no unit, every returned values are based on the area size.
-void dt_get_print_layout(const int32_t imgid, const dt_print_info_t *prt, const int32_t area_width, const int32_t area_height,
-                         int32_t *iwpix, int32_t *ihpix,
-                         int32_t *px,    int32_t *py,    int32_t *pwidth, int32_t *pheight,
-                         int32_t *ax,    int32_t *ay,    int32_t *awidth, int32_t *aheight,
-                         int32_t *ix,    int32_t *iy,    int32_t *iwidth, int32_t *iheight);
+void dt_get_print_layout(const dt_print_info_t *prt,
+                         const int32_t area_width, const int32_t area_height,
+                         float *px, float *py, float *pwidth, float *pheight,
+                         float *ax, float *ay, float *awidth, float *aheight,
+                         gboolean *borderless);
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on
+

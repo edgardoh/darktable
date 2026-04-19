@@ -1,17 +1,30 @@
 /*
     This file is part of darktable,
-    copyright (c) 2011 Ulrich Pegelow
-
+    Copyright (C) 2011-2012 johannes hanika.
+    Copyright (C) 2011 Moritz Lipp.
+    Copyright (C) 2011-2014, 2016-2017 Ulrich Pegelow.
+    Copyright (C) 2012 Michal Babej.
+    Copyright (C) 2012 parafin.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2012-2014, 2016 Tobias Ellinghaus.
+    Copyright (C) 2014, 2016 Roman Lebedev.
+    Copyright (C) 2016-2017 Peter Budai.
+    Copyright (C) 2019 Heiko Bauke.
+    Copyright (C) 2020 Pascal Obry.
+    Copyright (C) 2022 Hanno Schwalm.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2025 Aurélien PIERRE.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -59,31 +72,31 @@ dt_dlopencl_t *dt_dlopencl_init(const char *name)
   if(!success) return NULL;
 
   /* try to load library. if a name is given check only that library - else iterate over default names. */
-  if(name != NULL && name[0] != '\0')
+  if(!IS_NULL_PTR(name) && name[0] != '\0')
   {
     library = name;
     module = dt_gmodule_open(library);
-    if(module == NULL)
-      dt_print(DT_DEBUG_OPENCL, "[opencl_init] could not find opencl runtime library '%s'\n", library);
+    if(IS_NULL_PTR(module))
+      dt_vprint(DT_DEBUG_OPENCL, "[dt_dlopencl_init] could not find opencl runtime library '%s'\n", library);
     else
-      dt_print(DT_DEBUG_OPENCL, "[opencl_init] found opencl runtime library '%s'\n", library);
+      dt_vprint(DT_DEBUG_OPENCL, "[dt_dlopencl_init] found opencl runtime library '%s'\n", library);
   }
   else
   {
     const char **iter = ocllib;
-    while(*iter && (module == NULL))
+    while(*iter && (IS_NULL_PTR(module)))
     {
       library = *iter;
       module = dt_gmodule_open(library);
-      if(module == NULL)
-        dt_print(DT_DEBUG_OPENCL, "[opencl_init] could not find opencl runtime library '%s'\n", library);
+      if(IS_NULL_PTR(module))
+        dt_vprint(DT_DEBUG_OPENCL, "[dt_dlopencl_init] could not find opencl runtime library '%s'\n", library);
       else
-        dt_print(DT_DEBUG_OPENCL, "[opencl_init] found opencl runtime library '%s'\n", library);
+        dt_vprint(DT_DEBUG_OPENCL, "[dt_dlopencl_init] found opencl runtime library '%s'\n", library);
       iter++;
     }
   }
 
-  if(module == NULL)
+  if(IS_NULL_PTR(module))
     return NULL;
   else
   {
@@ -91,18 +104,18 @@ dt_dlopencl_t *dt_dlopencl_init(const char *name)
     success = TRUE;
     ocl = (dt_dlopencl_t *)malloc(sizeof(dt_dlopencl_t));
 
-    if(ocl == NULL)
+    if(IS_NULL_PTR(ocl))
     {
-      free(module);
+      dt_free(module);
       return NULL;
     }
 
     ocl->symbols = (dt_dlopencl_symbols_t *)calloc(1, sizeof(dt_dlopencl_symbols_t));
 
-    if(ocl->symbols == NULL)
+    if(IS_NULL_PTR(ocl->symbols))
     {
-      free(ocl);
-      free(module);
+      dt_free(ocl);
+      dt_free(module);
       return NULL;
     }
 
@@ -182,6 +195,8 @@ dt_dlopencl_t *dt_dlopencl_init(const char *name)
                                            (void (**)(void)) & ocl->symbols->dt_clGetKernelInfo);
     success = success && dt_gmodule_symbol(module, "clEnqueueBarrier",
                                            (void (**)(void)) & ocl->symbols->dt_clEnqueueBarrier);
+    success = success && dt_gmodule_symbol(module, "clFlush",
+                                           (void (**)(void)) & ocl->symbols->dt_clFlush);
     success = success && dt_gmodule_symbol(module, "clGetKernelWorkGroupInfo",
                                            (void (**)(void)) & ocl->symbols->dt_clGetKernelWorkGroupInfo);
     success = success && dt_gmodule_symbol(module, "clEnqueueReadBuffer",
@@ -196,6 +211,8 @@ dt_dlopencl_t *dt_dlopencl_init(const char *name)
                                            (void (**)(void)) & ocl->symbols->dt_clEnqueueCopyBuffer);
     success = success && dt_gmodule_symbol(module, "clEnqueueMapBuffer",
                                            (void (**)(void)) & ocl->symbols->dt_clEnqueueMapBuffer);
+    success = success && dt_gmodule_symbol(module, "clEnqueueMapImage",
+                                           (void (**)(void)) & ocl->symbols->dt_clEnqueueMapImage);
     success = success && dt_gmodule_symbol(module, "clEnqueueUnmapMemObject",
                                            (void (**)(void)) & ocl->symbols->dt_clEnqueueUnmapMemObject);
     success = success && dt_gmodule_symbol(module, "clGetMemObjectInfo",
@@ -209,12 +226,12 @@ dt_dlopencl_t *dt_dlopencl_init(const char *name)
       dt_print(DT_DEBUG_OPENCL, "[opencl_init] could not load all required symbols from library\n");
   }
 
-  free(module);
+  dt_free(module);
 
   if(!success)
   {
-    free(ocl->symbols);
-    free(ocl);
+    dt_free(ocl->symbols);
+    dt_free(ocl);
     return NULL;
   }
 
@@ -223,6 +240,8 @@ dt_dlopencl_t *dt_dlopencl_init(const char *name)
 
 #endif
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

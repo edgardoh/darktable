@@ -1,25 +1,34 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2014 johannes hanika.
-    copyright (c) 2015 LebedevRI
-
+    Copyright (C) 2010-2011, 2014 johannes hanika.
+    Copyright (C) 2011, 2014, 2016-2017, 2020 Tobias Ellinghaus.
+    Copyright (C) 2012 Jérémy Rosen.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2013 Stuart Henderson.
+    Copyright (C) 2014-2017 Roman Lebedev.
+    Copyright (C) 2017 Christian Tellefsen.
+    Copyright (C) 2020 Pascal Obry.
+    Copyright (C) 2020 Ralf Brown.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2023-2025 Aurélien PIERRE.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
 #pragma once
 
-#include "ThreadSafetyAnalysis.h"
+#include "external/ThreadSafetyAnalysis.h"
 #include <assert.h>
 #include <errno.h>
 #include <float.h>
@@ -42,7 +51,7 @@ static inline double dt_pthread_get_wtime()
 
 
 #define TOPN 3
-typedef struct dt_pthread_mutex_t
+typedef struct CAPABILITY("mutex") dt_pthread_mutex_t
 {
   pthread_mutex_t mutex;
   char name[256];
@@ -53,13 +62,14 @@ typedef struct dt_pthread_mutex_t
   double top_locked_sum[TOPN];
   char top_wait_name[TOPN][256];
   double top_wait_sum[TOPN];
-} dt_pthread_mutex_t;
+} CAPABILITY("mutex") dt_pthread_mutex_t;
 
 typedef struct dt_pthread_rwlock_t
 {
   pthread_rwlock_t lock;
   int cnt;
   pthread_t writer;
+  int writer_depth;
   char name[256];
 } dt_pthread_rwlock_t;
 
@@ -91,7 +101,7 @@ static inline int dt_pthread_mutex_init_with_caller(dt_pthread_mutex_t *mutex,
   memset(mutex, 0x0, sizeof(dt_pthread_mutex_t));
   snprintf(mutex->name, sizeof(mutex->name), "%s:%d (%s)", file, line, function);
 #if defined(__OpenBSD__)
-  if(attr == NULL)
+  if(IS_NULL_PTR(attr))
   {
     pthread_mutexattr_t a;
     pthread_mutexattr_init(&a);
@@ -109,6 +119,7 @@ static inline int dt_pthread_mutex_init_with_caller(dt_pthread_mutex_t *mutex,
 #define dt_pthread_mutex_lock(A) dt_pthread_mutex_lock_with_caller(A, __FILE__, __LINE__, __FUNCTION__)
 static inline int dt_pthread_mutex_lock_with_caller(dt_pthread_mutex_t *mutex, const char *file,
                                                     const int line, const char *function)
+  ACQUIRE(mutex) NO_THREAD_SAFETY_ANALYSIS
 {
   const double t0 = dt_pthread_get_wtime();
   const int ret = pthread_mutex_lock(&(mutex->mutex));
@@ -118,6 +129,8 @@ static inline int dt_pthread_mutex_lock_with_caller(dt_pthread_mutex_t *mutex, c
   mutex->time_sum_wait += wait;
   char *name = mutex->name;
   snprintf(mutex->name, sizeof(mutex->name), "%s:%d (%s)", file, line, function);
+  // TODO: have a -d thread option
+  //fprintf(stdout, "Thread lock %s acquired\n", mutex->name);
   int min_wait_slot = 0;
   for(int k = 0; k < TOPN; k++)
   {
@@ -136,6 +149,7 @@ static inline int dt_pthread_mutex_lock_with_caller(dt_pthread_mutex_t *mutex, c
 #define dt_pthread_mutex_trylock(A) dt_pthread_mutex_trylock_with_caller(A, __FILE__, __LINE__, __FUNCTION__)
 static inline int dt_pthread_mutex_trylock_with_caller(dt_pthread_mutex_t *mutex, const char *file,
                                                        const int line, const char *function)
+  TRY_ACQUIRE(0, mutex)
 {
   const double t0 = dt_pthread_get_wtime();
   const int ret = pthread_mutex_trylock(&(mutex->mutex));
@@ -164,6 +178,7 @@ static inline int dt_pthread_mutex_trylock_with_caller(dt_pthread_mutex_t *mutex
 #define dt_pthread_mutex_unlock(A) dt_pthread_mutex_unlock_with_caller(A, __FILE__, __LINE__, __FUNCTION__)
 static inline int dt_pthread_mutex_unlock_with_caller(dt_pthread_mutex_t *mutex, const char *file,
                                                       const int line, const char *function)
+  RELEASE(mutex) NO_THREAD_SAFETY_ANALYSIS
 {
   const double t0 = dt_pthread_get_wtime();
   const double locked = t0 - mutex->time_locked;
@@ -171,6 +186,8 @@ static inline int dt_pthread_mutex_unlock_with_caller(dt_pthread_mutex_t *mutex,
 
   char *name = mutex->name;
   snprintf(mutex->name, sizeof(mutex->name), "%s:%d (%s)", file, line, function);
+  // TODO: have a -d thread debug arg
+  //fprintf(stdout, "Thread lock %s released\n", mutex->name);
   int min_locked_slot = 0;
   for(int k = 0; k < TOPN; k++)
   {
@@ -205,6 +222,7 @@ static inline int dt_pthread_rwlock_init(dt_pthread_rwlock_t *lock,
 {
   memset(lock, 0, sizeof(dt_pthread_rwlock_t));
   lock->cnt = 0;
+  lock->writer_depth = 0;
   const int res = pthread_rwlock_init(&lock->lock, attr);
   assert(!res);
   return res;
@@ -212,6 +230,10 @@ static inline int dt_pthread_rwlock_init(dt_pthread_rwlock_t *lock,
 
 static inline int dt_pthread_rwlock_destroy(dt_pthread_rwlock_t *lock)
 {
+  if(lock->writer_depth != 0)
+    fprintf(stderr, "ERROR: destroying rwlock still owned by writer (depth=%d cnt=%d last=%s)\n",
+            lock->writer_depth, lock->cnt, lock->name);
+  assert(lock->writer_depth == 0);
   snprintf(lock->name, sizeof(lock->name), "destroyed with cnt %d", lock->cnt);
   const int res = pthread_rwlock_destroy(&lock->lock);
   assert(!res);
@@ -226,13 +248,24 @@ static inline pthread_t dt_pthread_rwlock_get_writer(dt_pthread_rwlock_t *lock)
 #define dt_pthread_rwlock_unlock(A) dt_pthread_rwlock_unlock_with_caller(A, __FILE__, __LINE__)
 static inline int dt_pthread_rwlock_unlock_with_caller(dt_pthread_rwlock_t *rwlock, const char *file, int line)
 {
+  if(pthread_equal(rwlock->writer, pthread_self()) && rwlock->writer_depth > 1)
+  {
+    __sync_fetch_and_sub(&(rwlock->cnt), 1);
+    rwlock->writer_depth--;
+    assert(rwlock->writer_depth >= 1);
+    assert(rwlock->cnt >= 0);
+    snprintf(rwlock->name, sizeof(rwlock->name), "nu:%s:%d", file, line);
+    fprintf(stdout, "Warning: thread lock owned by the same thread is unlocked again by %s\n", rwlock->name);
+    return 0;
+  }
+
+  const gboolean writer_was_self = pthread_equal(rwlock->writer, pthread_self());
   const int res = pthread_rwlock_unlock(&rwlock->lock);
-
   assert(!res);
-
   __sync_fetch_and_sub(&(rwlock->cnt), 1);
   assert(rwlock->cnt >= 0);
   __sync_bool_compare_and_swap(&(rwlock->writer), pthread_self(), 0);
+  if(writer_was_self) rwlock->writer_depth = 0;
   if(!res) snprintf(rwlock->name, sizeof(rwlock->name), "u:%s:%d", file, line);
   return res;
 }
@@ -240,9 +273,17 @@ static inline int dt_pthread_rwlock_unlock_with_caller(dt_pthread_rwlock_t *rwlo
 #define dt_pthread_rwlock_rdlock(A) dt_pthread_rwlock_rdlock_with_caller(A, __FILE__, __LINE__)
 static inline int dt_pthread_rwlock_rdlock_with_caller(dt_pthread_rwlock_t *rwlock, const char *file, int line)
 {
+  if(pthread_equal(rwlock->writer, pthread_self()) && rwlock->writer_depth >= 1)
+  {
+    __sync_fetch_and_add(&(rwlock->cnt), 1);
+    rwlock->writer_depth++;
+    snprintf(rwlock->name, sizeof(rwlock->name), "wr:%s:%d", file, line);
+    fprintf(stdout, "Warning: thread lock owned by the same thread is locked again by %s\n", rwlock->name);
+    return 0;
+  }
+
   const int res = pthread_rwlock_rdlock(&rwlock->lock);
   assert(!res);
-  assert(!(res && pthread_equal(rwlock->writer, pthread_self())));
   __sync_fetch_and_add(&(rwlock->cnt), 1);
   if(!res)
     snprintf(rwlock->name, sizeof(rwlock->name), "r:%s:%d", file, line);
@@ -251,12 +292,22 @@ static inline int dt_pthread_rwlock_rdlock_with_caller(dt_pthread_rwlock_t *rwlo
 #define dt_pthread_rwlock_wrlock(A) dt_pthread_rwlock_wrlock_with_caller(A, __FILE__, __LINE__)
 static inline int dt_pthread_rwlock_wrlock_with_caller(dt_pthread_rwlock_t *rwlock, const char *file, int line)
 {
+  if(pthread_equal(rwlock->writer, pthread_self()) && rwlock->writer_depth >= 1)
+  {
+    __sync_fetch_and_add(&(rwlock->cnt), 1);
+    rwlock->writer_depth++;
+    snprintf(rwlock->name, sizeof(rwlock->name), "ww:%s:%d", file, line);
+    fprintf(stdout, "Warning: thread lock owned by the same thread is locked again by %s\n", rwlock->name);
+    return 0;
+  }
+
   const int res = pthread_rwlock_wrlock(&rwlock->lock);
   assert(!res);
   __sync_fetch_and_add(&(rwlock->cnt), 1);
   if(!res)
   {
     __sync_lock_test_and_set(&(rwlock->writer), pthread_self());
+    rwlock->writer_depth = 1;
     snprintf(rwlock->name, sizeof(rwlock->name), "w:%s:%d", file, line);
   }
   return res;
@@ -264,9 +315,13 @@ static inline int dt_pthread_rwlock_wrlock_with_caller(dt_pthread_rwlock_t *rwlo
 #define dt_pthread_rwlock_tryrdlock(A) dt_pthread_rwlock_tryrdlock_with_caller(A, __FILE__, __LINE__)
 static inline int dt_pthread_rwlock_tryrdlock_with_caller(dt_pthread_rwlock_t *rwlock, const char *file, int line)
 {
+  // IMPORTANT: try* locks are often used as "is it locked by anyone?" probes (e.g. caches).
+  // Returning success when the current thread already holds the write lock breaks that contract
+  // and can lead to freeing data still in use. Treat it as busy.
+  if(pthread_equal(rwlock->writer, pthread_self()) && rwlock->writer_depth >= 1) return EBUSY;
+
   const int res = pthread_rwlock_tryrdlock(&rwlock->lock);
   assert(!res || (res == EBUSY));
-  assert(!(res && pthread_equal(rwlock->writer, pthread_self())));
   if(!res)
   {
     __sync_fetch_and_add(&(rwlock->cnt), 1);
@@ -277,12 +332,16 @@ static inline int dt_pthread_rwlock_tryrdlock_with_caller(dt_pthread_rwlock_t *r
 #define dt_pthread_rwlock_trywrlock(A) dt_pthread_rwlock_trywrlock_with_caller(A, __FILE__, __LINE__)
 static inline int dt_pthread_rwlock_trywrlock_with_caller(dt_pthread_rwlock_t *rwlock, const char *file, int line)
 {
+  // See dt_pthread_rwlock_tryrdlock_with_caller(): don't make trywrlock succeed recursively.
+  if(pthread_equal(rwlock->writer, pthread_self()) && rwlock->writer_depth >= 1) return EBUSY;
+
   const int res = pthread_rwlock_trywrlock(&rwlock->lock);
   assert(!res || (res == EBUSY));
   if(!res)
   {
     __sync_fetch_and_add(&(rwlock->cnt), 1);
     __sync_lock_test_and_set(&(rwlock->writer), pthread_self());
+    rwlock->writer_depth = 1;
     snprintf(rwlock->name, sizeof(rwlock->name), "tw:%s:%d", file, line);
   }
   return res;
@@ -359,10 +418,12 @@ static inline int dt_pthread_mutex_BAD_unlock(dt_pthread_mutex_t *mutex)
   return pthread_mutex_unlock(&mutex->mutex);
 };
 
-int dt_pthread_create(pthread_t *thread, void *(*start_routine)(void *), void *arg);
+int dt_pthread_create(pthread_t *thread, void *(*start_routine)(void *), void *arg, const gboolean realtime);
 
 void dt_pthread_setname(const char *name);
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

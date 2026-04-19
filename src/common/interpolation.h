@@ -1,29 +1,37 @@
-/* --------------------------------------------------------------------------
+/*
     This file is part of darktable,
-    copyright (c) 2012 Edouard Gomez <ed.gomez@free.fr>
-
+    Copyright (C) 2012 Edouard Gomez.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2013 Simon Spannagel.
+    Copyright (C) 2014, 2016, 2019 Tobias Ellinghaus.
+    Copyright (C) 2014-2015 Ulrich Pegelow.
+    Copyright (C) 2016 Roman Lebedev.
+    Copyright (C) 2017 luzpaz.
+    Copyright (C) 2020-2021 Pascal Obry.
+    Copyright (C) 2021 Hanno Schwalm.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2024 Aurélien PIERRE.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
-* ------------------------------------------------------------------------*/
+*/
 
 #pragma once
 
 #include "common/opencl.h"
 #include "develop/pixelpipe_hb.h"
 
-#if defined(__SSE__)
-#include <xmmintrin.h>
-#endif
+G_BEGIN_DECLS
 
 /** Available interpolations */
 enum dt_interpolation_type
@@ -35,27 +43,25 @@ enum dt_interpolation_type
   DT_INTERPOLATION_LANCZOS3,                          /**< Lanczos interpolation (with 3 lobes) */
   DT_INTERPOLATION_LAST,                              /**< Helper for easy iteration on interpolators */
   DT_INTERPOLATION_DEFAULT = DT_INTERPOLATION_BILINEAR,
-  DT_INTERPOLATION_USERPREF /**< can be specified so that user setting is chosen */
+  DT_INTERPOLATION_DEFAULT_WARP = DT_INTERPOLATION_BICUBIC,
+  DT_INTERPOLATION_USERPREF,  /**< can be specified so that user setting is chosen */
+  DT_INTERPOLATION_USERPREF_WARP  /**< can be specified so that user setting is chosen */
 };
 
 /** Interpolation function */
-typedef float (*dt_interpolation_func)(float width, float t);
-
-#if defined(__SSE2__)
-/** Interpolation function (SSE) */
-typedef __m128 (*dt_interpolation_sse_func)(__m128 width, __m128 t);
-#endif
+typedef float (*dt_interpolation_func)(float *taps,
+                                       size_t num_taps,
+                                       float width,
+                                       float first_tap,
+                                       float interval);
 
 /** Interpolation structure */
 struct dt_interpolation
 {
   enum dt_interpolation_type id;     /**< Id such as defined by the dt_interpolation_type */
   const char *name;                  /**< internal name  */
-  int width;                         /**< Half width of its kernel support */
-  dt_interpolation_func func;        /**< Kernel function */
-#if defined(__SSE2__)
-  dt_interpolation_sse_func funcsse; /**< Kernel function (four params a time) */
-#endif
+  size_t width;                      /**< Half width of its kernel support */
+  dt_interpolation_func maketaps;    /**< Kernel function */
 };
 
 /** Compute a single interpolated sample.
@@ -98,15 +104,10 @@ float dt_interpolation_compute_sample(const struct dt_interpolation *itor, const
  * @param y Y-Coordinate of the requested sample
  * @param width Width of the input image
  * @param height Width of the input image
- * @param linestride Stride in bytes for complete line
+ * @param linestride Stride in number of pixels for complete line
  *
  */
 void dt_interpolation_compute_pixel4c(const struct dt_interpolation *itor, const float *in, float *out,
-                                      const float x, const float y, const int width, const int height,
-                                      const int linestride);
-
-// same as above for single channel images (i.e., masks). no SSE or CPU code paths for now
-void dt_interpolation_compute_pixel1c(const struct dt_interpolation *itor, const float *in, float *out,
                                       const float x, const float y, const int width, const int height,
                                       const int linestride);
 
@@ -124,9 +125,9 @@ const struct dt_interpolation *dt_interpolation_new(enum dt_interpolation_type t
  * <li>The resampling is isotropic (same for both x and y directions),
  * represented by roi_out->scale</li>
  * <li>It generates roi_out->width samples horizontally whose positions span
- * from roi_out->x to roi_out->x + roi_out->width</li>
+ * from roi_out->x to roi_out->x + roi_out->width - 1</li>
  * <li>It generates roi_out->height samples vertically whose positions span
- * from roi_out->y to roi_out->y + roi_out->height</li>
+ * from roi_out->y to roi_out->y + roi_out->height - 1</li>
  * </ul>
  *
  * @param itor [in] Interpolator to use
@@ -138,14 +139,12 @@ const struct dt_interpolation *dt_interpolation_new(enum dt_interpolation_type t
  * @param in_stride [in] Input line stride in <strong>bytes</strong>
  */
 void dt_interpolation_resample(const struct dt_interpolation *itor, float *out,
-                               const dt_iop_roi_t *const roi_out, const int32_t out_stride,
-                               const float *const in, const dt_iop_roi_t *const roi_in,
-                               const int32_t in_stride);
+                               const dt_iop_roi_t *const roi_out,
+                               const float *const in, const dt_iop_roi_t *const roi_in);
 
 void dt_interpolation_resample_roi(const struct dt_interpolation *itor, float *out,
-                                   const dt_iop_roi_t *const roi_out, const int32_t out_stride,
-                                   const float *const in, const dt_iop_roi_t *const roi_in,
-                                   const int32_t in_stride);
+                                   const dt_iop_roi_t *const roi_out,
+                                   const float *const in, const dt_iop_roi_t *const roi_in);
 
 #ifdef HAVE_OPENCL
 typedef struct dt_interpolation_cl_global_t
@@ -166,9 +165,9 @@ void dt_interpolation_free_cl_global(dt_interpolation_cl_global_t *g);
  * <li>The resampling is isotropic (same for both x and y directions),
  * represented by roi_out->scale</li>
  * <li>It generates roi_out->width samples horizontally whose positions span
- * from roi_out->x to roi_out->x + roi_out->width</li>
+ * from roi_out->x to roi_out->x + roi_out->width - 1</li>
  * <li>It generates roi_out->height samples vertically whose positions span
- * from roi_out->y to roi_out->y + roi_out->height</li>
+ * from roi_out->y to roi_out->y + roi_out->height - 1</li>
  * </ul>
  *
  * @param itor [in] Interpolator to use
@@ -189,17 +188,18 @@ int dt_interpolation_resample_roi_cl(const struct dt_interpolation *itor, int de
                                      const dt_iop_roi_t *const roi_in);
 #endif
 
-// same as above for single channel images (i.e., masks). no SSE or CPU code paths for now
-void dt_interpolation_resample_1c(const struct dt_interpolation *itor, float *out,
-                                  const dt_iop_roi_t *const roi_out, const int32_t out_stride,
-                                  const float *const in, const dt_iop_roi_t *const roi_in,
-                                  const int32_t in_stride);
+void dt_interpolation_resample_1c(const struct dt_interpolation *itor,
+                                  float *out, const dt_iop_roi_t *const roi_out,
+                                  const float *const in, const dt_iop_roi_t *const roi_in);
 
-void dt_interpolation_resample_roi_1c(const struct dt_interpolation *itor, float *out,
-                                      const dt_iop_roi_t *const roi_out, const int32_t out_stride,
-                                      const float *const in, const dt_iop_roi_t *const roi_in,
-                                      const int32_t in_stride);
+void dt_interpolation_resample_roi_1c(const struct dt_interpolation *itor,
+                                      float *out, const dt_iop_roi_t *const roi_out,
+                                      const float *const in, const dt_iop_roi_t *const roi_in);
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+G_END_DECLS
+
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

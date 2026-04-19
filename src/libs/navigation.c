@@ -1,17 +1,44 @@
 /*
     This file is part of darktable,
-    copyright (c) 2011 Henrik Andersson.
-
+    Copyright (C) 2009-2012, 2016, 2018 johannes hanika.
+    Copyright (C) 2010-2012 Henrik Andersson.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2012-2014, 2016-2017 Tobias Ellinghaus.
+    Copyright (C) 2013, 2015, 2019-2020 Aldric Renaudin.
+    Copyright (C) 2013 Josef Wells.
+    Copyright (C) 2013 Pascal de Bruijn.
+    Copyright (C) 2013-2016 Roman Lebedev.
+    Copyright (C) 2014 parafin.
+    Copyright (C) 2014-2015 Ulrich Pegelow.
+    Copyright (C) 2016 Asma.
+    Copyright (C) 2018 Maurizio Paglia.
+    Copyright (C) 2018-2021 Pascal Obry.
+    Copyright (C) 2018 rawfiner.
+    Copyright (C) 2018 Sam Smith.
+    Copyright (C) 2019 Alexis Mousset.
+    Copyright (C) 2019, 2023, 2025-2026 Aurélien PIERRE.
+    Copyright (C) 2019 Edgardo Hoszowski.
+    Copyright (C) 2019 yuri1969.
+    Copyright (C) 2020 Chris Elston.
+    Copyright (C) 2020 Hubert Kowalski.
+    Copyright (C) 2021 Dan Torop.
+    Copyright (C) 2021-2022 Diederik Ter Rahe.
+    Copyright (C) 2021 Hanno Schwalm.
+    Copyright (C) 2021 Paolo DePetrillo.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2023 Alynx Zhou.
+    Copyright (C) 2025-2026 Guillaume Stutin.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -22,8 +49,9 @@
 #include "common/image_cache.h"
 #include "control/conf.h"
 #include "control/control.h"
+#include "develop/dev_pixelpipe.h"
 #include "develop/develop.h"
-#include "gui/accelerators.h"
+
 #include "gui/gtk.h"
 #include "libs/lib.h"
 #include "libs/lib_api.h"
@@ -35,8 +63,25 @@ DT_MODULE(1)
 typedef struct dt_lib_navigation_t
 {
   int dragging;
-  int zoom_w, zoom_h;
+  int zoom_w, zoom_h; // size of the zoom button
+  cairo_surface_t *image_surface;
+  uint64_t pending_hash;
 } dt_lib_navigation_t;
+
+typedef enum dt_lib_zoom_t
+{
+  LIB_ZOOM_SMALL = 0,
+  LIB_ZOOM_FIT,
+  LIB_ZOOM_25,
+  LIB_ZOOM_33,
+  LIB_ZOOM_50,
+  LIB_ZOOM_100,
+  LIB_ZOOM_200,
+  LIB_ZOOM_400,
+  LIB_ZOOM_800,
+  LIB_ZOOM_1600,
+  LIB_ZOOM_LAST
+} dt_lib_zoom_t;
 
 
 /* expose function for navigation module */
@@ -55,9 +100,9 @@ static gboolean _lib_navigation_leave_notify_callback(GtkWidget *widget, GdkEven
                                                       gpointer user_data);
 
 /* helper function for position set */
-static void _lib_navigation_set_position(struct dt_lib_module_t *self, double x, double y, int wd, int ht);
+static void _lib_navigation_set_position(struct dt_lib_module_t *self, double x, double y, int alloc_wd, int alloc_ht);
 
-const char *name(dt_lib_module_t *self)
+const char *name(struct dt_lib_module_t *self)
 {
   return _("navigation");
 }
@@ -86,24 +131,40 @@ int position()
 
 static void _lib_navigation_control_redraw_callback(gpointer instance, gpointer user_data)
 {
+  (void)instance;
   dt_lib_module_t *self = (dt_lib_module_t *)user_data;
   dt_control_queue_redraw_widget(self->widget);
 }
 
-
-static gboolean _lib_navigation_collapse_callback(GtkAccelGroup *accel_group,
-                                                GObject *acceleratable, guint keyval,
-                                                GdkModifierType modifier, gpointer data)
+static void _lib_navigation_history_resync_callback(gpointer instance, gpointer user_data)
 {
-  dt_lib_module_t *self = (dt_lib_module_t *)data;
+  (void)instance;
 
-  // Get the state
-  const gboolean visible = dt_lib_is_visible(self);
+  dt_lib_module_t *self = (dt_lib_module_t *)user_data;
+  dt_lib_navigation_t *d = (dt_lib_navigation_t *)self->data;
+  dt_develop_t *dev = darktable.develop;
+  if(IS_NULL_PTR(d) || IS_NULL_PTR(dev) || IS_NULL_PTR(dev->preview_pipe)) return;
 
-  // Inverse the visibility
-  dt_lib_set_visible(self, !visible);
+  d->pending_hash = dt_dev_pixelpipe_get_hash(dev->preview_pipe);
+  if(d->pending_hash == DT_PIXELPIPE_CACHE_HASH_INVALID) return;
 
-  return TRUE;
+  if(dt_dev_pixelpipe_cache_peek_gui(dev->preview_pipe, NULL, NULL, NULL, NULL, NULL, NULL))
+  {
+    d->pending_hash = DT_PIXELPIPE_CACHE_HASH_INVALID;
+    dt_control_queue_redraw_widget(self->widget);
+  }
+}
+
+static void _lib_navigation_cacheline_ready_callback(gpointer instance, const guint64 hash, gpointer user_data)
+{
+  (void)instance;
+
+  dt_lib_module_t *self = (dt_lib_module_t *)user_data;
+  dt_lib_navigation_t *d = (dt_lib_navigation_t *)self->data;
+  if(IS_NULL_PTR(d) || d->pending_hash != hash) return;
+
+  d->pending_hash = DT_PIXELPIPE_CACHE_HASH_INVALID;
+  dt_control_queue_redraw_widget(self->widget);
 }
 
 
@@ -112,12 +173,13 @@ void gui_init(dt_lib_module_t *self)
   /* initialize ui widgets */
   dt_lib_navigation_t *d = (dt_lib_navigation_t *)g_malloc0(sizeof(dt_lib_navigation_t));
   self->data = (void *)d;
+  d->image_surface = NULL;
+  d->pending_hash = DT_PIXELPIPE_CACHE_HASH_INVALID;
 
   /* create drawingarea */
   self->widget = gtk_drawing_area_new();
-  dt_gui_add_help_link(self->widget, dt_get_help_url(self->plugin_name));
-  gtk_widget_set_events(self->widget, GDK_EXPOSURE_MASK | GDK_POINTER_MOTION_MASK
-                                      | GDK_POINTER_MOTION_HINT_MASK | GDK_BUTTON_PRESS_MASK
+  gtk_widget_set_events(self->widget, GDK_EXPOSURE_MASK | GDK_ENTER_NOTIFY_MASK
+                                      | GDK_POINTER_MOTION_MASK | GDK_BUTTON_PRESS_MASK
                                       | GDK_BUTTON_RELEASE_MASK | GDK_STRUCTURE_MASK);
 
   /* connect callbacks */
@@ -133,212 +195,243 @@ void gui_init(dt_lib_module_t *self)
                    G_CALLBACK(_lib_navigation_leave_notify_callback), self);
 
   /* set size of navigation draw area */
-  int panel_width = dt_conf_get_int("panel_width");
-  gtk_widget_set_size_request(self->widget, -1, panel_width * .5);
+  gtk_widget_set_size_request(self->widget, -1, 175);
   gtk_widget_set_name(GTK_WIDGET(self->widget), "navigation-module");
 
-  /* connect a redraw callback to control draw all and preview pipe finish signals */
-  dt_control_signal_connect(darktable.signals, DT_SIGNAL_DEVELOP_PREVIEW_PIPE_FINISHED,
+  /* connect redraw callbacks to targeted preview cache publication and explicit redraw requests */
+  DT_DEBUG_CONTROL_SIGNAL_CONNECT(darktable.signals, DT_SIGNAL_HISTORY_RESYNC,
+                            G_CALLBACK(_lib_navigation_history_resync_callback), self);
+  DT_DEBUG_CONTROL_SIGNAL_CONNECT(darktable.signals, DT_SIGNAL_CACHELINE_READY,
+                            G_CALLBACK(_lib_navigation_cacheline_ready_callback), self);
+  DT_DEBUG_CONTROL_SIGNAL_CONNECT(darktable.signals, DT_SIGNAL_CONTROL_NAVIGATION_REDRAW,
                             G_CALLBACK(_lib_navigation_control_redraw_callback), self);
-  dt_control_signal_connect(darktable.signals, DT_SIGNAL_CONTROL_NAVIGATION_REDRAW,
-                            G_CALLBACK(_lib_navigation_control_redraw_callback), self);
+
+  darktable.lib->proxy.navigation.module = self;
 }
 
 void gui_cleanup(dt_lib_module_t *self)
 {
   /* disconnect from signal */
-  dt_control_signal_disconnect(darktable.signals, G_CALLBACK(_lib_navigation_control_redraw_callback), self);
+  DT_DEBUG_CONTROL_SIGNAL_DISCONNECT(darktable.signals, G_CALLBACK(_lib_navigation_control_redraw_callback), self);
+  DT_DEBUG_CONTROL_SIGNAL_DISCONNECT(darktable.signals, G_CALLBACK(_lib_navigation_history_resync_callback), self);
+  DT_DEBUG_CONTROL_SIGNAL_DISCONNECT(darktable.signals, G_CALLBACK(_lib_navigation_cacheline_ready_callback), self);
 
-  g_free(self->data);
-  self->data = NULL;
+  dt_lib_navigation_t *d = (dt_lib_navigation_t *)self->data;
+  if(d->image_surface) cairo_surface_destroy(d->image_surface);
+  d->image_surface = NULL;
+  d->pending_hash = DT_PIXELPIPE_CACHE_HASH_INVALID;
+
+  dt_free(self->data);
 }
 
-
+void gui_reset(dt_lib_module_t *self)
+{
+  dt_lib_navigation_t *d = (dt_lib_navigation_t *)self->data;
+  if(d->image_surface) cairo_surface_destroy(d->image_surface);
+  d->image_surface = NULL;
+}
 
 static gboolean _lib_navigation_draw_callback(GtkWidget *widget, cairo_t *crf, gpointer user_data)
 {
+  dt_times_t start;
+  dt_get_times(&start);
+
+  dt_develop_t *dev = darktable.develop;
   dt_lib_module_t *self = (dt_lib_module_t *)user_data;
   dt_lib_navigation_t *d = (dt_lib_navigation_t *)self->data;
 
+  const gboolean has_preview_image = dt_dev_pixelpipe_is_backbufer_valid(dev->preview_pipe, dev);
+
+  static uint64_t image_hash = -1;
+  static int wd = 0;
+  static int ht = 0;
+  static float scale = 1.f;
+  static int32_t imgid = UNKNOWN_IMAGE;
+
   GtkAllocation allocation;
   gtk_widget_get_allocation(widget, &allocation);
-  int width = allocation.width, height = allocation.height;
+  static int width = 0;
+  static int height = 0;
+  gboolean changed = (width != allocation.width) || (height != allocation.height);
+  width = allocation.width;
+  height = allocation.height;
 
-  dt_develop_t *dev = darktable.develop;
-
-  /* get the current style */
   cairo_surface_t *cst = dt_cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
   cairo_t *cr = cairo_create(cst);
-
   GtkStyleContext *context = gtk_widget_get_style_context(widget);
   gtk_render_background(context, cr, 0, 0, allocation.width, allocation.height);
-
-  /* draw navigation image if available */
-  if(dev->preview_pipe->output_backbuf)
+  cairo_save(cr);
+  
+  if(has_preview_image
+     && (!d->image_surface || image_hash != dt_dev_backbuf_get_hash(&dev->preview_pipe->backbuf) || changed))
   {
-    dt_pthread_mutex_t *mutex = &dev->preview_pipe->backbuf_mutex;
-    dt_pthread_mutex_lock(mutex);
+    if(d->image_surface) cairo_surface_destroy(d->image_surface);
+    d->image_surface = dt_cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
 
-    cairo_save(cr);
-    const int wd = dev->preview_pipe->output_backbuf_width;
-    const int ht = dev->preview_pipe->output_backbuf_height;
-    const float scale = fminf(width / (float)wd, height / (float)ht);
+    // Fetch the backbuffer. The preview pipe backbuffer already owns the cache keepalive ref:
+    // navigation only needs a short read-only critical section while it copies into its own cairo surface.
+    struct dt_pixel_cache_entry_t *cache_entry = NULL;
+    void *data = NULL;
+    if(!dt_dev_pixelpipe_cache_peek_gui(dev->preview_pipe, NULL, &data, &cache_entry, NULL, NULL, NULL))
+      return TRUE;
 
+    dt_dev_pixelpipe_cache_rdlock_entry(darktable.pixelpipe_cache, TRUE, cache_entry);
+
+    wd = dev->preview_pipe->backbuf.width;
+    ht = dev->preview_pipe->backbuf.height;
+    scale = fminf(width / (float)wd, height / (float)ht);
     const int stride = cairo_format_stride_for_width(CAIRO_FORMAT_RGB24, wd);
-    cairo_surface_t *surface
-        = cairo_image_surface_create_for_data(dev->preview_pipe->output_backbuf, CAIRO_FORMAT_RGB24, wd, ht, stride);
-    cairo_translate(cr, width / 2.0, height / 2.0f);
-    cairo_scale(cr, scale, scale);
-    cairo_translate(cr, -.5f * wd, -.5f * ht);
+    cairo_surface_t *tmp_surface = cairo_image_surface_create_for_data(data, CAIRO_FORMAT_RGB24, wd, ht, stride);
 
-    cairo_rectangle(cr, 0, 0, wd, ht);
-    cairo_set_source_surface(cr, surface, 0, 0);
-    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_GOOD);
-    cairo_fill(cr);
+    image_hash = dt_dev_backbuf_get_hash(&dev->preview_pipe->backbuf);
 
-    // draw box where we are
-    dt_dev_zoom_t zoom = dt_control_get_dev_zoom();
-    int closeup = dt_control_get_dev_closeup();
-    float zoom_x = dt_control_get_dev_zoom_x();
-    float zoom_y = dt_control_get_dev_zoom_y();
-    const float min_scale = dt_dev_get_zoom_scale(dev, DT_ZOOM_FIT, 1<<closeup, 0);
-    const float cur_scale = dt_dev_get_zoom_scale(dev, zoom, 1<<closeup, 0);
-    // avoid numerical instability for small resolutions:
-    double h, w;
-    if(cur_scale > min_scale)
-    {
-      // Add a dark overlay on the picture to make it fade
-      cairo_rectangle(cr, 0, 0, wd, ht);
-      cairo_set_source_rgba(cr, 0, 0, 0, 0.33);
-      cairo_fill(cr);
+    cairo_t *cri = cairo_create(d->image_surface);
+    cairo_rectangle(cri, 0, 0, width, height);
+    cairo_translate(cri, width / 2., height / 2.);
+    cairo_scale(cri, scale, scale);
+    cairo_translate(cri, -wd / 2., -ht / 2.);
+    cairo_set_source_surface(cri, tmp_surface, 0, 0);
+    cairo_fill(cri);
+    cairo_surface_destroy(tmp_surface);
+    cairo_destroy(cri);
 
-      float boxw = 1, boxh = 1;
-      dt_dev_check_zoom_bounds(darktable.develop, &zoom_x, &zoom_y, zoom, closeup, &boxw, &boxh);
+    dt_dev_pixelpipe_cache_rdlock_entry(darktable.pixelpipe_cache, FALSE, cache_entry);
 
-      // Repaint the original image in the area of interest
-      cairo_set_source_surface(cr, surface, 0, 0);
-      cairo_translate(cr, wd * (.5f + zoom_x), ht * (.5f + zoom_y));
-      boxw *= wd;
-      boxh *= ht;
-      cairo_rectangle(cr, -boxw / 2 - 1, -boxh / 2 - 1, boxw + 2, boxh + 2);
-      cairo_clip_preserve(cr);
-      cairo_fill_preserve(cr);
-
-      // Paint the external border in black
-      cairo_set_source_rgb(cr, 0., 0., 0.);
-      cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(1));
-      cairo_stroke(cr);
-
-      // Paint the internal border in white
-      cairo_set_source_rgb(cr, 1., 1., 1.);
-      cairo_rectangle(cr, -boxw / 2, -boxh / 2, boxw, boxh);
-      cairo_stroke(cr);
-    }
-    cairo_restore(cr);
-    if(fabsf(cur_scale - min_scale) > 0.001f)
-    {
-      /* Zoom % */
-      PangoLayout *layout;
-      PangoRectangle ink;
-      PangoFontDescription *desc = pango_font_description_copy_static(darktable.bauhaus->pango_font_desc);
-      layout = pango_cairo_create_layout(cr);
-      const float fontsize = DT_PIXEL_APPLY_DPI(14);
-      pango_font_description_set_absolute_size(desc, fontsize * PANGO_SCALE);
-      pango_layout_set_font_description(layout, desc);
-      cairo_translate(cr, 0, height);
-      cairo_set_source_rgba(cr, 1., 1., 1., 0.5);
-      cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
-
-      char zoomline[5];
-      snprintf(zoomline, sizeof(zoomline), "%.0f%%", cur_scale * 100);
-
-      pango_layout_set_text(layout, zoomline, -1);
-      pango_layout_get_pixel_extents(layout, &ink, NULL);
-      h = d->zoom_h = ink.height;
-      w = d->zoom_w = ink.width;
-
-      cairo_move_to(cr, width - w - h * 1.1 - ink.x, - fontsize);
-
-      cairo_save(cr);
-      cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(1));
-
-      GdkRGBA *color;
-      gtk_style_context_get(context, gtk_widget_get_state_flags(widget), "background-color", &color, NULL);
-
-      gdk_cairo_set_source_rgba(cr, color);
-      pango_cairo_layout_path(cr, layout);
-      cairo_stroke_preserve(cr);
-      cairo_set_source_rgb(cr, 0.8, 0.8, 0.8);
-      cairo_fill(cr);
-      cairo_restore(cr);
-
-      gdk_rgba_free(color);
-      pango_font_description_free(desc);
-      g_object_unref(layout);
-
-    }
-    else
-    {
-      // draw the zoom-to-fit icon
-      cairo_translate(cr, 0, height);
-      cairo_set_source_rgb(cr, 0.8, 0.8, 0.8);
-
-      static int font_height = -1;
-      if(font_height == -1)
-      {
-        PangoLayout *layout;
-        PangoRectangle ink;
-        PangoFontDescription *desc = pango_font_description_copy_static(darktable.bauhaus->pango_font_desc);
-        pango_font_description_set_weight(desc, PANGO_WEIGHT_BOLD);
-        layout = pango_cairo_create_layout(cr);
-        pango_font_description_set_absolute_size(desc, DT_PIXEL_APPLY_DPI(14) * PANGO_SCALE);
-        pango_layout_set_font_description(layout, desc);
-        pango_layout_set_text(layout, "100%", -1); // dummy text, just to get the height
-        pango_layout_get_pixel_extents(layout, &ink, NULL);
-        font_height = ink.height;
-        pango_font_description_free(desc);
-        g_object_unref(layout);
-      }
-
-      h = d->zoom_h = font_height;
-      w = h * 1.5;
-      float sp = h * 0.6;
-      d->zoom_w = w + sp;
-
-      cairo_move_to(cr, width - w - h - sp, -1.0 * h);
-      cairo_rectangle(cr, width - w - h - sp, -1.0 * h, w, h);
-      cairo_set_source_rgb(cr, 0.2, 0.2, 0.2);
-      cairo_fill(cr);
-
-      cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(2));
-
-      cairo_set_source_rgb(cr, 0.6, 0.6, 0.6);
-      cairo_move_to(cr, width - w * 0.8 - h - sp, -1.0 * h);
-      cairo_line_to(cr, width - w - h - sp, -1.0 * h);
-      cairo_line_to(cr, width - w - h - sp, -0.7 * h);
-      cairo_stroke(cr);
-      cairo_move_to(cr, width - w - h - sp, -0.3 * h);
-      cairo_line_to(cr, width - w - h - sp, 0);
-      cairo_line_to(cr, width - w * 0.8 - h - sp, 0);
-      cairo_stroke(cr);
-      cairo_move_to(cr, width - w * 0.2 - h - sp, 0);
-      cairo_line_to(cr, width - h - sp, 0);
-      cairo_line_to(cr, width - h - sp, -0.3 * h);
-      cairo_stroke(cr);
-      cairo_move_to(cr, width - h - sp, -0.7 * h);
-      cairo_line_to(cr, width - h - sp, -1.0 * h);
-      cairo_line_to(cr, width - w * 0.2 - h - sp, -1.0 * h);
-      cairo_stroke(cr);
-    }
-
-    cairo_move_to(cr, width - 0.95 * h, -0.9 * h);
-    cairo_line_to(cr, width - 0.05 * h, -0.9 * h);
-    cairo_line_to(cr, width - 0.5 * h, -0.1 * h);
-    cairo_fill(cr);
-    cairo_surface_destroy(surface);
-
-    dt_pthread_mutex_unlock(mutex);
+    imgid = dev->image_storage.id;
   }
+  else
+  {
+    wd = dev->roi.preview_width;
+    ht = dev->roi.preview_height;
+  }
+
+  if(d->image_surface && imgid == dev->image_storage.id)
+  {
+    cairo_rectangle(cr, 0, 0, width, height);
+    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_NEAREST);
+    cairo_set_source_surface(cr, d->image_surface, 0, 0);
+    cairo_fill(cr);
+  }
+
+  cairo_translate(cr, width / 2., height / 2.);
+  cairo_scale(cr, scale, scale);
+  cairo_translate(cr, -wd / 2., -ht / 2.);
+
+  // Calculate the thickness in user space (not affected by scale)
+  double line_width = DT_PIXEL_APPLY_DPI(1);
+  {
+    double dx = line_width, dy = 0;
+    cairo_device_to_user_distance(cr, &dx, &dy);
+    line_width = dx;
+  }
+
+  // draw box where we are
+  if(dev->roi.scaling > 1.f)
+  {
+    // Add a dark overlay on the picture to make it fade
+    cairo_rectangle(cr, 0, 0, wd, ht);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0.5);
+
+    // clip dimensions to navigation area
+    float boxw = 1, boxh = 1;
+    dt_dev_check_zoom_pos_bounds(dev, &(dev->roi.x), &(dev->roi.y), &boxw, &boxh);
+    const float roi_w = MIN(boxw * wd, wd);
+    const float roi_h = MIN(boxh * ht, ht);
+    const float roi_x = dev->roi.x * wd - roi_w * 0.5f;
+    const float roi_y = dev->roi.y * ht - roi_h * 0.5f;
+    cairo_rectangle(cr, roi_x - 1, roi_y - 1, roi_w + 2, roi_h + 2);
+
+    /* Use even–odd rule to punch the hole */
+    cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
+    cairo_fill(cr);
+
+    cairo_set_fill_rule(cr, CAIRO_FILL_RULE_WINDING);
+
+    // Paint the external border in black
+    cairo_set_source_rgb(cr, 0., 0., 0.);
+    cairo_set_line_width(cr, line_width);
+    cairo_stroke(cr);
+
+    // Paint the internal border in white
+    cairo_set_source_rgb(cr, 1., 1., 1.);
+    cairo_rectangle(cr, roi_x, roi_y, roi_w, roi_h);
+    cairo_stroke(cr);
+  }
+  else
+  {
+    // draw a simple border
+    cairo_set_source_rgb(cr, 1., 1., 1.);
+    cairo_set_line_width(cr, line_width);
+    cairo_rectangle(cr, 0.5, 0.5, wd - 1, ht - 1);
+    cairo_stroke(cr);
+  }
+
+  cairo_restore(cr);
+
+  /* Zoom % */
+  PangoLayout *layout;
+  PangoRectangle logic;
+  PangoFontDescription *desc = pango_font_description_copy_static(darktable.bauhaus->pango_font_desc);
+  pango_font_description_set_weight(desc, PANGO_WEIGHT_BOLD);
+  layout = pango_cairo_create_layout(cr);
+  const float fontsize = DT_PIXEL_APPLY_DPI(14);
+  pango_font_description_set_absolute_size(desc, fontsize * PANGO_SCALE);
+  pango_layout_set_font_description(layout, desc);
+
+  // translate to left bottom corner
+  cairo_translate(cr, 0, height);
+  cairo_set_source_rgba(cr, 1., 1., 1., 0.5);
+  cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+
+  gchar *zoomline;
+  {
+    gchar *fit = NULL;
+    if(dev->roi.scaling == 1.f)
+      fit = g_strdup(_("Fit"));
+  
+    zoomline = g_strdup_printf("%s %.0f%%", fit ? fit : "", dev->roi.scaling * dev->roi.natural_scale * 100);
+    if(fit)
+    {
+      dt_free(fit);
+    }
+  }
+
+  pango_layout_set_text(layout, zoomline, -1);
+  dt_free(zoomline);
+  pango_layout_get_pixel_extents(layout, NULL, &logic);
+  d->zoom_h = logic.height;
+  d->zoom_w = logic.width;
+  const double h = d->zoom_h;
+  const double w = d->zoom_w;
+  const int xp = width - w - h - logic.x;
+  const int yp = - logic.height;
+
+  cairo_move_to(cr, xp, yp);
+  cairo_save(cr);
+  cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(1));
+
+  GdkRGBA *color;
+  gtk_style_context_get(context, gtk_widget_get_state_flags(widget), "background-color", &color, NULL);
+
+  gdk_cairo_set_source_rgba(cr, color);
+  pango_cairo_layout_path(cr, layout);
+  cairo_stroke_preserve(cr);
+  cairo_set_source_rgb(cr, 0.8, 0.8, 0.8);
+  cairo_fill(cr);
+
+  cairo_restore(cr);
+
+  gdk_rgba_free(color);
+  pango_font_description_free(desc);
+  g_object_unref(layout);
+
+  const float arrow_h = fontsize;
+
+  /* draw the drop-down arrow for zoom menu */
+  cairo_move_to(cr, width - 0.95 * arrow_h, -0.9 * arrow_h - 2);
+  cairo_line_to(cr, width - 0.05 * arrow_h, -0.9 * arrow_h - 2);
+  cairo_line_to(cr, width - 0.5 * arrow_h, -0.1 * arrow_h - 2);
+  cairo_fill(cr);
 
   /* blit memsurface into widget */
   cairo_destroy(cr);
@@ -346,42 +439,42 @@ static gboolean _lib_navigation_draw_callback(GtkWidget *widget, cairo_t *crf, g
   cairo_paint(crf);
   cairo_surface_destroy(cst);
 
+  dt_show_times_f(&start, "[navigation]", "redraw");
+
   return TRUE;
 }
 
-void _lib_navigation_set_position(dt_lib_module_t *self, double x, double y, int wd, int ht)
+static void _lib_navigation_set_position(dt_lib_module_t *self, double x, double y, int alloc_wd, int alloc_ht)
 {
-  dt_lib_navigation_t *d = (dt_lib_navigation_t *)self->data;
+  dt_develop_t *dev = darktable.develop;
+  const dt_lib_navigation_t *d = (const dt_lib_navigation_t *)self->data;
+  if(!(dev && d->dragging && dev->roi.scaling > 1.f)) return;
 
-  dt_dev_zoom_t zoom = dt_control_get_dev_zoom();
-  int closeup = dt_control_get_dev_closeup();
-  float zoom_x = dt_control_get_dev_zoom_x();
-  float zoom_y = dt_control_get_dev_zoom_y();
+  // Compute size of navigation ROI in widget coordinates
+  int proc_wd, proc_ht;
+  dt_dev_get_processed_size(dev, &proc_wd, &proc_ht);
+  const float nav_img_scale = fminf(alloc_wd / (float)proc_wd, alloc_ht / (float)proc_ht);
+  const int nav_img_w = (int)((float)proc_wd * nav_img_scale);
+  const int nav_img_h = (int)((float)proc_ht * nav_img_scale);
+  
+  // Correct widget coordinates for margins
+  float fx = x - (alloc_wd - nav_img_w) * 0.5f;
+  float fy = y - (alloc_ht - nav_img_h) * 0.5f;
 
-  if(d->dragging && zoom != DT_ZOOM_FIT)
-  {
-    const int inset = DT_NAVIGATION_INSET;
-    const float width = wd - 2 * inset, height = ht - 2 * inset;
-    const dt_develop_t *dev = darktable.develop;
-    int iwd, iht;
-    dt_dev_get_processed_size(dev, &iwd, &iht);
-    zoom_x = fmaxf(
-        -.5,
-        fminf(((x - inset) / width - .5f) / (iwd * fminf(wd / (float)iwd, ht / (float)iht) / (float)wd), .5));
-    zoom_y = fmaxf(
-        -.5, fminf(((y - inset) / height - .5f) / (iht * fminf(wd / (float)iwd, ht / (float)iht) / (float)ht),
-                   .5));
-    dt_dev_check_zoom_bounds(darktable.develop, &zoom_x, &zoom_y, zoom, closeup, NULL, NULL);
-    dt_control_set_dev_zoom_x(zoom_x);
-    dt_control_set_dev_zoom_y(zoom_y);
+  // Convert widget coordinates to relative coordinates within navigation ROI
+  // and commit relative coordinates of the ROI center
+  fx /= (float)nav_img_w;
+  fy /= (float)nav_img_h;
+  dt_dev_check_zoom_pos_bounds(dev, &fx, &fy, NULL, NULL);
 
-    /* redraw myself */
-    gtk_widget_queue_draw(self->widget);
+  dev->roi.x = fx;
+  dev->roi.y = fy;
 
-    /* redraw pipe */
-    dt_dev_invalidate(darktable.develop);
-    dt_control_queue_redraw_center();
-  }
+  /* redraw myself */
+  gtk_widget_queue_draw(self->widget);
+
+  /* redraw pipe */
+  dt_dev_pixelpipe_change_zoom_main(darktable.develop);
 }
 
 static gboolean _lib_navigation_motion_notify_callback(GtkWidget *widget, GdkEventMotion *event,
@@ -391,97 +484,62 @@ static gboolean _lib_navigation_motion_notify_callback(GtkWidget *widget, GdkEve
   GtkAllocation allocation;
   gtk_widget_get_allocation(widget, &allocation);
   _lib_navigation_set_position(self, event->x, event->y, allocation.width, allocation.height);
-  gint x, y; // notify gtk for motion_hint.
-#if GTK_CHECK_VERSION(3, 20, 0)
-  gdk_window_get_device_position(event->window,
-      gdk_seat_get_pointer(gdk_display_get_default_seat(
-          gdk_window_get_display(event->window))),
-      &x, &y, 0);
-#else
-  gdk_window_get_device_position(event->window,
-                                 gdk_device_manager_get_client_pointer(
-                                     gdk_display_get_device_manager(gdk_window_get_display(event->window))),
-                                 &x, &y, NULL);
-#endif
   return TRUE;
 }
 
-static void _zoom_preset_change(uint64_t val)
+static void _zoom_preset_change(dt_lib_zoom_t zoom)
 {
-  // dt_lib_module_t *self = (dt_lib_module_t *)user_data;
   dt_develop_t *dev = darktable.develop;
-  if(!dev) return;
-  dt_dev_zoom_t zoom;
-  int closeup, procw, proch;
-  float zoom_x, zoom_y;
-  zoom = dt_control_get_dev_zoom();
-  closeup = dt_control_get_dev_closeup();
-  zoom_x = dt_control_get_dev_zoom_x();
-  zoom_y = dt_control_get_dev_zoom_y();
-  dt_dev_get_processed_size(dev, &procw, &proch);
-  float scale = 0;
-  closeup = 0;
-  if(val == 0u)
+  if(IS_NULL_PTR(dev)) return;
+
+  switch(zoom)
   {
-    scale = 0.5 * dt_dev_get_zoom_scale(dev, DT_ZOOM_FIT, 1.0, 0);
-    zoom = DT_ZOOM_FREE;
-  }
-  else if(val == 1u)
-  {
-    zoom = DT_ZOOM_FIT;
-    scale = dt_dev_get_zoom_scale(dev, DT_ZOOM_FIT, 1.0, 0);
-  }
-  else if(val == 2u)
-  {
-    scale = dt_dev_get_zoom_scale(dev, DT_ZOOM_1, 1.0, 0);
-    zoom = DT_ZOOM_1;
-  }
-  else if(val == 3u)
-  {
-    scale = dt_dev_get_zoom_scale(dev, DT_ZOOM_1, 1.0, 0);
-    zoom = DT_ZOOM_1;
-    closeup = 1;
-  }
-  else if(val == 4u)
-  {
-    scale = 0.5f;
-    zoom = DT_ZOOM_FREE;
-  }
-  else if(val == 5u)
-  {
-    scale = dt_dev_get_zoom_scale(dev, DT_ZOOM_1, 1.0, 0);
-    zoom = DT_ZOOM_1;
-    closeup = 4;
-  }
-  else if(val == 6u)
-  {
-    scale = dt_dev_get_zoom_scale(dev, DT_ZOOM_1, 1.0, 0);
-    zoom = DT_ZOOM_1;
-    closeup = 2;
-  }
-  else if(val == 7u)
-  {
-    scale = dt_dev_get_zoom_scale(dev, DT_ZOOM_1, 1.0, 0);
-    zoom = DT_ZOOM_1;
-    closeup = 3;
+    default:
+      dev->roi.scaling = dev->roi.natural_scale;
+      break;
+    case LIB_ZOOM_SMALL:
+      dev->roi.scaling = dev->roi.natural_scale * 0.33;
+      break;
+    case LIB_ZOOM_FIT:
+      dev->roi.scaling = dev->roi.natural_scale;
+      break;
+    case LIB_ZOOM_25:
+      dev->roi.scaling = 0.25;
+      break;
+    case LIB_ZOOM_33:
+      dev->roi.scaling = 0.33;
+      break;
+    case LIB_ZOOM_50:
+      dev->roi.scaling = 0.50;
+      break;
+    case LIB_ZOOM_100:
+      dev->roi.scaling = 1.;
+      break;
+    case LIB_ZOOM_200:
+      dev->roi.scaling = 2.;
+      break;
+    case LIB_ZOOM_400:
+      dev->roi.scaling = 4.;
+      break;
+    case LIB_ZOOM_800:
+      dev->roi.scaling = 8.;
+      break;
+    case LIB_ZOOM_1600:
+      dev->roi.scaling = 16.;
+      break;
   }
 
-  // zoom_x = (1.0/(scale*(1<<closeup)))*(zoom_x - .5f*dev->width )/procw;
-  // zoom_y = (1.0/(scale*(1<<closeup)))*(zoom_y - .5f*dev->height)/proch;
+  // Actual pixelpipe scaling is dev->roi.scaling * dev->roi.natural_scale,
+  // where dev->roi.natural_scale ensures the image fits within the viewport.
+  dev->roi.scaling /= dev->roi.natural_scale;
 
-  dt_dev_check_zoom_bounds(dev, &zoom_x, &zoom_y, zoom, closeup, NULL, NULL);
-  dt_control_set_dev_zoom_scale(scale);
-  dt_control_set_dev_zoom(zoom);
-  dt_control_set_dev_closeup(closeup);
-  dt_control_set_dev_zoom_x(zoom_x);
-  dt_control_set_dev_zoom_y(zoom_y);
-  dt_dev_invalidate(dev);
-  dt_control_queue_redraw();
+  dt_dev_check_zoom_pos_bounds(dev, &dev->roi.x, &dev->roi.y, NULL, NULL);
+  dt_dev_pixelpipe_change_zoom_main(dev);
 }
 
 static void _zoom_preset_callback(GtkButton *button, gpointer user_data)
 {
-  _zoom_preset_change((uint64_t)user_data);
+  _zoom_preset_change(GPOINTER_TO_INT(user_data));
 }
 
 static gboolean _lib_navigation_button_press_callback(GtkWidget *widget, GdkEventButton *event,
@@ -501,48 +559,51 @@ static gboolean _lib_navigation_button_press_callback(GtkWidget *widget, GdkEven
     GtkMenuShell *menu = GTK_MENU_SHELL(gtk_menu_new());
     GtkWidget *item;
 
-    item = gtk_menu_item_new_with_label(_("small"));
-    g_signal_connect(G_OBJECT(item), "activate", G_CALLBACK(_zoom_preset_callback), (gpointer)0);
+    item = gtk_menu_item_new_with_label(_("Small"));
+    g_signal_connect(G_OBJECT(item), "activate", G_CALLBACK(_zoom_preset_callback), GINT_TO_POINTER(LIB_ZOOM_SMALL));
     gtk_menu_shell_append(menu, item);
 
-    item = gtk_menu_item_new_with_label(_("fit to screen"));
-    g_signal_connect(G_OBJECT(item), "activate", G_CALLBACK(_zoom_preset_callback), (gpointer)1);
+    item = gtk_menu_item_new_with_label(_("Fit to screen"));
+    g_signal_connect(G_OBJECT(item), "activate", G_CALLBACK(_zoom_preset_callback), GINT_TO_POINTER(LIB_ZOOM_FIT));
+    gtk_menu_shell_append(menu, item);
+
+    item = gtk_menu_item_new_with_label(_("25%"));
+    g_signal_connect(G_OBJECT(item), "activate", G_CALLBACK(_zoom_preset_callback), GINT_TO_POINTER(LIB_ZOOM_25));
+    gtk_menu_shell_append(menu, item);
+
+    item = gtk_menu_item_new_with_label(_("33%"));
+    g_signal_connect(G_OBJECT(item), "activate", G_CALLBACK(_zoom_preset_callback), GINT_TO_POINTER(LIB_ZOOM_33));
     gtk_menu_shell_append(menu, item);
 
     item = gtk_menu_item_new_with_label(_("50%"));
-    g_signal_connect(G_OBJECT(item), "activate", G_CALLBACK(_zoom_preset_callback), (gpointer)4);
+    g_signal_connect(G_OBJECT(item), "activate", G_CALLBACK(_zoom_preset_callback), GINT_TO_POINTER(LIB_ZOOM_50));
     gtk_menu_shell_append(menu, item);
 
     item = gtk_menu_item_new_with_label(_("100%"));
-    g_signal_connect(G_OBJECT(item), "activate", G_CALLBACK(_zoom_preset_callback), (gpointer)2);
+    g_signal_connect(G_OBJECT(item), "activate", G_CALLBACK(_zoom_preset_callback), GINT_TO_POINTER(LIB_ZOOM_100));
     gtk_menu_shell_append(menu, item);
 
     item = gtk_menu_item_new_with_label(_("200%"));
-    g_signal_connect(G_OBJECT(item), "activate", G_CALLBACK(_zoom_preset_callback), (gpointer)3);
+    g_signal_connect(G_OBJECT(item), "activate", G_CALLBACK(_zoom_preset_callback), GINT_TO_POINTER(LIB_ZOOM_200));
     gtk_menu_shell_append(menu, item);
 
     item = gtk_menu_item_new_with_label(_("400%"));
-    g_signal_connect(G_OBJECT(item), "activate", G_CALLBACK(_zoom_preset_callback), (gpointer)6);
+    g_signal_connect(G_OBJECT(item), "activate", G_CALLBACK(_zoom_preset_callback), GINT_TO_POINTER(LIB_ZOOM_400));
     gtk_menu_shell_append(menu, item);
 
     item = gtk_menu_item_new_with_label(_("800%"));
-    g_signal_connect(G_OBJECT(item), "activate", G_CALLBACK(_zoom_preset_callback), (gpointer)7);
+    g_signal_connect(G_OBJECT(item), "activate", G_CALLBACK(_zoom_preset_callback), GINT_TO_POINTER(LIB_ZOOM_800));
     gtk_menu_shell_append(menu, item);
 
     item = gtk_menu_item_new_with_label(_("1600%"));
-    g_signal_connect(G_OBJECT(item), "activate", G_CALLBACK(_zoom_preset_callback), (gpointer)5);
+    g_signal_connect(G_OBJECT(item), "activate", G_CALLBACK(_zoom_preset_callback), GINT_TO_POINTER(LIB_ZOOM_1600));
     gtk_menu_shell_append(menu, item);
 
-    gtk_widget_show_all(GTK_WIDGET(menu));
-
-#if GTK_CHECK_VERSION(3, 22, 0)
-    gtk_menu_popup_at_pointer(GTK_MENU(menu), (GdkEvent *)event);
-#else
-    gtk_menu_popup(GTK_MENU(menu), NULL, NULL, NULL, NULL, 0, gtk_get_current_event_time());
-#endif
+    dt_gui_menu_popup(GTK_MENU(menu), NULL, 0, 0);
 
     return TRUE;
   }
+
   d->dragging = 1;
   _lib_navigation_set_position(self, event->x, event->y, w, h);
   return TRUE;
@@ -564,17 +625,8 @@ static gboolean _lib_navigation_leave_notify_callback(GtkWidget *widget, GdkEven
   return TRUE;
 }
 
-void init_key_accels(dt_lib_module_t *self)
-{
-  dt_accel_register_lib(self, NC_("accel", "toggle navigation thumbnail visibility"), GDK_KEY_N, GDK_CONTROL_MASK | GDK_SHIFT_MASK);
-}
-
-void connect_key_accels(dt_lib_module_t *self)
-{
-  dt_accel_connect_lib(self, "hide navigation thumbnail",
-                     g_cclosure_new(G_CALLBACK(_lib_navigation_collapse_callback), self, NULL));
-}
-
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

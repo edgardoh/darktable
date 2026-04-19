@@ -1,19 +1,29 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2010 johannes hanika.
-    copyright (c) 2011 henrik andersson.
-    copyright (c) 2014 LebedevRI.
-
+    Copyright (C) 2009-2011, 2016 johannes hanika.
+    Copyright (C) 2011 Henrik Andersson.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2013 Jérémy Rosen.
+    Copyright (C) 2013 Pascal de Bruijn.
+    Copyright (C) 2013 Thomas Pryds.
+    Copyright (C) 2013-2014 Ulrich Pegelow.
+    Copyright (C) 2014, 2016 Roman Lebedev.
+    Copyright (C) 2014-2017, 2019-2020 Tobias Ellinghaus.
+    Copyright (C) 2019, 2025-2026 Aurélien PIERRE.
+    Copyright (C) 2020 Hubert Kowalski.
+    Copyright (C) 2020 Pascal Obry.
+    Copyright (C) 2022 Martin Bařinka.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -30,7 +40,8 @@ DT_MODULE(1)
 
 int write_image(dt_imageio_module_data_t *data, const char *filename, const void *ivoid,
                 dt_colorspaces_color_profile_type_t over_type, const char *over_filename,
-                void *exif, int exif_len, int imgid, int num, int total, struct dt_dev_pixelpipe_t *pipe)
+                void *exif, int exif_len, int32_t imgid, int num, int total, struct dt_dev_pixelpipe_t *pipe,
+                const gboolean export_masks)
 {
   const dt_imageio_module_data_t *const pfm = data;
   int status = 0;
@@ -47,7 +58,7 @@ int write_image(dt_imageio_module_data_t *data, const char *filename, const void
     while((len + 1 + off) & 0xf) off++;
     while(off-- > 0) fprintf(f, "0");
     fprintf(f, "\n");
-    void *buf_line = dt_alloc_align(64, 3 * sizeof(float) * pfm->width);
+    void *buf_line = dt_pixelpipe_cache_alloc_align_float_cache((size_t)3 * pfm->width, 0);
     for(int j = 0; j < pfm->height; j++)
     {
       // NOTE: pfm has rows in reverse order
@@ -56,16 +67,16 @@ int write_image(dt_imageio_module_data_t *data, const char *filename, const void
       float *out = (float *)buf_line;
       for(int i = 0; i < pfm->width; i++, in += 4, out += 3)
       {
-        memcpy(out, in, 3 * sizeof(float));
+        memcpy(out, in, sizeof(float) * 3);
       }
       // INFO: per-line fwrite call seems to perform best. LebedevRI, 18.04.2014
-      int cnt = fwrite(buf_line, 3 * sizeof(float), pfm->width, f);
+      int cnt = fwrite(buf_line, sizeof(float) * 3, pfm->width, f);
       if(cnt != pfm->width)
         status = 1;
       else
         status = 0;
     }
-    dt_free_align(buf_line);
+    dt_pixelpipe_cache_free_align(buf_line);
     buf_line = NULL;
     fclose(f);
   }
@@ -85,7 +96,7 @@ void *get_params(dt_imageio_module_format_t *self)
 
 void free_params(dt_imageio_module_format_t *self, dt_imageio_module_data_t *params)
 {
-  free(params);
+  dt_free(params);
 }
 
 int set_params(dt_imageio_module_format_t *self, const void *params, int size)
@@ -135,6 +146,8 @@ void gui_reset(dt_imageio_module_format_t *self)
 {
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

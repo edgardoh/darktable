@@ -1,21 +1,31 @@
 /*
  *    This file is part of darktable,
- *    copyright (c) 2016 tobias ellinghaus.
- *
+ *    Copyright (C) 2016 johannes hanika.
+ *    Copyright (C) 2016-2017 Peter Budai.
+ *    Copyright (C) 2016 Roman Lebedev.
+ *    Copyright (C) 2016-2017 Tobias Ellinghaus.
+ *    Copyright (C) 2018 jothalha.
+ *    Copyright (C) 2020, 2023 Aurélien PIERRE.
+ *    Copyright (C) 2020 Heiko Bauke.
+ *    Copyright (C) 2020-2021 Pascal Obry.
+ *    Copyright (C) 2021 Ralf Brown.
+ *    Copyright (C) 2022 Martin Bařinka.
+ *    
  *    darktable is free software: you can redistribute it and/or modify
  *    it under the terms of the GNU General Public License as published by
  *    the Free Software Foundation, either version 3 of the License, or
  *    (at your option) any later version.
- *
+ *    
  *    darktable is distributed in the hope that it will be useful,
  *    but WITHOUT ANY WARRANTY; without even the implied warranty of
  *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  *    GNU General Public License for more details.
- *
+ *    
  *    You should have received a copy of the GNU General Public License
  *    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "common/darktable.h"
 #include <lcms2.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,12 +49,13 @@ typedef enum parser_state_t {
 
 void free_chart(chart_t *chart)
 {
-  if(!chart) return;
-  g_list_free_full(chart->f_list, free);
+  if(IS_NULL_PTR(chart)) return;
+  g_list_free_full(chart->f_list, dt_free_gpointer);
+  chart->f_list = NULL;
   if(chart->d_table) g_hash_table_unref(chart->d_table);
   if(chart->box_table) g_hash_table_unref(chart->box_table);
   if(chart->patch_sets) g_hash_table_unref(chart->patch_sets);
-  free(chart);
+  dt_free(chart);
 }
 
 static char *parse_string(char **c)
@@ -86,7 +97,7 @@ static int strinc(char *label, size_t buffer_size)
       default:
         (*c)++;
     }
-    if(!carry_over)
+    if(IS_NULL_PTR(carry_over))
       break;
     else if(c == label)
     {
@@ -99,15 +110,15 @@ static int strinc(char *label, size_t buffer_size)
   return 1;
 }
 
-void set_color(box_t *box, dt_colorspaces_color_profile_type_t color_space, float c0, float c1, float c2)
+void checker_set_color(box_t *box, dt_colorspaces_color_profile_type_t color_space, float c0, float c1, float c2)
 {
   box->color_space = color_space;
   box->color[0] = c0;
   box->color[1] = c1;
   box->color[2] = c2;
 
-  float Lab[3] = { c0, c1, c2 };
-  float XYZ[3] = { c0 * 0.01, c1 * 0.01, c2 * 0.01 };
+  dt_aligned_pixel_t Lab = { c0, c1, c2 };
+  dt_aligned_pixel_t XYZ = { c0 * 0.01, c1 * 0.01, c2 * 0.01 };
 
   switch(color_space)
   {
@@ -125,7 +136,7 @@ void set_color(box_t *box, dt_colorspaces_color_profile_type_t color_space, floa
 
 static void free_labels_list(gpointer data)
 {
-  g_list_free_full((GList *)data, g_free);
+  g_list_free_full((GList *)data, dt_free_gpointer);
 }
 
 // In some environments ERROR is already defined, ie: WIN32
@@ -147,7 +158,7 @@ chart_t *parse_cht(const char *filename)
   int lineno = 0;
 
   FILE *fp = g_fopen(filename, "rb");
-  if(!fp)
+  if(IS_NULL_PTR(fp))
   {
     fprintf(stderr, "error opening `%s'\n", filename);
     ERROR;
@@ -160,9 +171,9 @@ chart_t *parse_cht(const char *filename)
 
   // data gathered from the CHT file
   unsigned int n_boxes;
-  result->d_table = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, free);
-  result->box_table = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, free);
-  result->patch_sets = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, free_labels_list);
+  result->d_table = g_hash_table_new_full(g_str_hash, g_str_equal, dt_free_gpointer, dt_free_gpointer);
+  result->box_table = g_hash_table_new_full(g_str_hash, g_str_equal, dt_free_gpointer, dt_free_gpointer);
+  result->patch_sets = g_hash_table_new_full(g_str_hash, g_str_equal, dt_free_gpointer, free_labels_list);
 
   float x_min = FLT_MAX, x_max = FLT_MIN, y_min = FLT_MAX, y_max = FLT_MIN;
 
@@ -290,7 +301,7 @@ chart_t *parse_cht(const char *filename)
           x_min = MIN(x_min, xo);
           y_min = MIN(y_min, yo);
 
-          int x_steps = 1, y_steps = 1;
+          int y_steps = 1;
           size_t lxs_len = strlen(lxs), lxe_len = strlen(lxe), lys_len = strlen(lys), lye_len = strlen(lye);
           if(lxs_len > lxe_len || lys_len > lye_len) ERROR;
 
@@ -298,8 +309,8 @@ chart_t *parse_cht(const char *filename)
           const size_t x_label_size = lxe_len + 1;
           const size_t y_label_size = lye_len + 1;
 
-          char *x_label = malloc(x_label_size * sizeof(char));
-          char *y_label = malloc(y_label_size * sizeof(char));
+          char *x_label = malloc(x_label_size);
+          char *y_label = malloc(y_label_size);
 
           char *first_label = NULL, *last_label = NULL;
           GList *labels = NULL;
@@ -326,11 +337,12 @@ chart_t *parse_cht(const char *filename)
                   label = g_strconcat(x_label, y_label, NULL);
               }
 
-              if(!first_label) first_label = label;
+              if(IS_NULL_PTR(first_label)) first_label = label;
+              dt_free(last_label);
               last_label = label;
 
               // store it
-              box_t *box = (box_t *)calloc(1, sizeof(box_t));
+              box_t *box = calloc(1, sizeof(box_t));
               box->p.x = x;
               box->p.y = y;
               box->w = w;
@@ -345,22 +357,32 @@ chart_t *parse_cht(const char *filename)
               // increment in x direction
               if(!g_strcmp0(x_label, lxe)) break;
               x += xi;
-              x_steps++;
-              if(!strinc(x_label, x_label_size)) ERROR;
+              if(!strinc(x_label, x_label_size))
+              {
+                dt_free(y_label);
+                dt_free(x_label);
+                ERROR;
+              }
             }
             x_max = MAX(x_max, x + w);
             // increment in y direction
             if(!g_strcmp0(y_label, lye)) break;
             y += yi;
             y_steps++;
-            if(!strinc(y_label, y_label_size)) ERROR;
+            if(!strinc(y_label, y_label_size))
+            {
+              dt_free(y_label);
+              dt_free(x_label);
+              ERROR;
+            }
           }
           y_max = MAX(y_max, y + h);
-          if(kl == 'X' || kl == 'Y')
+          if((kl == 'X' || kl == 'Y') && first_label && last_label)
             g_hash_table_insert(result->patch_sets, g_strdup_printf("%s .. %s", first_label, last_label), labels);
 
-          free(y_label);
-          free(x_label);
+          dt_free(last_label);
+          dt_free(y_label);
+          dt_free(x_label);
         }
         else
           ERROR;
@@ -378,8 +400,7 @@ chart_t *parse_cht(const char *filename)
 #define SCALE_X(x) x = (x - x_min) / result->bb_w
 #define SCALE_Y(y) y = (y - y_min) / result->bb_h
 
-      GList *iter = result->f_list;
-      while(iter)
+      for(GList *iter = result->f_list; iter; iter = g_list_next(iter))
       {
         f_line_t *f = iter->data;
         for(int i = 0; i < 4; i++)
@@ -387,7 +408,6 @@ chart_t *parse_cht(const char *filename)
           SCALE_X(f->p[i].x);
           SCALE_Y(f->p[i].y);
         }
-        iter = g_list_next(iter);
       }
 
       GHashTableIter table_iter;
@@ -469,7 +489,7 @@ chart_t *parse_cht(const char *filename)
 
         char *label = parse_string(&c);
         box_t *box = (box_t *)g_hash_table_lookup(result->box_table, label);
-        if(!box) ERROR;
+        if(IS_NULL_PTR(box)) ERROR;
 
         if(c - line >= len) ERROR;
         float c0 = parse_double(&c);
@@ -477,7 +497,7 @@ chart_t *parse_cht(const char *filename)
         float c1 = parse_double(&c);
         if(c - line >= len) ERROR;
         float c2 = parse_double(&c);
-        set_color(box, color_space, c0, c1, c2);
+        checker_set_color(box, color_space, c0, c1, c2);
       }
       if(n_colors != 0) ERROR;
     }
@@ -506,7 +526,7 @@ int parse_it8(const char *filename, chart_t *chart)
 {
   int result = 1;
   cmsHANDLE hIT8 = cmsIT8LoadFromFile(NULL, filename);
-  if(!hIT8)
+  if(IS_NULL_PTR(hIT8))
   {
     fprintf(stderr, "error loading IT8 file `%s'\n", filename);
     goto error;
@@ -589,7 +609,7 @@ int parse_it8(const char *filename, chart_t *chart)
       goto error;
     }
 
-    set_color(box, color_space, cmsIT8GetDataDbl(hIT8, key, columns[0]), cmsIT8GetDataDbl(hIT8, key, columns[1]),
+    checker_set_color(box, color_space, cmsIT8GetDataDbl(hIT8, key, columns[0]), cmsIT8GetDataDbl(hIT8, key, columns[1]),
               cmsIT8GetDataDbl(hIT8, key, columns[2]));
   }
 
@@ -605,7 +625,8 @@ end:
 
 #undef MAX_LINE_LENGTH
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
-// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces
-// modified;
+// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

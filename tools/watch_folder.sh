@@ -1,19 +1,45 @@
-#!/bin/sh
-
+#!/bin/bash
+#   This file is part of darktable,
+#   Copyright (C) 2017, 2020 Heiko Bauke.
+#   Copyright (C) 2017 Tobias Ellinghaus.
+#   Copyright (C) 2021 lrkwz.
+#   
+#   darktable is free software: you can redistribute it and/or modify
+#   it under the terms of the GNU General Public License as published by
+#   the Free Software Foundation, either version 3 of the License, or
+#   (at your option) any later version.
+#   
+#   darktable is distributed in the hope that it will be useful,
+#   but WITHOUT ANY WARRANTY; without even the implied warranty of
+#   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#   GNU General Public License for more details.
+#   
+#   You should have received a copy of the GNU General Public License
+#   along with darktable.  If not, see <http://www.gnu.org/licenses/>.
+#   
+#   
+#   
+#   
+#   
+#   
+#   
+#   
+#   
+#   
 # MIT License
-#
+
 # Copyright (c) 2016-2017 Tobias Ellinghaus
-#
+
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the "Software"), to deal
 # in the Software without restriction, including without limitation the rights
 # to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
 # copies of the Software, and to permit persons to whom the Software is
 # furnished to do so, subject to the following conditions:
-#
+
 # The above copyright notice and this permission notice shall be included in all
 # copies or substantial portions of the Software.
-#
+
 # THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 # IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 # FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
@@ -21,18 +47,55 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-
+#   
 . "$(dirname "$0")/common.sh"
 
-if [ $# -ne 1 ]; then
+msg() {
+  echo >&2 -e "${1-}"
+}
+
+die() {
+  local msg=$1
+  local code=${2-1} # default exit status 1
+  msg "$msg"
+  exit "$code"
+}
+
+parse_params() {
+  # default values of variables set from params
+  recursive=0
+
+  while :; do
+    case "${1-}" in
+    -h | --help) usage ;;
+    -v | --verbose) set -x ;;
+    --no-color) NO_COLOR=1 ;;
+    -r | --recursice) recursive=1 ;; # example flag
+    -?*) die "Unknown option: $1" ;;
+    *) break ;;
+    esac
+    shift
+  done
+
+  args=("$@")
+
+  # check required params and arguments
+  [[ ${#args[@]} -eq 0 ]] && die "Missing script arguments"
+
+  return 0
+}
+
+parse_params "$@"
+
+if [ ${#args[@]} -ne 1 ]; then
   echo "This script watches a folder for new images and imports them into a running instance of darktable"
   echo "Usage: $0 <folder>"
   exit 1
 fi
 
-BASE_FOLDER=$(ReadLink "$1")
+BASE_FOLDER=$($ReadLink "${args[0]}")
 
-if [ ! -d "${BASE_FOLDER}"  ]; then
+if [ ! -d "${BASE_FOLDER}" ]; then
   echo "error accessing directory '$BASE_FOLDER'"
   exit 1
 fi
@@ -48,18 +111,20 @@ if [ $? -ne 0 ]; then
   echo "can't find 'inotifywait' in PATH"
   exit 1
 fi
+if [ recursive == 1 ]; then
+  INOTIFYWAIT=$INOTIFYWAIT -r
+fi
 
-HAVE_LUA=$("${DBUS_SEND}" --print-reply --type=method_call --dest=org.darktable.service /darktable org.freedesktop.DBus.Properties.Get string:org.darktable.service.Remote string:LuaEnabled 2> /dev/null)
+HAVE_LUA=$("${DBUS_SEND}" --print-reply --type=method_call --dest=org.darktable.service /darktable org.freedesktop.DBus.Properties.Get string:org.darktable.service.Remote string:LuaEnabled 2>/dev/null)
 if [ $? -ne 0 ]; then
   echo "darktable isn't running or DBUS isn't working properly"
   exit 1
 fi
 
-echo "${HAVE_LUA}" | grep "true$" > /dev/null
+echo "${HAVE_LUA}" | grep "true$" >/dev/null
 HAVE_LUA=$?
 
-cleanup()
-{
+cleanup() {
   "${DBUS_SEND}" --type=method_call --dest=org.darktable.service /darktable org.darktable.service.Remote.Lua string:"require('darktable').print('stopping to watch \`${BASE_FOLDER}\'')"
 }
 
@@ -71,8 +136,6 @@ if [ ${HAVE_LUA} -eq 0 ]; then
 else
   echo "darktable doesn't seem to support Lua, loading images directly. This results in better error handling but might interrupt the workflow"
 fi
-
-
 
 "${INOTIFYWAIT}" --monitor "${BASE_FOLDER}" --event close_write --excludei ".*\.xmp$" |
   while read -r path event file; do

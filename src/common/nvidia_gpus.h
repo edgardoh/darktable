@@ -1,17 +1,26 @@
 /*
     This file is part of darktable,
-    copyright (c) 2012 johannes hanika.
-
+    Copyright (C) 2012-2013 johannes hanika.
+    Copyright (C) 2012-2014 Ulrich Pegelow.
+    Copyright (C) 2013 David Polák.
+    Copyright (C) 2013 Richard Levitte.
+    Copyright (C) 2013-2014, 2016 Tobias Ellinghaus.
+    Copyright (C) 2014 parafin.
+    Copyright (C) 2019 jakubfi.
+    Copyright (C) 2020 Pascal Obry.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2025 Aurélien PIERRE.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -27,7 +36,7 @@
 // (and we hope newer gpus will all do that)
 static const char *nvidia_gpus[] = {
   // clang-format off
-  
+
   "Tesla C2075", "2.0",
   "Tesla C2050/C2070", "2.0",
   "Tesla C1060", "1.3",
@@ -251,19 +260,19 @@ static const char *nvidia_gpus[] = {
   "GeForce G 103M", "1.1",
   "ION", "1.0",
   NULL, NULL
-  
+
   // clang-format on
 };
 #endif
 
-int dt_nvidia_gpu_supports_sm_20(const char *model)
+static int dt_nvidia_gpu_supports_sm_20(const char *model)
 {
 #ifdef __APPLE__
   // on Mac OSX the OpenCL driver does not seem to support inline asm - even with recent NVIDIA GPUs
   return 0;
 #else
   int i = 0;
-  while(nvidia_gpus[2 * i] != NULL)
+  while(!IS_NULL_PTR(nvidia_gpus[2 * i]))
   {
     if(!strcasecmp(model, nvidia_gpus[2 * i]))
     {
@@ -276,6 +285,8 @@ int dt_nvidia_gpu_supports_sm_20(const char *model)
   return 1;
 #endif
 }
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

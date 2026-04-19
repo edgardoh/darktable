@@ -1,17 +1,23 @@
 /*
   This file is part of darktable,
-  copyright (c) 2016 Ulrich Pegelow.
-
+  Copyright (C) 2016 Tobias Ellinghaus.
+  Copyright (C) 2016 Ulrich Pegelow.
+  Copyright (C) 2017 luzpaz.
+  Copyright (C) 2020 Hubert Kowalski.
+  Copyright (C) 2020 Pascal Obry.
+  Copyright (C) 2022 Martin Bařinka.
+  Copyright (C) 2023, 2025 Aurélien PIERRE.
+  
   darktable is free software: you can redistribute it and/or modify
   it under the terms of the GNU General Public License as published by
   the Free Software Foundation, either version 3 of the License, or
   (at your option) any later version.
-
+  
   darktable is distributed in the hope that it will be useful,
   but WITHOUT ANY WARRANTY; without even the implied warranty of
   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
   GNU General Public License for more details.
-
+  
   You should have received a copy of the GNU General Public License
   along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -24,8 +30,7 @@
  *      add additional argument to objfun for arbitrary parameters
  *      simplex() returns number of used iterations instead of min value
  *      maximum number of iterations as function parameter
- *      make interface function simplex() static
- *      initialize i and j to avoid compiler warnings
+ *      make interface function simplex() static  *      initialize i and j to avoid compiler warnings
  *      comment out printing of status inormation
  *      reformat according to darktable's clang standards
  */
@@ -86,7 +91,6 @@ static int simplex(double (*objfunc)(double[], void *params), double start[], in
   int vg; /* vertex with largest value */
 
   int i = 0, j = 0, m, row;
-  int k;   /* track the number of function evaluations */
   int itr; /* track the number of iterations */
 
   double **v;    /* holds vertices of simplex */
@@ -106,17 +110,17 @@ static int simplex(double (*objfunc)(double[], void *params), double start[], in
   /* dynamically allocate arrays */
 
   /* allocate the rows of the arrays */
-  v = (double **)malloc((n + 1) * sizeof(double *));
-  f = (double *)malloc((n + 1) * sizeof(double));
-  vr = (double *)malloc(n * sizeof(double));
-  ve = (double *)malloc(n * sizeof(double));
-  vc = (double *)malloc(n * sizeof(double));
-  vm = (double *)malloc(n * sizeof(double));
+  v = (double **)malloc(sizeof(double *) * (n + 1));
+  f = (double *)malloc(sizeof(double) * (n + 1));
+  vr = (double *)malloc(sizeof(double) * n);
+  ve = (double *)malloc(sizeof(double) * n);
+  vc = (double *)malloc(sizeof(double) * n);
+  vm = (double *)malloc(sizeof(double) * n);
 
   /* allocate the columns of the arrays */
   for(i = 0; i <= n; i++)
   {
-    v[i] = (double *)malloc(n * sizeof(double));
+    v[i] = (double *)malloc(sizeof(double) * n);
   }
 
   /* create the initial simplex */
@@ -145,7 +149,7 @@ static int simplex(double (*objfunc)(double[], void *params), double start[], in
     }
   }
 
-  if(constrain != NULL)
+  if(!IS_NULL_PTR(constrain))
   {
     constrain(v[j], n);
   }
@@ -155,7 +159,6 @@ static int simplex(double (*objfunc)(double[], void *params), double start[], in
     f[j] = objfunc(v[j], params);
   }
 
-  k = n + 1;
 #if 0
   /* print out the initial values */
   printf("Initial Values\n");
@@ -221,12 +224,11 @@ static int simplex(double (*objfunc)(double[], void *params), double start[], in
       /*vr[j] = (1+NMS_ALPHA)*vm[j] - NMS_ALPHA*v[vg][j];*/
       vr[j] = vm[j] + NMS_ALPHA * (vm[j] - v[vg][j]);
     }
-    if(constrain != NULL)
+    if(!IS_NULL_PTR(constrain))
     {
       constrain(vr, n);
     }
     fr = objfunc(vr, params);
-    k++;
 
     if(fr < f[vh] && fr >= f[vs])
     {
@@ -245,12 +247,11 @@ static int simplex(double (*objfunc)(double[], void *params), double start[], in
         /*ve[j] = NMS_GAMMA*vr[j] + (1-NMS_GAMMA)*vm[j];*/
         ve[j] = vm[j] + NMS_GAMMA * (vr[j] - vm[j]);
       }
-      if(constrain != NULL)
+      if(!IS_NULL_PTR(constrain))
       {
         constrain(ve, n);
       }
       fe = objfunc(ve, params);
-      k++;
 
       /* by making fe < fr as opposed to fe < f[vs],
          Rosenbrocks function takes 63 iterations as opposed
@@ -285,12 +286,11 @@ static int simplex(double (*objfunc)(double[], void *params), double start[], in
           /*vc[j] = NMS_BETA*v[vg][j] + (1-NMS_BETA)*vm[j];*/
           vc[j] = vm[j] + NMS_BETA * (vr[j] - vm[j]);
         }
-        if(constrain != NULL)
+        if(!IS_NULL_PTR(constrain))
         {
           constrain(vc, n);
         }
         fc = objfunc(vc, params);
-        k++;
       }
       else
       {
@@ -300,12 +300,11 @@ static int simplex(double (*objfunc)(double[], void *params), double start[], in
           /*vc[j] = NMS_BETA*v[vg][j] + (1-NMS_BETA)*vm[j];*/
           vc[j] = vm[j] - NMS_BETA * (vm[j] - v[vg][j]);
         }
-        if(constrain != NULL)
+        if(!IS_NULL_PTR(constrain))
         {
           constrain(vc, n);
         }
         fc = objfunc(vc, params);
-        k++;
       }
 
 
@@ -334,18 +333,16 @@ static int simplex(double (*objfunc)(double[], void *params), double start[], in
             }
           }
         }
-        if(constrain != NULL)
+        if(!IS_NULL_PTR(constrain))
         {
           constrain(v[vg], n);
         }
         f[vg] = objfunc(v[vg], params);
-        k++;
-        if(constrain != NULL)
+        if(!IS_NULL_PTR(constrain))
         {
           constrain(v[vh], n);
         }
         f[vh] = objfunc(v[vh], params);
-        k++;
       }
     }
 #if 0
@@ -393,9 +390,7 @@ static int simplex(double (*objfunc)(double[], void *params), double start[], in
     start[j] = v[vs][j];
   }
   double min = objfunc(v[vs], params);
-  k++;
   printf("The minimum value is %f\n", min);
-  printf("%d Function Evaluations\n", k);
   printf("%d Iterations through program\n", itr);
 #else
   for(j = 0; j < n; j++)
@@ -403,16 +398,16 @@ static int simplex(double (*objfunc)(double[], void *params), double start[], in
     start[j] = v[vs][j];
   }
 #endif
-  free(f);
-  free(vr);
-  free(ve);
-  free(vc);
-  free(vm);
+  dt_free(f);
+  dt_free(vr);
+  dt_free(ve);
+  dt_free(vc);
+  dt_free(vm);
   for(i = 0; i <= n; i++)
   {
-    free(v[i]);
+    dt_free(v[i]);
   }
-  free(v);
+  dt_free(v);
   return itr;
 }
 
@@ -420,6 +415,8 @@ static int simplex(double (*objfunc)(double[], void *params), double start[], in
  * end of nmsimplex code
  *==================================================================================*/
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

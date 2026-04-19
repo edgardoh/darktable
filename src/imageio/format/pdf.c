@@ -1,17 +1,29 @@
 /*
  *    This file is part of darktable,
- *    copyright (c) 2015 tobias ellinghaus.
- *
+ *    Copyright (C) 2015 Jérémy Rosen.
+ *    Copyright (C) 2015-2017, 2019-2020 Tobias Ellinghaus.
+ *    Copyright (C) 2016 Roman Lebedev.
+ *    Copyright (C) 2019, 2022, 2025-2026 Aurélien PIERRE.
+ *    Copyright (C) 2019 jakubfi.
+ *    Copyright (C) 2019 Philippe Weyland.
+ *    Copyright (C) 2020 Andreas Schneider.
+ *    Copyright (C) 2020-2022 Diederik Ter Rahe.
+ *    Copyright (C) 2020 Hubert Kowalski.
+ *    Copyright (C) 2020-2021 Pascal Obry.
+ *    Copyright (C) 2021 Ralf Brown.
+ *    Copyright (C) 2022 Martin Bařinka.
+ *    Copyright (C) 2024 Alynx Zhou.
+ *    
  *    darktable is free software: you can redistribute it and/or modify
  *    it under the terms of the GNU General Public License as published by
  *    the Free Software Foundation, either version 3 of the License, or
  *    (at your option) any later version.
- *
+ *    
  *    darktable is distributed in the hope that it will be useful,
  *    but WITHOUT ANY WARRANTY; without even the implied warranty of
  *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  *    GNU General Public License for more details.
- *
+ *    
  *    You should have received a copy of the GNU General Public License
  *    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
  */
@@ -120,73 +132,9 @@ typedef struct dt_imageio_pdf_t
 
 // clang-format on
 
-#ifdef USE_LUA
-static int orientation_member(lua_State *L)
-{
-  dt_imageio_pdf_t *d = (dt_imageio_pdf_t *)lua_touserdata(L,1);
-  dt_lua_orientation_t orientation;
-  if(lua_gettop(L) != 3)
-  {
-    if(d->params.orientation == ORIENTATION_LANDSCAPE) {
-      orientation = GTK_ORIENTATION_HORIZONTAL;
-    } else {
-      orientation = GTK_ORIENTATION_VERTICAL;
-    }
-    luaA_push(L,dt_lua_orientation_t,&orientation);
-    return 1;
-  }
-  else
-  {
-    luaA_to(L,dt_lua_orientation_t,&orientation,3);
-    if(orientation == GTK_ORIENTATION_HORIZONTAL) {
-      d->params.orientation = ORIENTATION_LANDSCAPE;
-    } else {
-      d->params.orientation = ORIENTATION_PORTRAIT;
-    }
-    return 0;
-  }
-}
-
-
 void init(dt_imageio_module_format_t *self)
 {
-  lua_State* L = darktable.lua_state.state ;
-
-  luaA_enum(L, _pdf_pages_t);
-  luaA_enum_value_name(L, _pdf_pages_t, PAGES_ALL, "all");
-  luaA_enum_value_name(L, _pdf_pages_t, PAGES_SINGLE, "single");
-  luaA_enum_value_name(L, _pdf_pages_t, PAGES_CONTACT, "contact");
-
-  luaA_enum(L, _pdf_mode_t);
-  luaA_enum_value_name(L, _pdf_mode_t, MODE_NORMAL, "normal");
-  luaA_enum_value_name(L, _pdf_mode_t, MODE_DRAFT, "draft");
-  luaA_enum_value_name(L, _pdf_mode_t, MODE_DEBUG, "debug");
-
-  luaA_enum(L, dt_pdf_stream_encoder_t);
-  luaA_enum_value_name(L, dt_pdf_stream_encoder_t, DT_PDF_STREAM_ENCODER_ASCII_HEX, "uncompressed");
-  luaA_enum_value_name(L, dt_pdf_stream_encoder_t, DT_PDF_STREAM_ENCODER_FLATE, "deflate");
-
-  dt_lua_register_module_member_indirect(L, self, dt_imageio_pdf_t, params,dt_imageio_pdf_params_t,title, char_128);
-  dt_lua_register_module_member_indirect(L, self, dt_imageio_pdf_t, params,dt_imageio_pdf_params_t,size, char_64);
-  dt_lua_register_module_member_indirect(L, self, dt_imageio_pdf_t, params,dt_imageio_pdf_params_t,border, char_64);
-  dt_lua_register_module_member_indirect(L, self, dt_imageio_pdf_t, params,dt_imageio_pdf_params_t,dpi, float);
-  dt_lua_register_module_member_indirect(L, self, dt_imageio_pdf_t, params,dt_imageio_pdf_params_t,rotate, bool);
-  dt_lua_register_module_member_indirect(L, self, dt_imageio_pdf_t, params,dt_imageio_pdf_params_t,pages, _pdf_pages_t);
-  dt_lua_register_module_member_indirect(L, self, dt_imageio_pdf_t, params,dt_imageio_pdf_params_t,icc, bool);
-  dt_lua_register_module_member_indirect(L, self, dt_imageio_pdf_t, params,dt_imageio_pdf_params_t,mode, _pdf_mode_t);
-  dt_lua_register_module_member_indirect(L, self, dt_imageio_pdf_t, params,dt_imageio_pdf_params_t,compression, dt_pdf_stream_encoder_t);
-
-
-
-  lua_pushcfunction(L, orientation_member);
-  dt_lua_type_register_type(L, self->parameter_lua_type, "orientation");
 }
-#else // USE_LUA
-void init(dt_imageio_module_format_t *self)
-{
-  // we need an empty init, even when compiled without Lua
-}
-#endif // USE_LUA
 
 void cleanup(dt_imageio_module_format_t *self)
 {
@@ -234,7 +182,8 @@ static int _paper_size(dt_imageio_pdf_params_t *d, float *page_width, float *pag
 
 int write_image(dt_imageio_module_data_t *data, const char *filename, const void *in,
                 dt_colorspaces_color_profile_type_t over_type, const char *over_filename,
-                void *exif, int exif_len, int imgid, int num, int total, struct dt_dev_pixelpipe_t *pipe)
+                void *exif, int exif_len, int32_t imgid, int num, int total, struct dt_dev_pixelpipe_t *pipe,
+                const gboolean export_masks)
 {
   dt_imageio_pdf_t *d = (dt_imageio_pdf_t *)data;
 
@@ -252,7 +201,7 @@ int write_image(dt_imageio_module_data_t *data, const char *filename, const void
 
 
     dt_pdf_t *pdf = dt_pdf_start(filename, page_width, page_height, page_dpi, compression);
-    if(!pdf)
+    if(IS_NULL_PTR(pdf))
     {
       fprintf(stderr, "[imageio_format_pdf] could not export to file: `%s'!\n", filename);
       dt_control_log(_("could not export to file `%s'!"), filename);
@@ -272,7 +221,7 @@ int write_image(dt_imageio_module_data_t *data, const char *filename, const void
   if(imgid > 0 && d->params.icc && d->params.mode == MODE_NORMAL)
   {
     // get the id of the profile
-    const dt_colorspaces_color_profile_t *profile = dt_colorspaces_get_output_profile(imgid, over_type, over_filename);
+    const dt_colorspaces_color_profile_t *profile = dt_colorspaces_get_output_profile(imgid, &over_type, over_filename);
 
     // look it up in the list
     for(GList *iter = d->icc_profiles; iter; iter = g_list_next(iter))
@@ -290,10 +239,10 @@ int write_image(dt_imageio_module_data_t *data, const char *filename, const void
       cmsSaveProfileToMem(profile->profile, 0, &len);
       if(len > 0)
       {
-        unsigned char *buf = malloc(len * sizeof(unsigned char));
+        unsigned char *buf = malloc(sizeof(unsigned char) * len);
         cmsSaveProfileToMem(profile->profile, buf, &len);
         icc_id = dt_pdf_add_icc_from_data(d->pdf, buf, len);
-        free(buf);
+        dt_free(buf);
         _pdf_icc_t *icc = (_pdf_icc_t *)malloc(sizeof(_pdf_icc_t));
         icc->profile = profile;
         icc->icc_id = icc_id;
@@ -311,7 +260,9 @@ int write_image(dt_imageio_module_data_t *data, const char *filename, const void
   {
     if(d->params.bpp == 8)
     {
-      image_data = malloc(data->width * data->height * 3);
+      image_data = dt_pixelpipe_cache_alloc_align_cache(
+          (size_t)3 * data->width * data->height,
+          0);
       const uint8_t *in_ptr = (const uint8_t *)in;
       uint8_t *out_ptr = (uint8_t *)image_data;
       for(int y = 0; y < data->height; y++)
@@ -322,7 +273,9 @@ int write_image(dt_imageio_module_data_t *data, const char *filename, const void
     }
     else
     {
-      image_data = malloc(data->width * data->height * 3 * sizeof(uint16_t));
+      image_data = dt_pixelpipe_cache_alloc_align_cache(
+          sizeof(uint16_t) * 3 * data->width * data->height,
+          0);
       const uint16_t *in_ptr = (const uint16_t *)in;
       uint16_t *out_ptr = (uint16_t *)image_data;
       for(int y = 0; y < data->height; y++)
@@ -338,7 +291,7 @@ int write_image(dt_imageio_module_data_t *data, const char *filename, const void
 
   dt_pdf_image_t *image = dt_pdf_add_image(d->pdf, image_data, d->params.global.width, d->params.global.height, d->params.bpp, icc_id, d->page_border);
 
-  free(image_data);
+  dt_pixelpipe_cache_free_align(image_data);
 
   d->images = g_list_append(d->images, image);
 
@@ -347,22 +300,20 @@ int write_image(dt_imageio_module_data_t *data, const char *filename, const void
   if(num == total)
   {
     int n_images = g_list_length(d->images);
-    dt_pdf_page_t **pages = malloc(n_images * sizeof(dt_pdf_page_t *));
+    dt_pdf_page_t **pages = malloc(sizeof(dt_pdf_page_t *) * n_images);
 
     gboolean outline_mode = d->params.mode != MODE_NORMAL;
     gboolean show_bb = d->params.mode == MODE_DEBUG;
 
     // add a page for every image
-    GList *iter = d->images;
     int i = 0;
-    while(iter)
+    for(const GList *iter = d->images; iter; iter = g_list_next(iter))
     {
       dt_pdf_image_t *page = (dt_pdf_image_t *)iter->data;
       page->outline_mode = outline_mode;
       page->show_bb = show_bb;
       page->rotate_to_fit = d->params.rotate;
       pages[i] = dt_pdf_add_page(d->pdf, &page, 1);
-      iter = g_list_next(iter);
       i++;
     }
 
@@ -372,11 +323,13 @@ int write_image(dt_imageio_module_data_t *data, const char *filename, const void
     dt_pdf_finish(d->pdf, pages, n_images);
 
     // we allocated the images and pages. the main pdf object gets free'ed in dt_pdf_finish().
-    g_list_free_full(d->images, free);
-    for(i = 0; i < n_images; i++) free(pages[i]);
-    free(pages);
-    g_free(d->actual_filename);
-    g_list_free_full(d->icc_profiles, free);
+    g_list_free_full(d->images, dt_free_gpointer);
+    d->images = NULL;
+    for(i = 0; i < n_images; i++) dt_free(pages[i]);
+    dt_free(pages);
+    dt_free(d->actual_filename);
+    g_list_free_full(d->icc_profiles, dt_free_gpointer);
+    d->icc_profiles = NULL;
 
     d->pdf = NULL;
     d->images = NULL;
@@ -445,7 +398,7 @@ static void _set_paper_size(dt_imageio_module_format_t *self, const char *text)
 {
   pdf_t *d = (pdf_t *)self->gui_data;
 
-  if(text == NULL || *text == '\0')
+  if(IS_NULL_PTR(text) || *text == '\0')
   {
     _set_paper_size(self, dt_pdf_paper_sizes[0].name);
     return;
@@ -453,20 +406,15 @@ static void _set_paper_size(dt_imageio_module_format_t *self, const char *text)
 
   g_signal_handlers_block_by_func(d->size, size_toggle_callback, self);
 
-  const GList *entries = dt_bauhaus_combobox_get_entries(d->size);
   int pos = 0;
-
-  while(entries)
+  for(; pos < dt_bauhaus_combobox_length(d->size); pos++)
   {
-    const dt_bauhaus_combobox_entry_t *entry = (dt_bauhaus_combobox_entry_t *)entries->data;
     if((pos < dt_pdf_paper_sizes_n && !strcasecmp(text, dt_pdf_paper_sizes[pos].name))
-        || !strcasecmp(text, entry->label))
+        || !strcasecmp(text, dt_bauhaus_combobox_get_entry(d->size, pos)))
       break;
-    pos++;
-    entries = g_list_next(entries);
   }
 
-  if(entries)
+  if(pos < dt_bauhaus_combobox_length(d->size))
   {
     // we jumped out of the loop -> found it
     dt_bauhaus_combobox_set(d->size, pos);
@@ -495,7 +443,7 @@ static void _set_paper_size(dt_imageio_module_format_t *self, const char *text)
         else
           _set_paper_size(self, dt_pdf_paper_sizes[0].name);
 
-        g_free(old_size);
+        dt_free(old_size);
       }
     }
   }
@@ -575,35 +523,31 @@ void gui_init(dt_imageio_module_format_t *self)
   gtk_grid_set_row_spacing(grid, DT_PIXEL_APPLY_DPI(5));
   gtk_grid_set_column_spacing(grid, DT_PIXEL_APPLY_DPI(8));
 
-  GtkWidget *widget;
   int line = 0;
 
   // title
 
-  widget = gtk_label_new(_("title"));
-  gtk_widget_set_halign(widget, GTK_ALIGN_START);
-  g_object_set(G_OBJECT(widget), "xalign", 0.0, (gchar *)0);
-  gtk_grid_attach(grid, widget, 0, ++line, 1, 1);
+  gtk_grid_attach(grid, dt_ui_label_new(_("title")), 0, ++line, 1, 1);
 
   d->title = GTK_ENTRY(gtk_entry_new());
+  dt_accels_disconnect_on_text_input(GTK_WIDGET(d->title));
   gtk_entry_set_placeholder_text(d->title, "untitled");
+  gtk_entry_set_width_chars(d->title, 5);
   gtk_widget_set_hexpand(GTK_WIDGET(d->title), TRUE);
   gtk_grid_attach(grid, GTK_WIDGET(d->title), 1, line, 1, 1);
-  dt_gui_key_accel_block_on_focus_connect(GTK_WIDGET(d->title));
   gtk_widget_set_tooltip_text(GTK_WIDGET(d->title), _("enter the title of the pdf"));
-  gchar *str = dt_conf_get_string("plugins/imageio/format/pdf/title");
+  const char *str = dt_conf_get_string_const("plugins/imageio/format/pdf/title");
   if(str)
   {
     gtk_entry_set_text(GTK_ENTRY(d->title), str);
-    g_free(str);
   }
   g_signal_connect(G_OBJECT(d->title), "changed", G_CALLBACK(title_changed_callback), self);
 
   // paper size
 
-  d->size = dt_bauhaus_combobox_new(NULL);
+  d->size = dt_bauhaus_combobox_new(darktable.bauhaus, DT_GUI_MODULE(NULL));
   dt_bauhaus_combobox_set_editable(d->size, 1);
-  dt_bauhaus_widget_set_label(d->size, NULL, _("paper size"));
+  dt_bauhaus_widget_set_label(d->size, N_("paper size"));
   for(int i = 0; dt_pdf_paper_sizes[i].name; i++)
     dt_bauhaus_combobox_add(d->size, _(dt_pdf_paper_sizes[i].name));
   gtk_grid_attach(grid, GTK_WIDGET(d->size), 0, ++line, 2, 1);
@@ -611,14 +555,14 @@ void gui_init(dt_imageio_module_format_t *self)
   gtk_widget_set_tooltip_text(d->size, _("paper size of the pdf\neither one from the list or "
                                          "\"<width> [unit] x <height> <unit>\n"
                                          "example: 210 mm x 2.97 cm"));
-  str = dt_conf_get_string("plugins/imageio/format/pdf/size");
-  _set_paper_size(self, str);
-  g_free(str);
+  gchar *size_str = dt_conf_get_string("plugins/imageio/format/pdf/size");
+  _set_paper_size(self, size_str);
+  dt_free(size_str);
 
   // orientation
 
-  d->orientation = dt_bauhaus_combobox_new(NULL);
-  dt_bauhaus_widget_set_label(d->orientation, NULL, _("page orientation"));
+  d->orientation = dt_bauhaus_combobox_new(darktable.bauhaus, DT_GUI_MODULE(NULL));
+  dt_bauhaus_widget_set_label(d->orientation, N_("page orientation"));
   dt_bauhaus_combobox_add(d->orientation, _("portrait"));
   dt_bauhaus_combobox_add(d->orientation, _("landscape"));
   gtk_grid_attach(grid, GTK_WIDGET(d->orientation), 0, ++line, 2, 1);
@@ -628,44 +572,37 @@ void gui_init(dt_imageio_module_format_t *self)
 
   // border
 
-  widget = gtk_label_new(_("border"));
-  gtk_widget_set_halign(widget, GTK_ALIGN_START);
-  g_object_set(G_OBJECT(widget), "xalign", 0.0, (gchar *)0);
-  gtk_grid_attach(grid, widget, 0, ++line, 1, 1);
+  gtk_grid_attach(grid, dt_ui_label_new(_("border")), 0, ++line, 1, 1);
 
   d->border = GTK_ENTRY(gtk_entry_new());
+  dt_accels_disconnect_on_text_input(GTK_WIDGET(d->border));
+  gtk_entry_set_width_chars(d->border, 5);
   gtk_entry_set_max_length(d->border, sizeof(((dt_imageio_pdf_params_t *)NULL)->border) - 1);
   gtk_entry_set_placeholder_text(d->border, "0 mm");
   gtk_grid_attach(grid, GTK_WIDGET(d->border), 1, line, 1, 1);
-  dt_gui_key_accel_block_on_focus_connect(GTK_WIDGET(d->border));
   gtk_widget_set_tooltip_text(GTK_WIDGET(d->border), _("empty space around the pdf\n"
                                                        "format: size + unit\nexamples: 10 mm, 1 inch"));
-  str = dt_conf_get_string("plugins/imageio/format/pdf/border");
+  str = dt_conf_get_string_const("plugins/imageio/format/pdf/border");
   if(str)
   {
     gtk_entry_set_text(GTK_ENTRY(d->border), str);
-    g_free(str);
   }
   g_signal_connect(G_OBJECT(d->border), "changed", G_CALLBACK(border_changed_callback), self);
 
   // dpi
 
-  widget = gtk_label_new(_("dpi"));
-  gtk_widget_set_halign(widget, GTK_ALIGN_START);
-  g_object_set(G_OBJECT(widget), "xalign", 0.0, (gchar *)0);
-  gtk_grid_attach(grid, widget, 0, ++line, 1, 1);
+  gtk_grid_attach(grid, dt_ui_label_new(_("dpi")), 0, ++line, 1, 1);
 
   d->dpi = GTK_SPIN_BUTTON(gtk_spin_button_new_with_range(1, 5000, 1));
   gtk_grid_attach(grid, GTK_WIDGET(d->dpi), 1, line, 1, 1);
-  dt_gui_key_accel_block_on_focus_connect(GTK_WIDGET(d->dpi));
   gtk_widget_set_tooltip_text(GTK_WIDGET(d->dpi), _("dpi of the images inside the pdf"));
   gtk_spin_button_set_value(d->dpi, dt_conf_get_float("plugins/imageio/format/pdf/dpi"));
   g_signal_connect(G_OBJECT(d->dpi), "value-changed", G_CALLBACK(dpi_changed_callback), self);
 
   // rotate images yes|no
 
-  d->rotate = dt_bauhaus_combobox_new(NULL);
-  dt_bauhaus_widget_set_label(d->rotate, NULL, _("rotate images"));
+  d->rotate = dt_bauhaus_combobox_new(darktable.bauhaus, DT_GUI_MODULE(NULL));
+  dt_bauhaus_widget_set_label(d->rotate, N_("rotate images"));
   dt_bauhaus_combobox_add(d->rotate, _("no"));
   dt_bauhaus_combobox_add(d->rotate, _("yes"));
   gtk_grid_attach(grid, GTK_WIDGET(d->rotate), 0, ++line, 2, 1);
@@ -676,8 +613,8 @@ void gui_init(dt_imageio_module_format_t *self)
 
   // pages all|single images|contact sheet
 
-  d->pages = dt_bauhaus_combobox_new(NULL);
-  dt_bauhaus_widget_set_label(d->pages, NULL, _("TODO: pages"));
+  d->pages = dt_bauhaus_combobox_new(darktable.bauhaus, DT_GUI_MODULE(NULL));
+  dt_bauhaus_widget_set_label(d->pages, N_("TODO: pages"));
   dt_bauhaus_combobox_add(d->pages, _("all"));
   dt_bauhaus_combobox_add(d->pages, _("single images"));
   dt_bauhaus_combobox_add(d->pages, _("contact sheet"));
@@ -689,8 +626,8 @@ void gui_init(dt_imageio_module_format_t *self)
 
   // embedded icc profile yes|no
 
-  d->icc = dt_bauhaus_combobox_new(NULL);
-  dt_bauhaus_widget_set_label(d->icc, NULL, _("embed icc profiles"));
+  d->icc = dt_bauhaus_combobox_new(darktable.bauhaus, DT_GUI_MODULE(NULL));
+  dt_bauhaus_widget_set_label(d->icc, N_("embed icc profiles"));
   dt_bauhaus_combobox_add(d->icc, _("no"));
   dt_bauhaus_combobox_add(d->icc, _("yes"));
   gtk_grid_attach(grid, GTK_WIDGET(d->icc), 0, ++line, 2, 1);
@@ -700,8 +637,8 @@ void gui_init(dt_imageio_module_format_t *self)
 
   // bpp
 
-  d->bpp = dt_bauhaus_combobox_new(NULL);
-  dt_bauhaus_widget_set_label(d->bpp, NULL, _("bit depth"));
+  d->bpp = dt_bauhaus_combobox_new(darktable.bauhaus, DT_GUI_MODULE(NULL));
+  dt_bauhaus_widget_set_label(d->bpp, N_("bit depth"));
   int sel = 0;
   int bpp = dt_conf_get_int("plugins/imageio/format/pdf/bpp");
   for(int i = 0; _pdf_bpp[i].name; i++)
@@ -716,8 +653,8 @@ void gui_init(dt_imageio_module_format_t *self)
 
   // compression
 
-  d->compression = dt_bauhaus_combobox_new(NULL);
-  dt_bauhaus_widget_set_label(d->compression, NULL, _("compression"));
+  d->compression = dt_bauhaus_combobox_new(darktable.bauhaus, DT_GUI_MODULE(NULL));
+  dt_bauhaus_widget_set_label(d->compression, N_("compression"));
   dt_bauhaus_combobox_add(d->compression, _("uncompressed"));
   dt_bauhaus_combobox_add(d->compression, _("deflate"));
   gtk_grid_attach(grid, GTK_WIDGET(d->compression), 0, ++line, 2, 1);
@@ -729,8 +666,8 @@ void gui_init(dt_imageio_module_format_t *self)
 
   // image mode normal|draft|debug
 
-  d->mode = dt_bauhaus_combobox_new(NULL);
-  dt_bauhaus_widget_set_label(d->mode, NULL, _("image mode"));
+  d->mode = dt_bauhaus_combobox_new(darktable.bauhaus, DT_GUI_MODULE(NULL));
+  dt_bauhaus_widget_set_label(d->mode, N_("image mode"));
   dt_bauhaus_combobox_add(d->mode, _("normal"));
   dt_bauhaus_combobox_add(d->mode, _("draft"));
   dt_bauhaus_combobox_add(d->mode, _("debug"));
@@ -744,10 +681,7 @@ void gui_init(dt_imageio_module_format_t *self)
 
 void gui_cleanup(dt_imageio_module_format_t *self)
 {
-  pdf_t *d = (pdf_t *)self->gui_data;
-  dt_gui_key_accel_block_on_focus_disconnect(GTK_WIDGET(d->title));
-  dt_gui_key_accel_block_on_focus_disconnect(GTK_WIDGET(d->dpi));
-  free(self->gui_data);
+  dt_free(self->gui_data);
 }
 
 void gui_reset(dt_imageio_module_format_t *self)
@@ -777,17 +711,14 @@ void *get_params(dt_imageio_module_format_t *self)
 
   if(d)
   {
-    gchar *text = dt_conf_get_string("plugins/imageio/format/pdf/title");
+    const char *text = dt_conf_get_string_const("plugins/imageio/format/pdf/title");
     g_strlcpy(d->params.title, text, sizeof(d->params.title));
-    g_free(text);
 
-    text = dt_conf_get_string("plugins/imageio/format/pdf/border");
+    text = dt_conf_get_string_const("plugins/imageio/format/pdf/border");
     g_strlcpy(d->params.border, text, sizeof(d->params.border));
-    g_free(text);
 
-    text = dt_conf_get_string("plugins/imageio/format/pdf/size");
+    text = dt_conf_get_string_const("plugins/imageio/format/pdf/size");
     g_strlcpy(d->params.size, text, sizeof(d->params.size));
-    g_free(text);
 
     d->params.bpp = dt_conf_get_int("plugins/imageio/format/pdf/bpp");
     d->params.compression = dt_conf_get_int("plugins/imageio/format/pdf/compression");
@@ -811,22 +742,24 @@ void free_params(dt_imageio_module_format_t *self, dt_imageio_module_data_t *par
   if(d->pdf)
     dt_pdf_finish(d->pdf, NULL, 0);
 
-  g_list_free_full(d->images, free);
+  g_list_free_full(d->images, dt_free_gpointer);
+  d->images = NULL;
 
   if(d->actual_filename)
   {
     g_unlink(d->actual_filename); // no need to leave broken files on disk
-    g_free(d->actual_filename);
+    dt_free(d->actual_filename);
   }
 
-  g_list_free_full(d->icc_profiles, free);
+  g_list_free_full(d->icc_profiles, dt_free_gpointer);
+  d->icc_profiles = NULL;
 
   d->pdf = NULL;
   d->images = NULL;
   d->actual_filename = NULL;
   d->icc_profiles = NULL;
 
-  free(params);
+  dt_free(params);
 }
 
 int set_params(dt_imageio_module_format_t *self, const void *params, const int size)
@@ -866,6 +799,8 @@ int set_params(dt_imageio_module_format_t *self, const void *params, const int s
   return 0;
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

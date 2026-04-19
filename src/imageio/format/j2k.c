@@ -1,17 +1,31 @@
 /*
     This file is part of darktable,
-    copyright (c) 2012 tobias ellinghaus.
-
+    Copyright (C) 2012 Moritz Lipp.
+    Copyright (C) 2012-2014, 2020-2021 Pascal Obry.
+    Copyright (C) 2012-2017, 2019-2020 Tobias Ellinghaus.
+    Copyright (C) 2013-2014 Jérémy Rosen.
+    Copyright (C) 2013 Pascal de Bruijn.
+    Copyright (C) 2013-2014, 2016 Roman Lebedev.
+    Copyright (C) 2013 Simon Spannagel.
+    Copyright (C) 2013 Thomas Pryds.
+    Copyright (C) 2013 Ulrich Pegelow.
+    Copyright (C) 2018 Heiko Bauke.
+    Copyright (C) 2019, 2025 Aurélien PIERRE.
+    Copyright (C) 2020 Diederik Ter Rahe.
+    Copyright (C) 2020-2021 Hubert Kowalski.
+    Copyright (C) 2020, 2022 Miloš Komarčević.
+    Copyright (C) 2022 Martin Bařinka.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -69,10 +83,10 @@ typedef enum
 } dt_imageio_j2k_format_t;
 
 // borrowed from blender
-#define DOWNSAMPLE_FLOAT_TO_8BIT(_val) (_val) <= 0.0f ? 0 : ((_val) >= 1.0f ? 255 : (int)(255.0f * (_val)))
-#define DOWNSAMPLE_FLOAT_TO_12BIT(_val) (_val) <= 0.0f ? 0 : ((_val) >= 1.0f ? 4095 : (int)(4095.0f * (_val)))
+#define DOWNSAMPLE_FLOAT_TO_8BIT(_val) (_val) <= 0.0f ? 0 : ((_val) >= 1.0f ? 255 : (int)roundf(255.0f * (_val)))
+#define DOWNSAMPLE_FLOAT_TO_12BIT(_val) (_val) <= 0.0f ? 0 : ((_val) >= 1.0f ? 4095 : (int)roundf(4095.0f * (_val)))
 #define DOWNSAMPLE_FLOAT_TO_16BIT(_val)                                                                      \
-  (_val) <= 0.0f ? 0 : ((_val) >= 1.0f ? 65535 : (int)(65535.0f * (_val)))
+  (_val) <= 0.0f ? 0 : ((_val) >= 1.0f ? 65535 : (int)roundf(65535.0f * (_val)))
 
 DT_MODULE(2)
 
@@ -102,26 +116,8 @@ typedef struct dt_imageio_j2k_gui_t
 
 void init(dt_imageio_module_format_t *self)
 {
-#ifdef USE_LUA
-  dt_lua_register_module_member(darktable.lua_state.state, self, dt_imageio_j2k_t, bpp, int);
-  luaA_enum(darktable.lua_state.state, dt_imageio_j2k_format_t);
-  luaA_enum_value_name(darktable.lua_state.state, dt_imageio_j2k_format_t, J2K_CFMT, "j2k");
-  luaA_enum_value_name(darktable.lua_state.state, dt_imageio_j2k_format_t, JP2_CFMT, "jp2");
-  dt_lua_register_module_member(darktable.lua_state.state, self, dt_imageio_j2k_t, format,
-                                dt_imageio_j2k_format_t);
-  dt_lua_register_module_member(darktable.lua_state.state, self, dt_imageio_j2k_t, quality, int);
-  luaA_enum(darktable.lua_state.state, dt_imageio_j2k_preset_t);
-  luaA_enum_value_name(darktable.lua_state.state, dt_imageio_j2k_preset_t, DT_J2K_PRESET_OFF, "off");
-  luaA_enum_value_name(darktable.lua_state.state, dt_imageio_j2k_preset_t, DT_J2K_PRESET_CINEMA2K_24,
-                       "cinema2k_24");
-  luaA_enum_value_name(darktable.lua_state.state, dt_imageio_j2k_preset_t, DT_J2K_PRESET_CINEMA2K_48,
-                       "cinema2k_48");
-  luaA_enum_value_name(darktable.lua_state.state, dt_imageio_j2k_preset_t, DT_J2K_PRESET_CINEMA4K_24,
-                       "cinema4k_24");
-  dt_lua_register_module_member(darktable.lua_state.state, self, dt_imageio_j2k_t, preset,
-                                dt_imageio_j2k_preset_t);
-#endif
 }
+
 void cleanup(dt_imageio_module_format_t *self)
 {
 }
@@ -320,8 +316,10 @@ static void cinema_setup_encoder(opj_cparameters_t *parameters, opj_image_t *ima
 
 int write_image(dt_imageio_module_data_t *j2k_tmp, const char *filename, const void *in_tmp,
                 dt_colorspaces_color_profile_type_t over_type, const char *over_filename,
-                void *exif, int exif_len, int imgid, int num, int total, struct dt_dev_pixelpipe_t *pipe)
+                void *exif, int exif_len, int32_t imgid, int num, int total, struct dt_dev_pixelpipe_t *pipe,
+                const gboolean export_masks)
 {
+  int rc = 1;
   const float *in = (const float *)in_tmp;
   dt_imageio_j2k_t *j2k = (dt_imageio_j2k_t *)j2k_tmp;
   opj_cparameters_t parameters; /* compression parameters */
@@ -366,12 +364,11 @@ int write_image(dt_imageio_module_data_t *j2k_tmp, const char *filename, const v
     const int w = j2k->global.width, h = j2k->global.height;
 
     opj_image_cmptparm_t cmptparm[4]; /* RGBA: max. 4 components */
-    memset(&cmptparm[0], 0, numcomps * sizeof(opj_image_cmptparm_t));
+    memset(&cmptparm[0], 0, sizeof(opj_image_cmptparm_t) * numcomps);
 
     for(int i = 0; i < numcomps; i++)
     {
       cmptparm[i].prec = prec;
-      cmptparm[i].bpp = prec;
       cmptparm[i].sgnd = 0;
       cmptparm[i].dx = subsampling_dx;
       cmptparm[i].dy = subsampling_dy;
@@ -379,11 +376,12 @@ int write_image(dt_imageio_module_data_t *j2k_tmp, const char *filename, const v
       cmptparm[i].h = h;
     }
     image = opj_image_create(numcomps, &cmptparm[0], OPJ_CLRSPC_SRGB);
-    if(!image)
+    if(IS_NULL_PTR(image))
     {
       fprintf(stderr, "Error: opj_image_create() failed\n");
-      free(rates);
-      return 1;
+      dt_free(rates);
+      rc = 0;
+      goto exit;
     }
 
     /* set image offset and reference grid */
@@ -417,7 +415,7 @@ int write_image(dt_imageio_module_data_t *j2k_tmp, const char *filename, const v
 //      default:
 //        fprintf(stderr, "Error: this shouldn't happen, there is no bit depth of %d for jpeg 2000 images.\n",
 //                prec);
-//        free(rates);
+//        g_free(rates);
 //        opj_image_destroy(image);
 //        return 1;
     }
@@ -431,12 +429,11 @@ int write_image(dt_imageio_module_data_t *j2k_tmp, const char *filename, const v
   if(parameters.cp_cinema)
   {
     cinema_setup_encoder(&parameters, image, rates);
-    free(rates);
+    dt_free(rates);
   }
 
   /* encode the destination image */
   /* ---------------------------- */
-  int rc = 1;
   OPJ_CODEC_FORMAT codec;
   if(parameters.cod_format == J2K_CFMT) /* J2K format output */
     codec = OPJ_CODEC_J2K;
@@ -460,12 +457,13 @@ int write_image(dt_imageio_module_data_t *j2k_tmp, const char *filename, const v
   /* open a byte stream for writing */
   /* allocate memory for all tiles */
   cstream = opj_stream_create_default_file_stream(parameters.outfile, OPJ_FALSE);
-  if(!cstream)
+  if(IS_NULL_PTR(cstream))
   {
     opj_destroy_codec(ccodec);
     opj_image_destroy(image);
     fprintf(stderr, "failed to create output stream\n");
-    return 1;
+    rc = 0;
+    goto exit;
   }
 
   if(!opj_start_compress(ccodec, image, cstream))
@@ -474,7 +472,8 @@ int write_image(dt_imageio_module_data_t *j2k_tmp, const char *filename, const v
     opj_destroy_codec(ccodec);
     opj_image_destroy(image);
     fprintf(stderr, "failed to encode image: opj_start_compress\n");
-    return 1;
+    rc = 0;
+    goto exit;
   }
 
   /* encode the image */
@@ -484,7 +483,8 @@ int write_image(dt_imageio_module_data_t *j2k_tmp, const char *filename, const v
     opj_destroy_codec(ccodec);
     opj_image_destroy(image);
     fprintf(stderr, "failed to encode image: opj_encode\n");
-    return 1;
+    rc = 0;
+    goto exit;
   }
 
   /* encode the image */
@@ -494,7 +494,8 @@ int write_image(dt_imageio_module_data_t *j2k_tmp, const char *filename, const v
     opj_destroy_codec(ccodec);
     opj_image_destroy(image);
     fprintf(stderr, "failed to encode image: opj_end_compress\n");
-    return 1;
+    rc = 0;
+    goto exit;
   }
 
   opj_stream_destroy(cstream);
@@ -506,9 +507,11 @@ int write_image(dt_imageio_module_data_t *j2k_tmp, const char *filename, const v
   /* free image data */
   opj_image_destroy(image);
 
+exit:
   /* free user parameters structure */
-  g_free(parameters.cp_comment);
-  free(parameters.cp_matrice);
+  dt_free(parameters.cp_comment);
+  dt_free(parameters.cp_matrice);
+  dt_free(parameters.mct_data);
 
   return ((rc == 1) ? 0 : 1);
 }
@@ -543,7 +546,6 @@ void *legacy_params(dt_imageio_module_format_t *self, const void *const old_para
     n->global.width = o->width;
     n->global.height = o->height;
     g_strlcpy(n->global.style, o->style, sizeof(o->style));
-    n->global.style_append = FALSE;
     n->bpp = o->bpp;
     n->format = o->format;
     n->preset = o->preset;
@@ -567,7 +569,7 @@ void *get_params(dt_imageio_module_format_t *self)
 
 void free_params(dt_imageio_module_format_t *self, dt_imageio_module_data_t *params)
 {
-  free(params);
+  dt_free(params);
 }
 
 int set_params(dt_imageio_module_format_t *self, const void *params, const int size)
@@ -640,23 +642,28 @@ void gui_init(dt_imageio_module_format_t *self)
   const int preset_last = dt_conf_get_int("plugins/imageio/format/j2k/preset");
   const int quality_last = dt_conf_get_int("plugins/imageio/format/j2k/quality");
 
-  gui->format = dt_bauhaus_combobox_new(NULL);
-  dt_bauhaus_widget_set_label(gui->format, NULL, _("format"));
+  gui->format = dt_bauhaus_combobox_new(darktable.bauhaus, DT_GUI_MODULE(NULL));
+  dt_bauhaus_widget_set_label(gui->format, N_("format"));
   dt_bauhaus_combobox_add(gui->format, _("J2K"));
   dt_bauhaus_combobox_add(gui->format, _("jp2"));
   dt_bauhaus_combobox_set(gui->format, format_last);
   gtk_box_pack_start(GTK_BOX(self->widget), gui->format, TRUE, TRUE, 0);
   g_signal_connect(G_OBJECT(gui->format), "value-changed", G_CALLBACK(format_changed), NULL);
 
-  gui->quality = dt_bauhaus_slider_new_with_range(NULL, 5, 100, 1, 95, 0);
-  dt_bauhaus_widget_set_label(gui->quality, NULL, _("quality"));
-  dt_bauhaus_slider_set_default(gui->quality, 95);
+  gui->quality = dt_bauhaus_slider_new_with_range(darktable.bauhaus, DT_GUI_MODULE(NULL),
+                                                  dt_confgen_get_int("plugins/imageio/format/j2k/quality", DT_MIN),
+                                                  dt_confgen_get_int("plugins/imageio/format/j2k/quality", DT_MAX),
+                                                  1,
+                                                  dt_confgen_get_int("plugins/imageio/format/j2k/quality", DT_DEFAULT),
+                                                  0);
+  dt_bauhaus_widget_set_label(gui->quality, N_("quality"));
+  dt_bauhaus_slider_set_default(gui->quality, dt_confgen_get_int("plugins/imageio/format/j2k/quality", DT_DEFAULT));
   if(quality_last > 0 && quality_last <= 100) dt_bauhaus_slider_set(gui->quality, quality_last);
   gtk_box_pack_start(GTK_BOX(self->widget), GTK_WIDGET(gui->quality), TRUE, TRUE, 0);
   g_signal_connect(G_OBJECT(gui->quality), "value-changed", G_CALLBACK(quality_changed), NULL);
 
-  gui->preset = dt_bauhaus_combobox_new(NULL);
-  dt_bauhaus_widget_set_label(gui->preset, NULL, _("DCP mode"));
+  gui->preset = dt_bauhaus_combobox_new(darktable.bauhaus, DT_GUI_MODULE(NULL));
+  dt_bauhaus_widget_set_label(gui->preset, N_("DCP mode"));
   dt_bauhaus_combobox_add(gui->preset, _("off"));
   dt_bauhaus_combobox_add(gui->preset, _("Cinema2K, 24FPS"));
   dt_bauhaus_combobox_add(gui->preset, _("Cinema2K, 48FPS"));
@@ -670,19 +677,28 @@ void gui_init(dt_imageio_module_format_t *self)
 
 void gui_cleanup(dt_imageio_module_format_t *self)
 {
-  free(self->gui_data);
+  dt_free(self->gui_data);
 }
 
 void gui_reset(dt_imageio_module_format_t *self)
 {
+  const int format_def = dt_confgen_get_int("plugins/imageio/format/j2k/format", DT_DEFAULT);
+  const int preset_def = dt_confgen_get_int("plugins/imageio/format/j2k/preset", DT_DEFAULT);
+  const int quality_def = dt_confgen_get_int("plugins/imageio/format/j2k/quality", DT_DEFAULT);
+  dt_imageio_j2k_gui_t *gui = (dt_imageio_j2k_gui_t *)self->gui_data;
+  dt_bauhaus_combobox_set(gui->format, format_def);
+  dt_bauhaus_combobox_set(gui->preset, preset_def);
+  dt_bauhaus_combobox_set(gui->quality, quality_def);
 }
 
 int flags(dt_imageio_module_data_t *data)
 {
   dt_imageio_j2k_t *j = (dt_imageio_j2k_t *)data;
-  return (j->format == JP2_CFMT ? FORMAT_FLAGS_SUPPORT_XMP : 0);
+  return ((j && j->format == JP2_CFMT) ? FORMAT_FLAGS_SUPPORT_XMP : 0);
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

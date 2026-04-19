@@ -1,17 +1,24 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2010 johannes hanika.
-
+    Copyright (C) 2010 Henrik Andersson.
+    Copyright (C) 2010-2012 johannes hanika.
+    Copyright (C) 2011-2014, 2016-2017 Ulrich Pegelow.
+    Copyright (C) 2011 Ville Pätsi.
+    Copyright (C) 2012 Michal Babej.
+    Copyright (C) 2013 Roman Lebedev.
+    Copyright (C) 2021-2022 Hanno Schwalm.
+    Copyright (C) 2021 Pascal Obry.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -36,7 +43,7 @@ backtransformf (float2 p, const int r_x, const int r_y, const int r_wd, const in
 }
 
 kernel void
-green_equilibration_lavg(read_only image2d_t in, write_only image2d_t out, const int width, const int height, const unsigned int filters, 
+green_equilibration_lavg(read_only image2d_t in, write_only image2d_t out, const int width, const int height, const unsigned int filters,
                          const int r_x, const int r_y, const float thr, local float *buffer)
 {
   const int x = get_global_id(0);
@@ -47,7 +54,7 @@ green_equilibration_lavg(read_only image2d_t in, write_only image2d_t out, const
   const int ylid = get_local_id(1);
   const int xgid = get_group_id(0);
   const int ygid = get_group_id(1);
-  
+
   // individual control variable in this work group and the work group size
   const int l = mad24(ylid, xlsz, xlid);
   const int lsz = mul24(xlsz, ylsz);
@@ -82,7 +89,7 @@ green_equilibration_lavg(read_only image2d_t in, write_only image2d_t out, const
   const int c = FC(y + r_y, x + r_x, filters);
   const float maximum = 1.0f;
   float o = buffer[0];
-  
+
   if(c == 1 && ((y + r_y) & 1))
   {
     const float o1_1 = buffer[-1 * stride - 1];
@@ -96,23 +103,23 @@ green_equilibration_lavg(read_only image2d_t in, write_only image2d_t out, const
 
     const float m1 = (o1_1+o1_2+o1_3+o1_4)/4.0f;
     const float m2 = (o2_1+o2_2+o2_3+o2_4)/4.0f;
-    
-    if (m2 > 0.0f && m1 / m2 < maximum * 2.0f)
+
+    if ((m2 > 0.0f) && (m1 > 0.0f) && (m1 / m2 < maximum * 2.0f))
     {
       const float c1 = (fabs(o1_1 - o1_2) + fabs(o1_1 - o1_3) + fabs(o1_1 - o1_4) + fabs(o1_2 - o1_3) + fabs(o1_3 - o1_4) + fabs(o1_2 - o1_4)) / 6.0f;
       const float c2 = (fabs(o2_1 - o2_2) + fabs(o2_1 - o2_3) + fabs(o2_1 - o2_4) + fabs(o2_2 - o2_3) + fabs(o2_3 - o2_4) + fabs(o2_2 - o2_4)) / 6.0f;
-      
+
       if((o < maximum * 0.95f) && (c1 < maximum * thr) && (c2 < maximum * thr))
         o *= m1/m2;
     }
   }
-  
-  write_imagef (out, (int2)(x, y), o);
+
+  write_imagef (out, (int2)(x, y), fmax(o, 0.0f));
 }
 
 
 kernel void
-green_equilibration_favg_reduce_first(read_only image2d_t in, const int width, const int height, 
+green_equilibration_favg_reduce_first(read_only image2d_t in, const int width, const int height,
                                       global float2 *accu, const unsigned int filters, const int r_x, const int r_y, local float2 *buffer)
 {
   const int x = get_global_id(0);
@@ -125,11 +132,11 @@ green_equilibration_favg_reduce_first(read_only image2d_t in, const int width, c
   const int l = mad24(ylid, xlsz, xlid);
 
   const int c = FC(y + r_y, x + r_x, filters);
-  
+
   const int isinimage = (x < 2 * (width / 2) && y < 2 * (height / 2));
   const int isgreen1 = (c == 1 && !((y + r_y) & 1));
   const int isgreen2 = (c == 1 && ((y + r_y) & 1));
-  
+
   float pixel = read_imagef(in, sampleri, (int2)(x, y)).x;
 
   buffer[l].x = isinimage && isgreen1 ? pixel : 0.0f;
@@ -157,7 +164,7 @@ green_equilibration_favg_reduce_first(read_only image2d_t in, const int width, c
 }
 
 
-kernel void 
+kernel void
 green_equilibration_favg_reduce_second(const global float2* input, global float2 *result, const int length, local float2 *buffer)
 {
   int x = get_global_id(0);
@@ -169,7 +176,7 @@ green_equilibration_favg_reduce_second(const global float2* input, global float2
 
     x += get_global_size(0);
   }
-  
+
   int lid = get_local_id(0);
   buffer[lid] = sum;
 
@@ -194,7 +201,7 @@ green_equilibration_favg_reduce_second(const global float2* input, global float2
 
 
 kernel void
-green_equilibration_favg_apply(read_only image2d_t in, write_only image2d_t out, const int width, const int height, const unsigned int filters, 
+green_equilibration_favg_apply(read_only image2d_t in, write_only image2d_t out, const int width, const int height, const unsigned int filters,
                                const int r_x, const int r_y, const float gr_ratio)
 {
   const int x = get_global_id(0);
@@ -205,12 +212,12 @@ green_equilibration_favg_apply(read_only image2d_t in, write_only image2d_t out,
   float pixel = read_imagef(in, sampleri, (int2)(x, y)).x;
 
   const int c = FC(y + r_y, x + r_x, filters);
-  
+
   const int isgreen1 = (c == 1 && !((y + r_y) & 1));
-  
+
   pixel *= (isgreen1 ? gr_ratio : 1.0f);
 
-  write_imagef (out, (int2)(x, y), pixel);
+  write_imagef (out, (int2)(x, y), fmax(pixel, 0.0f));
 }
 
 #define SWAP(a, b)                \
@@ -221,9 +228,9 @@ green_equilibration_favg_apply(read_only image2d_t in, write_only image2d_t out,
   }
 
 constant int glim[5] = { 0, 1, 2, 1, 0 };
-  
+
 kernel void
-pre_median(read_only image2d_t in, write_only image2d_t out, const int width, const int height, 
+pre_median(read_only image2d_t in, write_only image2d_t out, const int width, const int height,
            const unsigned int filters, const float threshold, local float *buffer)
 {
   const int x = get_global_id(0);
@@ -234,7 +241,7 @@ pre_median(read_only image2d_t in, write_only image2d_t out, const int width, co
   const int ylid = get_local_id(1);
   const int xgid = get_group_id(0);
   const int ygid = get_group_id(1);
-  
+
   // individual control variable in this work group and the work group size
   const int l = mad24(ylid, xlsz, xlid);
   const int lsz = mul24(xlsz, ylsz);
@@ -273,7 +280,7 @@ pre_median(read_only image2d_t in, write_only image2d_t out, const int width, co
   float med[9];
 
   int cnt = 0;
-  
+
   for(int k = 0, i = 0; i < 5; i++)
   {
     for(int j = -lim[i]; j <= lim[i]; j += 2)
@@ -287,14 +294,14 @@ pre_median(read_only image2d_t in, write_only image2d_t out, const int width, co
         med[k++] = 64.0f + buffer[stride * (i - 2) + j];
     }
   }
-  
+
   for(int i = 0; i < 8; i++)
     for(int ii = i + 1; ii < 9; ii++)
       if(med[i] > med[ii]) SWAP(med[i], med[ii]);
-  
+
   float color = (c & 1) ? (cnt == 1 ? med[4] - 64.0f : med[(cnt - 1) / 2]) : buffer[0];
 
-  write_imagef (out, (int2)(x, y), color);
+  write_imagef (out, (int2)(x, y), fmax(color, 0.0f));
 }
 #undef SWAP
 
@@ -418,7 +425,7 @@ color_smoothing(read_only image2d_t in, write_only image2d_t out, const int widt
 
   o.z = fmax(s4 + o.y, 0.0f);
 
-  write_imagef(out, (int2) (x, y), o);
+  write_imagef(out, (int2) (x, y), fmax(o, 0.0f));
 }
 #undef cas
 
@@ -450,7 +457,7 @@ clip_and_zoom(read_only image2d_t in, write_only image2d_t out, const int width,
     color += px;
   }
   color /= (float4)((2*samples+1)*(2*samples+1));
-  write_imagef (out, (int2)(x, y), color);
+  write_imagef (out, (int2)(x, y), fmax(color, 0.0f));
 }
 
 
@@ -462,7 +469,8 @@ clip_and_zoom(read_only image2d_t in, write_only image2d_t out, const int width,
  */
 __kernel void
 clip_and_zoom_demosaic_half_size(__read_only image2d_t in, __write_only image2d_t out, const int width, const int height,
-    const int r_x, const int r_y, const int rin_wd, const int rin_ht, const float r_scale, const unsigned int filters)
+    const int r_x, const int r_y, const int rin_wd, const int rin_ht, const float r_scale, const unsigned int filters,
+    const int is_4bayer, const float4 CAM_to_RGB_0, const float4 CAM_to_RGB_1, const float4 CAM_to_RGB_2)
 {
   // global id is pixel in output image (float4)
   const int x = get_global_id(0);
@@ -470,52 +478,49 @@ clip_and_zoom_demosaic_half_size(__read_only image2d_t in, __write_only image2d_
 
   if(x >= width || y >= height) return;
 
-  float4 color = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
-  float weight = 0.0f;
+  const int px = min(2 * x, rin_wd - 1);
+  const int py = min(2 * y, rin_ht - 1);
+  float4 color = (float4)(0.0f);
 
-  // adjust to pixel region and don't sample more than scale/2 nbs!
-  // pixel footprint on input buffer, radius:
-  const float px_footprint = 1.0f/r_scale;
-  // how many 2x2 blocks can be sampled inside that area
-  const int samples = round(px_footprint/2.0f);
+  // Half-size mode maps one output pixel to one source 2x2 block, so keep the
+  // reconstruction local to those four real photosites instead of scale-driven filtering.
+  const float p1 = read_imagef(in, sampleri, (int2)(px,             py)).x;
+  const float p2 = read_imagef(in, sampleri, (int2)(min(px + 1, rin_wd - 1), py)).x;
+  const float p3 = read_imagef(in, sampleri, (int2)(px,             min(py + 1, rin_ht - 1))).x;
+  const float p4 = read_imagef(in, sampleri, (int2)(min(px + 1, rin_wd - 1), min(py + 1, rin_ht - 1))).x;
 
-  int trggbx = 0, trggby = 0;
-  if(FC(trggby, trggbx+1, filters) != 1) trggbx++;
-  if(FC(trggby, trggbx,   filters) != 0)
+  if(is_4bayer)
   {
-    trggbx = (trggbx + 1)&1;
-    trggby++;
+    float4 cam = (float4)(0.0f);
+    float4 count = (float4)(0.0f);
+    cam[FC(py, px, filters)] += p1;
+    cam[FC(py, min(px + 1, rin_wd - 1), filters)] += p2;
+    cam[FC(min(py + 1, rin_ht - 1), px, filters)] += p3;
+    cam[FC(min(py + 1, rin_ht - 1), min(px + 1, rin_wd - 1), filters)] += p4;
+    count[FC(py, px, filters)] += 1.0f;
+    count[FC(py, min(px + 1, rin_wd - 1), filters)] += 1.0f;
+    count[FC(min(py + 1, rin_ht - 1), px, filters)] += 1.0f;
+    count[FC(min(py + 1, rin_ht - 1), min(px + 1, rin_wd - 1), filters)] += 1.0f;
+    cam = select(cam, cam / count, count > 0.0f);
+    color = (float4)(dot(CAM_to_RGB_0, cam), dot(CAM_to_RGB_1, cam), dot(CAM_to_RGB_2, cam), 0.0f);
   }
-  const int2 rggb = (int2)(trggbx, trggby);
-
-
-  // upper left corner:
-  const float2 f = (float2)((x + r_x) * px_footprint, (y + r_y) * px_footprint);
-  int2 p = (int2)((int)f.x & ~1, (int)f.y & ~1);
-  const float2 d = (float2)((f.x - p.x)/2.0f, (f.y - p.y)/2.0f);
-
-  // now move p to point to an rggb block:
-  p += rggb;
-
-  for(int j=0;j<=samples+1;j++) for(int i=0;i<=samples+1;i++)
+  else
   {
-    const int xx = p.x + 2*i;
-    const int yy = p.y + 2*j;
-
-    if(xx + 1 >= rin_wd || yy + 1 >= rin_ht) continue;
-
-    float xfilter = (i == 0) ? 1.0f - d.x : ((i == samples+1) ? d.x : 1.0f);
-    float yfilter = (j == 0) ? 1.0f - d.y : ((j == samples+1) ? d.y : 1.0f);
-
-    // get four mosaic pattern uint16:
-    float p1 = read_imagef(in, sampleri, (int2)(xx,   yy  )).x;
-    float p2 = read_imagef(in, sampleri, (int2)(xx+1, yy  )).x;
-    float p3 = read_imagef(in, sampleri, (int2)(xx,   yy+1)).x;
-    float p4 = read_imagef(in, sampleri, (int2)(xx+1, yy+1)).x;
-    color += yfilter*xfilter*(float4)(p1, (p2+p3)*0.5f, p4, 0.0f);
-    weight += yfilter*xfilter;
+    float rgb[3] = { 0.0f, 0.0f, 0.0f };
+    int count[3] = { 0, 0, 0 };
+    rgb[FC(py, px, filters)] += p1;
+    rgb[FC(py, min(px + 1, rin_wd - 1), filters)] += p2;
+    rgb[FC(min(py + 1, rin_ht - 1), px, filters)] += p3;
+    rgb[FC(min(py + 1, rin_ht - 1), min(px + 1, rin_wd - 1), filters)] += p4;
+    count[FC(py, px, filters)]++;
+    count[FC(py, min(px + 1, rin_wd - 1), filters)]++;
+    count[FC(min(py + 1, rin_ht - 1), px, filters)]++;
+    count[FC(min(py + 1, rin_ht - 1), min(px + 1, rin_wd - 1), filters)]++;
+    color = (float4)(rgb[RED] / max(count[RED], 1),
+                     rgb[GREEN] / max(count[GREEN], 1),
+                     rgb[BLUE] / max(count[BLUE], 1), 0.0f);
   }
-  color = weight > 0.0f ? color/weight : (float4)0.0f;
+
   write_imagef (out, (int2)(x, y), color);
 }
 
@@ -536,7 +541,7 @@ ppg_demosaic_green (read_only image2d_t in, write_only image2d_t out, const int 
   const int ylid = get_local_id(1);
   const int xgid = get_group_id(0);
   const int ygid = get_group_id(1);
-  
+
   // individual control variable in this work group and the work group size
   const int l = mad24(ylid, xlsz, xlid);
   const int lsz = mul24(xlsz, ylsz);
@@ -566,8 +571,8 @@ ppg_demosaic_green (read_only image2d_t in, write_only image2d_t out, const int 
 
   barrier(CLK_LOCAL_MEM_FENCE);
 
-  if(x >= width || y >= height) return;
-
+  // make sure we dont write the outermost 3 pixels
+  if(x >= width - 3 || x < 3 || y >= height - 3 || y < 3) return;
   // process all non-green pixels
   const int row = y;
   const int col = x;
@@ -599,12 +604,12 @@ ppg_demosaic_green (read_only image2d_t in, write_only image2d_t out, const int 
     const float pxM3 = buffer[ 3];
     const float guessx = (pxm + pc + pxM) * 2.0f - pxM2 - pxm2;
     const float diffx  = (fabs(pxm2 - pc) +
-                          fabs(pxM2 - pc) + 
+                          fabs(pxM2 - pc) +
                           fabs(pxm  - pxM)) * 3.0f +
                          (fabs(pxM3 - pxM) + fabs(pxm3 - pxm)) * 2.0f;
     const float guessy = (pym + pc + pyM) * 2.0f - pyM2 - pym2;
     const float diffy  = (fabs(pym2 - pc) +
-                          fabs(pyM2 - pc) + 
+                          fabs(pyM2 - pc) +
                           fabs(pym  - pyM)) * 3.0f +
                          (fabs(pyM3 - pyM) + fabs(pym3 - pym)) * 2.0f;
     if(diffx > diffy)
@@ -621,7 +626,7 @@ ppg_demosaic_green (read_only image2d_t in, write_only image2d_t out, const int 
       color.y = fmax(fmin(guessx*0.25f, M), m);
     }
   }
-  write_imagef (out, (int2)(x, y), color);
+  write_imagef (out, (int2)(x, y), fmax(color, 0.0f));
 }
 
 
@@ -642,7 +647,7 @@ ppg_demosaic_redblue (read_only image2d_t in, write_only image2d_t out, const in
   const int ylid = get_local_id(1);
   const int xgid = get_group_id(0);
   const int ygid = get_group_id(1);
-  
+
   // individual control variable in this work group and the work group size
   const int l = mad24(ylid, xlsz, xlid);
   const int lsz = mul24(xlsz, ylsz);
@@ -673,11 +678,15 @@ ppg_demosaic_redblue (read_only image2d_t in, write_only image2d_t out, const in
   barrier(CLK_LOCAL_MEM_FENCE);
 
   if(x >= width || y >= height) return;
-
   const int row = y;
   const int col = x;
   const int c = FC(row, col, filters);
   float4 color = buffer[0];
+  if(x == 0 || y == 0 || x == (width-1) || y == (height-1))
+  {
+    write_imagef (out, (int2)(x, y), fmax(color, 0.0f));  
+    return;
+  }
 
   if(c == 1 || c == 3)
   { // calculate red and blue for green pixels:
@@ -726,24 +735,23 @@ ppg_demosaic_redblue (read_only image2d_t in, write_only image2d_t out, const in
       else color.x = (guess1 + guess2)*0.25f;
     }
   }
-  write_imagef (out, (int2)(x, y), color);
+  write_imagef (out, (int2)(x, y), fmax(color, 0.0f));
 }
 
 /**
  * Demosaic image border
  */
 kernel void
-border_interpolate(read_only image2d_t in, write_only image2d_t out, const int width, const int height, const unsigned int filters)
+border_interpolate(read_only image2d_t in, write_only image2d_t out, const int width, const int height, const unsigned int filters, const int border)
 {
   const int x = get_global_id(0);
   const int y = get_global_id(1);
 
   if(x >= width || y >= height) return;
 
-  int border = 3;
-  int avgwindow = 1;
+  const int avgwindow = 1;
 
-  if(x>=border && x<width-border && y>=border && y<height-border) return;
+  if(x >= border && x < width-border && y >= border && y < height-border) return;
 
   float4 o;
   float sum[4] = { 0.0f };
@@ -753,24 +761,23 @@ border_interpolate(read_only image2d_t in, write_only image2d_t out, const int w
   {
     if (j>=0 && i>=0 && j<height && i<width)
     {
-      int f = FC(j,i,filters);
+      const int f = FC(j,i,filters);
       sum[f] += read_imagef(in, sampleri, (int2)(i, j)).x;
       count[f]++;
     }
   }
 
-  float i = read_imagef(in, sampleri, (int2)(x, y)).x;
+  const float i = read_imagef(in, sampleri, (int2)(x, y)).x;
   o.x = count[0] > 0 ? sum[0]/count[0] : i;
   o.y = count[1]+count[3] > 0 ? (sum[1]+sum[3])/(count[1]+count[3]) : i;
   o.z = count[2] > 0 ? sum[2]/count[2] : i;
 
-  int f = FC(y,x,filters);
+  const int f = FC(y,x,filters);
 
   if     (f == 0) o.x = i;
   else if(f == 1) o.y = i;
   else if(f == 2) o.z = i;
   else            o.y = i;
 
-  write_imagef (out, (int2)(x, y), o);
+  write_imagef (out, (int2)(x, y), fmax(o, 0.0f));
 }
-

@@ -1,22 +1,30 @@
 /*
  *    This file is part of darktable,
- *    copyright (c) 2013 johannes hanika.
- *    copyright (c) 2015 tobias ellinghaus.
- *
+ *    Copyright (C) 2015 Pedro Côrte-Real.
+ *    Copyright (C) 2015-2016 Tobias Ellinghaus.
+ *    Copyright (C) 2016 Roman Lebedev.
+ *    Copyright (C) 2019 luzpaz.
+ *    Copyright (C) 2020-2021 Pascal Obry.
+ *    Copyright (C) 2021 Ralf Brown.
+ *    Copyright (C) 2022 Martin Bařinka.
+ *    Copyright (C) 2023 Alynx Zhou.
+ *    Copyright (C) 2026 Aurélien PIERRE.
+ *    
  *    darktable is free software: you can redistribute it and/or modify
  *    it under the terms of the GNU General Public License as published by
  *    the Free Software Foundation, either version 3 of the License, or
  *    (at your option) any later version.
- *
+ *    
  *    darktable is distributed in the hope that it will be useful,
  *    but WITHOUT ANY WARRANTY; without even the implied warranty of
  *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  *    GNU General Public License for more details.
- *
+ *    
  *    You should have received a copy of the GNU General Public License
  *    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "common/darktable.h"
 #include "common/noiseprofiles.h"
 #include "common/file_location.h"
 #include "control/control.h"
@@ -33,15 +41,21 @@ JsonParser *dt_noiseprofile_init(const char *alternative)
   GError *error = NULL;
   char filename[PATH_MAX] = { 0 };
 
-  if(alternative == NULL)
+  if(IS_NULL_PTR(alternative))
   {
-    // TODO: shall we look for profiles in the user config dir?
-    char datadir[PATH_MAX] = { 0 };
-    dt_loc_get_datadir(datadir, sizeof(datadir));
-    snprintf(filename, sizeof(filename), "%s/%s", datadir, "noiseprofiles.json");
+    char dir[PATH_MAX] = { 0 };
+
+    dt_loc_get_user_config_dir(dir, sizeof(dir));
+    snprintf(filename, sizeof(filename), "%s/%s", dir, "noiseprofiles.json");
+
+    if(!g_file_test(filename, G_FILE_TEST_EXISTS))
+    {
+      dt_loc_get_datadir(dir, sizeof(dir));
+      snprintf(filename, sizeof(filename), "%s/%s", dir, "noiseprofiles.json");
+    }
   }
   else
-    snprintf(filename, sizeof(filename), "%s", alternative);
+    g_strlcpy(filename, alternative, sizeof(filename));
 
   dt_print(DT_DEBUG_CONTROL, "[noiseprofile] loading noiseprofiles from `%s'\n", filename);
   if(!g_file_test(filename, G_FILE_TEST_EXISTS)) return NULL;
@@ -103,7 +117,7 @@ static gboolean dt_noiseprofile_verify(JsonParser *parser)
   dt_print(DT_DEBUG_CONTROL, "[noiseprofile] verifying noiseprofile file\n");
 
   JsonNode *root = json_parser_get_root(parser);
-  if(!root) _ERROR("can't get the root node");
+  if(IS_NULL_PTR(root)) _ERROR("can't get the root node");
 
   reader = json_reader_new(root);
 
@@ -119,39 +133,33 @@ static gboolean dt_noiseprofile_verify(JsonParser *parser)
 
   if(!json_reader_is_array(reader)) _ERROR("`noiseprofiles' is supposed to be an array");
 
-  size_t n_profiles_total = 0;
-
   // go through all makers
   const int n_makers = json_reader_count_elements(reader);
-  dt_print(DT_DEBUG_CONTROL, "[noiseprofile] found %d makers\n", n_makers);
+
   for(int i = 0; i < n_makers; i++)
   {
     if(!json_reader_read_element(reader, i)) _ERROR("can't access maker at position %d / %d", i+1, n_makers);
 
     if(!json_reader_read_member(reader, "maker")) _ERROR("missing `maker`");
 
-    dt_print(DT_DEBUG_CONTROL, "[noiseprofile] found maker `%s'\n", json_reader_get_string_value(reader));
     // go through all models and check those
     json_reader_end_member(reader);
 
     if(!json_reader_read_member(reader, "models")) _ERROR("missing `models`");
 
     const int n_models = json_reader_count_elements(reader);
-    dt_print(DT_DEBUG_CONTROL, "[noiseprofile] found %d models\n", n_models);
-    n_profiles_total += n_models;
+
     for(int j = 0; j < n_models; j++)
     {
       if(!json_reader_read_element(reader, j)) _ERROR("can't access model at position %d / %d", j+1, n_models);
 
       if(!json_reader_read_member(reader, "model")) _ERROR("missing `model`");
 
-      dt_print(DT_DEBUG_CONTROL, "[noiseprofile] found %s\n", json_reader_get_string_value(reader));
       json_reader_end_member(reader);
 
       if(!json_reader_read_member(reader, "profiles")) _ERROR("missing `profiles`");
 
       const int n_profiles = json_reader_count_elements(reader);
-      dt_print(DT_DEBUG_CONTROL, "[noiseprofile] found %d profiles\n", n_profiles);
       for(int k = 0; k < n_profiles; k++)
       {
         if(!json_reader_read_element(reader, k)) _ERROR("can't access profile at position %d / %d", k+1, n_profiles);
@@ -215,9 +223,6 @@ static gboolean dt_noiseprofile_verify(JsonParser *parser)
 
   json_reader_end_member(reader);
 
-  dt_print(DT_DEBUG_CONTROL, "[noiseprofile] verifying noiseprofile completed\n");
-  dt_print(DT_DEBUG_CONTROL, "[noiseprofile] found %zu profiles total\n", n_profiles_total);
-
 end:
   if(reader) g_object_unref(reader);
   return valid;
@@ -230,9 +235,7 @@ GList *dt_noiseprofile_get_matching(const dt_image_t *cimg)
   JsonReader *reader = NULL;
   GList *result = NULL;
 
-  if(!parser) goto end;
-
-  dt_print(DT_DEBUG_CONTROL, "[noiseprofile] looking for maker `%s', model `%s'\n", cimg->camera_maker, cimg->camera_model);
+  if(IS_NULL_PTR(parser)) goto end;
 
   JsonNode *root = json_parser_get_root(parser);
 
@@ -242,7 +245,6 @@ GList *dt_noiseprofile_get_matching(const dt_image_t *cimg)
 
   // go through all makers
   const int n_makers = json_reader_count_elements(reader);
-  dt_print(DT_DEBUG_CONTROL, "[noiseprofile] found %d makers\n", n_makers);
   for(int i = 0; i < n_makers; i++)
   {
     json_reader_read_element(reader, i);
@@ -251,14 +253,12 @@ GList *dt_noiseprofile_get_matching(const dt_image_t *cimg)
 
     if(g_strstr_len(cimg->camera_maker, -1, json_reader_get_string_value(reader)))
     {
-      dt_print(DT_DEBUG_CONTROL, "[noiseprofile] found `%s' as `%s'\n", cimg->camera_maker, json_reader_get_string_value(reader));
       // go through all models and check those
       json_reader_end_member(reader);
 
       json_reader_read_member(reader, "models");
 
       const int n_models = json_reader_count_elements(reader);
-      dt_print(DT_DEBUG_CONTROL, "[noiseprofile] found %d models\n", n_models);
       for(int j = 0; j < n_models; j++)
       {
         json_reader_read_element(reader, j);
@@ -267,14 +267,12 @@ GList *dt_noiseprofile_get_matching(const dt_image_t *cimg)
 
         if(!g_strcmp0(cimg->camera_model, json_reader_get_string_value(reader)))
         {
-          dt_print(DT_DEBUG_CONTROL, "[noiseprofile] found %s\n", cimg->camera_model);
           // we got a match, return at most bufsize elements
           json_reader_end_member(reader);
 
           json_reader_read_member(reader, "profiles");
 
           const int n_profiles = json_reader_count_elements(reader);
-          dt_print(DT_DEBUG_CONTROL, "[noiseprofile] found %d profiles\n", n_profiles);
           for(int k = 0; k < n_profiles; k++)
           {
             dt_noiseprofile_t tmp_profile = { 0 };
@@ -338,7 +336,7 @@ GList *dt_noiseprofile_get_matching(const dt_image_t *cimg)
             // everything worked out, add tmp_profile to result
             dt_noiseprofile_t *new_profile = (dt_noiseprofile_t *)malloc(sizeof(dt_noiseprofile_t));
             *new_profile = tmp_profile;
-            result = g_list_append(result, new_profile);
+            result = g_list_prepend(result, new_profile);
 
             g_strfreev(member_names);
           } // profiles
@@ -366,10 +364,10 @@ end:
 void dt_noiseprofile_free(gpointer data)
 {
   dt_noiseprofile_t *profile = (dt_noiseprofile_t *)data;
-  g_free(profile->name);
-  g_free(profile->maker);
-  g_free(profile->model);
-  free(profile);
+  dt_free(profile->name);
+  dt_free(profile->maker);
+  dt_free(profile->model);
+  dt_free(profile);
 }
 
 void dt_noiseprofile_interpolate(
@@ -390,6 +388,9 @@ void dt_noiseprofile_interpolate(
 }
 
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on
+

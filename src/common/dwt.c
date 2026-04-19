@@ -1,27 +1,35 @@
 /*
     This file is part of darktable,
-    copyright (c) 2017 edgardo hoszowski.
-
+    Copyright (C) 2017 Edgardo Hoszowski.
+    Copyright (C) 2019, 2021 Andreas Schneider.
+    Copyright (C) 2019, 2025-2026 Aurélien PIERRE.
+    Copyright (C) 2019 luzpaz.
+    Copyright (C) 2020 Heiko Bauke.
+    Copyright (C) 2020-2021 Hubert Kowalski.
+    Copyright (C) 2020 Pascal Obry.
+    Copyright (C) 2020-2021 Ralf Brown.
+    Copyright (C) 2022 Hanno Schwalm.
+    Copyright (C) 2022 Martin Bařinka.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include "common/darktable.h"
+#include "common/imagebuf.h"
 #include "control/control.h"
 #include "develop/imageop.h"
 #include "dwt.h"
-#if defined(__SSE__)
-#include <xmmintrin.h>
-#endif
 
 /* Based on the original source code of GIMP's Wavelet Decompose plugin, by Marco Rossini
  *
@@ -34,7 +42,7 @@ dwt_params_t *dt_dwt_init(float *image, const int width, const int height, const
                           const float preview_scale, const int use_sse)
 {
   dwt_params_t *p = (dwt_params_t *)malloc(sizeof(dwt_params_t));
-  if(!p) return NULL;
+  if(IS_NULL_PTR(p)) return NULL;
 
   p->image = image;
   p->ch = ch;
@@ -52,11 +60,12 @@ dwt_params_t *dt_dwt_init(float *image, const int width, const int height, const
 
 void dt_dwt_free(dwt_params_t *p)
 {
-  if(!p) return;
+  if(IS_NULL_PTR(p)) return;
 
-  free(p);
+  dt_free(p);
 }
 
+__DT_CLONE_TARGETS__
 static int _get_max_scale(const int width, const int height, const float preview_scale)
 {
   int maxscale = 0;
@@ -82,7 +91,8 @@ int dwt_get_max_scale(dwt_params_t *p)
   return _get_max_scale(p->width / p->preview_scale, p->height / p->preview_scale, p->preview_scale);
 }
 
-int _first_scale_visible(const int num_scales, const float preview_scale)
+__DT_CLONE_TARGETS__
+static int _first_scale_visible(const int num_scales, const float preview_scale)
 {
   int first_scale = 0;
 
@@ -105,266 +115,173 @@ int dt_dwt_first_scale_visible(dwt_params_t *p)
   return _first_scale_visible(p->scales, p->preview_scale);
 }
 
-#define INDEX_WT_IMAGE(index, num_channels, channel) (((index) * (num_channels)) + (channel))
-#define INDEX_WT_IMAGE_SSE(index, num_channels) ((index) * (num_channels))
-
-/* code copied from UFRaw (which originates from dcraw) */
-#if defined(__SSE__)
-static void dwt_hat_transform_sse(float *temp, const float *const base, const int st, const int size, int sc,
-                                  const dwt_params_t *const p)
+static inline __attribute__((always_inline)) void dwt_get_image_layer(float *const layer, dwt_params_t *const p)
 {
-  int i;
-  const __m128 hat_mult = _mm_set1_ps(2.f);
-  __m128 valb_1, valb_2, valb_3;
-  sc = (int)(sc * p->preview_scale);
-  if(sc > size) sc = size;
-
-  for(i = 0; i < sc; i++, temp += 4)
-  {
-    valb_1 = _mm_load_ps(&base[INDEX_WT_IMAGE_SSE(st * i, p->ch)]);
-    valb_2 = _mm_load_ps(&base[INDEX_WT_IMAGE_SSE(st * (sc - i), p->ch)]);
-    valb_3 = _mm_load_ps(&base[INDEX_WT_IMAGE_SSE(st * (i + sc), p->ch)]);
-
-    _mm_store_ps(temp, _mm_add_ps(_mm_add_ps(_mm_mul_ps(hat_mult, valb_1), valb_2), valb_3));
-  }
-  for(; i + sc < size; i++, temp += 4)
-  {
-    valb_1 = _mm_load_ps(&base[INDEX_WT_IMAGE_SSE(st * i, p->ch)]);
-    valb_2 = _mm_load_ps(&base[INDEX_WT_IMAGE_SSE(st * (i - sc), p->ch)]);
-    valb_3 = _mm_load_ps(&base[INDEX_WT_IMAGE_SSE(st * (i + sc), p->ch)]);
-
-    _mm_store_ps(temp, _mm_add_ps(_mm_add_ps(_mm_mul_ps(hat_mult, valb_1), valb_2), valb_3));
-  }
-  for(; i < size; i++, temp += 4)
-  {
-    valb_1 = _mm_load_ps(&base[INDEX_WT_IMAGE_SSE(st * i, p->ch)]);
-    valb_2 = _mm_load_ps(&base[INDEX_WT_IMAGE_SSE(st * (i - sc), p->ch)]);
-    valb_3 = _mm_load_ps(&base[INDEX_WT_IMAGE_SSE(st * (2 * size - 2 - (i + sc)), p->ch)]);
-
-    _mm_store_ps(temp, _mm_add_ps(_mm_add_ps(_mm_mul_ps(hat_mult, valb_1), valb_2), valb_3));
-  }
+  if(p->image != layer) memcpy(p->image, layer, sizeof(float) * p->width * p->height * p->ch);
 }
-#endif
 
-static void dwt_hat_transform(float *temp, const float *const base, const int st, const int size, int sc,
-                              dwt_params_t *const p)
+// first, "vertical" pass of wavelet decomposition
+__DT_CLONE_TARGETS__
+static void dwt_decompose_vert(float *const restrict out, const float *const restrict in,
+                               const size_t height, const size_t width, const size_t lev)
 {
-#if defined(__SSE__)
-  if(p->ch == 4 && p->use_sse)
+  const size_t vscale = MIN(1 << lev, height-1);
+  __OMP_PARALLEL_FOR__()
+  for(int rowid = 0; rowid < height ; rowid++)
   {
-    dwt_hat_transform_sse(temp, base, st, size, sc, p);
-    return;
-  }
-#endif
-
-  int i, c;
-  const float hat_mult = 2.f;
-  sc = (int)(sc * p->preview_scale);
-  if(sc > size) sc = size;
-
-  for(i = 0; i < sc; i++)
-  {
-    for(c = 0; c < p->ch; c++, temp++)
+    const size_t row = dwt_interleave_rows(rowid,height,vscale);
+    // perform a weighted sum of the current pixel row with the rows 'scale' pixels above and below
+    // if either of those is beyond the edge of the image, we use reflection to get a value for averaging,
+    // i.e. we move as many rows in from the edge as we would have been beyond the edge
+    // for the top edge, this means we can simply use the absolute value of row-vscale; for the bottom edge,
+    //   we need to reflect around height
+    const size_t rowstart = (size_t)4 * row * width;
+    const size_t above_row = (row > vscale) ? row - vscale : vscale - row;
+    const size_t below_row = (row + vscale < height) ? (row + vscale) : 2*(height-1) - (row + vscale);
+    const float* const restrict center = in + rowstart;
+    const float* const restrict above = in + 4 * above_row * width;
+    const float* const restrict below = in + 4 * below_row * width;
+    float* const restrict temprow = out + rowstart;
+    for (size_t col = 0; col < 4*width; col += 4)
     {
-      *temp = hat_mult * base[INDEX_WT_IMAGE(st * i, p->ch, c)] + base[INDEX_WT_IMAGE(st * (sc - i), p->ch, c)]
-              + base[INDEX_WT_IMAGE(st * (i + sc), p->ch, c)];
-    }
-  }
-  for(; i + sc < size; i++)
-  {
-    for(c = 0; c < p->ch; c++, temp++)
-    {
-      *temp = hat_mult * base[INDEX_WT_IMAGE(st * i, p->ch, c)] + base[INDEX_WT_IMAGE(st * (i - sc), p->ch, c)]
-              + base[INDEX_WT_IMAGE(st * (i + sc), p->ch, c)];
-    }
-  }
-  for(; i < size; i++)
-  {
-    for(c = 0; c < p->ch; c++, temp++)
-    {
-      *temp = hat_mult * base[INDEX_WT_IMAGE(st * i, p->ch, c)] + base[INDEX_WT_IMAGE(st * (i - sc), p->ch, c)]
-              + base[INDEX_WT_IMAGE(st * (2 * size - 2 - (i + sc)), p->ch, c)];
+      for_each_channel(c,aligned(center, above, below, temprow : 16))
+      {
+        temprow[col + c] = 2.f * center[col+c] + above[col+c] + below[col+c];
+      }
     }
   }
 }
 
-#if defined(__SSE__)
-static void dwt_add_layer_sse(float *const img, float *layers, dwt_params_t *const p, const int n_scale)
+// second, horizontal pass of wavelet decomposition; generates 'coarse' into the output buffer and overwrites
+//   the input buffer with 'details'
+__DT_CLONE_TARGETS__
+static void dwt_decompose_horiz(float *const restrict out, float *const restrict in, float *const temp,
+                                const size_t height, const size_t width, const size_t lev)
 {
-  const int i_size = p->width * p->height * 4;
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(img, i_size) \
-  shared(layers) \
-  schedule(static)
-#endif
-  for(int i = 0; i < i_size; i += 4)
+  const int hscale = MIN(1 << lev, width);  //(int because we need a signed difference below)
+  __OMP_PARALLEL_FOR__()
+  for(int row = 0; row < height ; row++)
   {
-    _mm_store_ps(&(layers[i]), _mm_add_ps(_mm_load_ps(&(layers[i])), _mm_load_ps(&(img[i]))));
+    // perform a weighted sum of the current pixel with the ones 'scale' pixels to the left and right, using
+    // reflection to get a value if either of those positions is out of bounds, i.e. we move as many columns
+    // in from the edge as we would have been beyond the edge to avoid an additional pass, we also rescale the
+    // final sum and split the original input into 'coarse' and 'details' by subtracting the scaled sum from
+    // the original input.
+    const size_t rowindex = (size_t)4 * (row * width);
+    float* const restrict temprow = temp + width * dt_get_thread_num() * 4;
+    float* const restrict details = in + rowindex;
+    float* const restrict coarse = out + rowindex;
+
+    for (int col = 0; col < width - hscale; col++)
+    {
+      const size_t leftpos = (size_t)4*abs(col-hscale);	// the abs() handles reflection at the left edge
+      const size_t rightpos = (size_t)4*(col+hscale);
+      for_each_channel(c,aligned(temprow, details, coarse : 16))
+      {
+        const float left = coarse[leftpos+c];
+        const float right = coarse[rightpos+c];
+        // add up left/center/right, and renormalize by dividing by the total weight of all numbers added together
+        const float hat = (2.f * coarse[4*col+c] + left + right) / 16.f;
+        // the normalized value is our 'coarse' result; 'details' is the difference between original input and 'coarse'
+        temprow[4*col+c] = hat;
+        details[4*col+c] -= hat;
+      }
+    }
+    // handle reflection at right edge
+    for (int col = width - hscale; col < width; col++)
+    {
+      const size_t leftpos = (size_t)4 * abs(col-hscale); // still need to handle reflection, if hscale>=width/2
+      const size_t rightpos = (size_t)4 * (2*width - 2 - (col+hscale));
+      for_each_channel(c,aligned(temprow, details, coarse : 16))
+      {
+        const float left = coarse[leftpos+c];
+        const float right = coarse[rightpos+c];
+        // add up left/center/right, and renormalize by dividing by the total weight of all numbers added together
+        const float hat = (2.f * coarse[4*col+c] + left + right) / 16.f;
+        // the normalized value is our 'coarse' result; 'details' is the difference between original input and 'coarse'
+        temprow[4*col+c] = hat;
+        details[4*col+c] -= hat;
+      }
+    }
+    // now that we're done with the row of pixels, we can overwrite the intermediate result from the
+    // first pass with the final decomposition
+    memcpy(coarse, temprow, sizeof(float) * 4 * width);
   }
 }
-#endif
 
-static void dwt_add_layer(float *const img, float *layers, dwt_params_t *const p, const int n_scale)
+// split input into 'coarse' and 'details'; put 'details' back into the input buffer
+static inline __attribute__((always_inline)) void dwt_decompose_layer(float *const restrict out, float *const restrict in, float *const temp, const int lev,
+                                const dwt_params_t *const p)
 {
-#if defined(__SSE__)
-  if(p->ch == 4 && p->use_sse)
-  {
-    dwt_add_layer_sse(img, layers, p, n_scale);
-    return;
-  }
-#endif
-
-  const int i_size = p->width * p->height * p->ch;
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(img, i_size) \
-  shared(layers) \
-  schedule(static)
-#endif
-  for(int i = 0; i < i_size; i++) layers[i] += img[i];
-}
-
-static void dwt_get_image_layer(float *const layer, dwt_params_t *const p)
-{
-  if(p->image != layer) memcpy(p->image, layer, p->width * p->height * p->ch * sizeof(float));
-}
-
-#if defined(__SSE__)
-static void dwt_subtract_layer_sse(float *bl, float *bh, dwt_params_t *const p)
-{
-  const __m128 v4_lpass_mult = _mm_set1_ps((1.f / 16.f));
-  const int size = p->width * p->height * 4;
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(v4_lpass_mult, size) \
-  shared(bl, bh) \
-  schedule(static)
-#endif
-  for(int i = 0; i < size; i += 4)
-  {
-    // rounding errors introduced here (division by 16)
-    _mm_store_ps(&(bl[i]), _mm_mul_ps(_mm_load_ps(&(bl[i])), v4_lpass_mult));
-    _mm_store_ps(&(bh[i]), _mm_sub_ps(_mm_load_ps(&(bh[i])), _mm_load_ps(&(bl[i]))));
-  }
-}
-#endif
-
-static void dwt_subtract_layer(float *bl, float *bh, dwt_params_t *const p)
-{
-#if defined(__SSE__)
-  if(p->ch == 4 && p->use_sse)
-  {
-    dwt_subtract_layer_sse(bl, bh, p);
-    return;
-  }
-#endif
-
-  const float lpass_mult = (1.f / 16.f);
-  const int size = p->width * p->height * p->ch;
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(size, lpass_mult) \
-  shared(bl, bh) \
-  schedule(static)
-#endif
-  for(int i = 0; i < size; i++)
-  {
-    // rounding errors introduced here (division by 16)
-    bl[i] = bl[i] * lpass_mult;
-    bh[i] -= bl[i];
-  }
+  dwt_decompose_vert(out, in, p->height, p->width, lev);
+  dwt_decompose_horiz(out, in, temp, p->height, p->width, lev);
+  return;
 }
 
 /* actual decomposing algorithm */
-static void dwt_wavelet_decompose(float *img, dwt_params_t *const p, _dwt_layer_func layer_func)
+__DT_CLONE_TARGETS__
+static int dwt_wavelet_decompose(float *img, dwt_params_t *const p, _dwt_layer_func layer_func)
 {
   float *temp = NULL;
   float *layers = NULL;
   float *merged_layers = NULL;
-  unsigned int lpass, hpass;
   float *buffer[2] = { 0, 0 };
   int bcontinue = 1;
-  const int size = p->width * p->height * p->ch;
+  int err = 0;
+  const size_t size = (size_t)p->width * p->height * p->ch;
 
-  if(layer_func) layer_func(img, p, 0);
+  assert(p->ch == 4);
+
+  if(layer_func && layer_func(img, p, 0) != 0) return 1;
 
   if(p->scales <= 0) goto cleanup;
 
   /* image buffers */
   buffer[0] = img;
   /* temporary storage */
-  buffer[1] = dt_alloc_align(64, size * sizeof(float));
-  if(buffer[1] == NULL)
-  {
-    printf("not enough memory for wavelet decomposition");
-    goto cleanup;
-  }
-  memset(buffer[1], 0, size * sizeof(float));
-
-  // setup a temp buffer
-  temp = dt_alloc_align(64, MAX(p->width, p->height) * p->ch * sizeof(float));
-  if(temp == NULL)
-  {
-    printf("not enough memory for wavelet decomposition");
-    goto cleanup;
-  }
-  memset(temp, 0, MAX(p->width, p->height) * p->ch * sizeof(float));
-
+  buffer[1] = dt_pixelpipe_cache_alloc_align_float_cache(size, 0);
   // buffer to reconstruct the image
-  layers = dt_alloc_align(64, p->width * p->height * p->ch * sizeof(float));
-  if(layers == NULL)
+  layers = dt_pixelpipe_cache_alloc_align_float_cache((size_t)4 * p->width * p->height, 0);
+  // scratch buffer for decomposition
+  temp = dt_pixelpipe_cache_alloc_align_float_cache(darktable.num_openmp_threads * 4 * p->width, 0);
+
+  if(buffer[1] == NULL || IS_NULL_PTR(layers) || IS_NULL_PTR(temp))
   {
     printf("not enough memory for wavelet decomposition");
+    err = 1;
     goto cleanup;
   }
-  memset(layers, 0, p->width * p->height * p->ch * sizeof(float));
+  dt_iop_image_fill(layers,0.0f,p->width,p->height,p->ch);
 
   if(p->merge_from_scale > 0)
   {
-    merged_layers = dt_alloc_align(64, p->width * p->height * p->ch * sizeof(float));
-    if(merged_layers == NULL)
+    merged_layers = dt_pixelpipe_cache_alloc_align_float_cache((size_t)p->width * p->height * p->ch, 0);
+    if(IS_NULL_PTR(merged_layers))
     {
       printf("not enough memory for wavelet decomposition");
+      err = 1;
       goto cleanup;
     }
-    memset(merged_layers, 0, p->width * p->height * p->ch * sizeof(float));
+    dt_iop_image_fill(merged_layers,0.0f,p->width,p->height,p->ch);
   }
 
   // iterate over wavelet scales
-  lpass = 1;
-  hpass = 0;
+  unsigned int hpass = 0;
   for(unsigned int lev = 0; lev < p->scales && bcontinue; lev++)
   {
-    lpass = (1 - (lev & 1));
+    unsigned int lpass = (1 - (lev & 1));
 
-    for(int row = 0; row < p->height; row++)
-    {
-      dwt_hat_transform(temp, buffer[hpass] + (row * p->width * p->ch), 1, p->width, 1 << lev, p);
-      memcpy(&(buffer[lpass][row * p->width * p->ch]), temp, p->width * p->ch * sizeof(float));
-    }
-
-    for(int col = 0; col < p->width; col++)
-    {
-      dwt_hat_transform(temp, buffer[lpass] + col * p->ch, p->width, p->height, 1 << lev, p);
-      for(int row = 0; row < p->height; row++)
-      {
-        for(int c = 0; c < p->ch; c++)
-          buffer[lpass][INDEX_WT_IMAGE(row * p->width + col, p->ch, c)] = temp[INDEX_WT_IMAGE(row, p->ch, c)];
-      }
-    }
-
-    dwt_subtract_layer(buffer[lpass], buffer[hpass], p);
+    dwt_decompose_layer(buffer[lpass], buffer[hpass], temp, lev, p);
 
     // no merge scales or we didn't reach the merge scale from yet
     if(p->merge_from_scale == 0 || p->merge_from_scale > lev + 1)
     {
       // allow to process this detail scale
-      if(layer_func) layer_func(buffer[hpass], p, lev + 1);
+      if(layer_func && layer_func(buffer[hpass], p, lev + 1) != 0)
+      {
+        err = 1;
+        goto cleanup;
+      }
 
       // user wants to preview this detail scale
       if(p->return_layer == lev + 1)
@@ -378,17 +295,21 @@ static void dwt_wavelet_decompose(float *img, dwt_params_t *const p, _dwt_layer_
       else if(p->return_layer == 0)
       {
         // add this detail scale to the final image
-        dwt_add_layer(buffer[hpass], layers, p, lev + 1);
+        dt_iop_image_add_image(layers, buffer[hpass], p->width, p->height, p->ch);
       }
     }
     // we are on the merge scales range
     else
     {
       // add this detail scale to the merged ones
-      dwt_add_layer(buffer[hpass], merged_layers, p, lev + 1);
+      dt_iop_image_add_image(merged_layers, buffer[hpass], p->width, p->height, p->ch);
 
       // allow to process this merged scale
-      if(layer_func) layer_func(merged_layers, p, lev + 1);
+      if(layer_func && layer_func(merged_layers, p, lev + 1) != 0)
+      {
+        err = 1;
+        goto cleanup;
+      }
 
       // user wants to preview this merged scale
       if(p->return_layer == lev + 1)
@@ -407,7 +328,11 @@ static void dwt_wavelet_decompose(float *img, dwt_params_t *const p, _dwt_layer_
   if(bcontinue)
   {
     // allow to process residual image
-    if(layer_func) layer_func(buffer[hpass], p, p->scales + 1);
+    if(layer_func && layer_func(buffer[hpass], p, p->scales + 1) != 0)
+    {
+      err = 1;
+      goto cleanup;
+    }
 
     // user wants to preview residual image
     if(p->return_layer == p->scales + 1)
@@ -422,14 +347,18 @@ static void dwt_wavelet_decompose(float *img, dwt_params_t *const p, _dwt_layer_
       if(p->merge_from_scale > 0)
       {
         // add merged layers to final image
-        dwt_add_layer(merged_layers, layers, p, p->scales + 1);
+        dt_iop_image_add_image(layers, merged_layers, p->width, p->height, p->ch);
       }
 
       // add residual image to final image
-      dwt_add_layer(buffer[hpass], layers, p, p->scales + 1);
+      dt_iop_image_add_image(layers, buffer[hpass], p->width, p->height, p->ch);
 
       // allow to process reconstructed image
-      if(layer_func) layer_func(layers, p, p->scales + 2);
+      if(layer_func && layer_func(layers, p, p->scales + 2) != 0)
+      {
+        err = 1;
+        goto cleanup;
+      }
 
       // return reconstructed image
       dwt_get_image_layer(layers, p);
@@ -437,17 +366,15 @@ static void dwt_wavelet_decompose(float *img, dwt_params_t *const p, _dwt_layer_
   }
 
 cleanup:
-  if(layers) dt_free_align(layers);
-  if(merged_layers) dt_free_align(merged_layers);
-  if(temp) dt_free_align(temp);
-  if(buffer[1]) dt_free_align(buffer[1]);
+  dt_pixelpipe_cache_free_align(temp);
+  dt_pixelpipe_cache_free_align(layers);
+  dt_pixelpipe_cache_free_align(merged_layers);
+  dt_pixelpipe_cache_free_align(buffer[1]);
+  return err;
 }
 
-#undef INDEX_WT_IMAGE
-#undef INDEX_WT_IMAGE_SSE
-
 /* this function prepares for decomposing, which is done in the function dwt_wavelet_decompose() */
-void dwt_decompose(dwt_params_t *p, _dwt_layer_func layer_func)
+int dwt_decompose(dwt_params_t *p, _dwt_layer_func layer_func)
 {
   // this is a zoom scale, not a wavelet scale
   if(p->preview_scale <= 0.f) p->preview_scale = 1.f;
@@ -473,7 +400,138 @@ void dwt_decompose(dwt_params_t *p, _dwt_layer_func layer_func)
   }
 
   // call the actual decompose
-  dwt_wavelet_decompose(p->image, p, layer_func);
+  return dwt_wavelet_decompose(p->image, p, layer_func);
+}
+
+// first, "vertical" pass of wavelet decomposition
+__DT_CLONE_TARGETS__
+static void dwt_denoise_vert_1ch(float *const restrict out, const float *const restrict in,
+                                 const size_t height, const size_t width, const size_t lev)
+{
+  const int vscale = MIN(1 << lev, height);
+  __OMP_PARALLEL_FOR__()
+  for(int rowid = 0; rowid < height ; rowid++)
+  {
+    const int row = dwt_interleave_rows(rowid,height,vscale);
+    // perform a weighted sum of the current pixel row with the rows 'scale' pixels above and below
+    // if either of those is beyond the edge of the image, we use reflection to get a value for averaging,
+    // i.e. we move as many rows in from the edge as we would have been beyond the edge
+    // for the top edge, this means we can simply use the absolute value of row-vscale; for the bottom edge,
+    //   we need to reflect around height
+    const size_t rowstart = (size_t)row * width;
+    const size_t below_row = (row + vscale < height) ? (row + vscale) : 2*(height-1) - (row + vscale);
+    const float *const restrict center = in + rowstart;
+    const float *const restrict above =  in + abs(row - vscale) * width;
+    const float *const restrict below = in + below_row * width;
+    float* const restrict outrow = out + rowstart;
+    __OMP_SIMD__()
+    for (int col= 0; col < width; col++)
+    {
+      outrow[col] = 2.f * center[col] + above[col] + below[col];
+    }
+  }
+}
+
+// second, horizontal pass of wavelet decomposition; generates 'coarse' into the output buffer and overwrites
+//   the input buffer with 'details'
+__DT_CLONE_TARGETS__
+static void dwt_denoise_horiz_1ch(float *const restrict out, float *const restrict in,
+                                  float *const restrict accum, const size_t height, const size_t width,
+                                  const size_t lev, const float thold, const int last)
+{
+  const int hscale = MIN(1 << lev, width);
+  __OMP_PARALLEL_FOR__()
+  for(int row = 0; row < height ; row++)
+  {
+    // perform a weighted sum of the current pixel with the ones 'scale' pixels to the left and right, using
+    // reflection to get a value if either of those positions is out of bounds, i.e. we move as many columns
+    // in from the edge as we would have been beyond the edge to avoid an additional pass, we also rescale the
+    // final sum and split the original input into 'coarse' and 'details' by subtracting the scaled sum from
+    // the original input.
+    const size_t rowindex = (size_t)row * width;
+    float *const restrict details = in + rowindex;
+    float *const restrict coarse = out + rowindex;
+    float *const restrict accum_row = accum + rowindex;
+    // handle reflection at left edge
+    __OMP_SIMD__()
+    for (int col = 0; col < hscale; col++)
+    {
+      // add up left/center/right, and renormalize by dividing by the total weight of all numbers added together
+      const float hat = (2.f * coarse[col] + coarse[hscale-col] + coarse[col+hscale]) / 16.f;
+      // the normalized value is our 'coarse' result; 'diff' is the difference between original input and 'coarse'
+      // (which would ordinarily be stored as the details scale, but we don't need it any further)
+      const float diff = details[col] - hat;
+      details[col] = hat;		// done with original input, so we can overwrite it with 'coarse'
+      // GCC8 won't vectorize if we use the following line, but it turns out that just adding the two conditional
+      // alternatives produces exactly the same result, and *that* does get vectorized
+      //const float excess = diff < 0.0 ? MIN(diff + thold, 0.0f) : MAX(diff - thold, 0.0f);
+      accum_row[col] += MAX(diff - thold,0.0f) + MIN(diff + thold, 0.0f);
+    }
+    __OMP_SIMD__()
+    for (int col = hscale; col < width - hscale; col++)
+    {
+      // add up left/center/right, and renormalize by dividing by the total weight of all numbers added together
+      const float hat = (2.f * coarse[col] + coarse[col-hscale] + coarse[col+hscale]) / 16.f;
+      // the normalized value is our 'coarse' result; 'diff' is the difference between original input and 'coarse'
+      // (which would ordinarily be stored as the details scale, but we don't need it any further)
+      const float diff = details[col] - hat;
+      details[col] = hat;		// done with original input, so we can overwrite it with 'coarse'
+      // GCC8 won't vectorize if we use the following line, but it turns out that just adding the two conditional
+      // alternatives produces exactly the same result, and *that* does get vectorized
+      //const float excess = diff < 0.0 ? MIN(diff + thold, 0.0f) : MAX(diff - thold, 0.0f);
+      accum_row[col] += MAX(diff - thold,0.0f) + MIN(diff + thold, 0.0f);
+    }
+    // handle reflection at right edge
+    __OMP_SIMD__()
+    for (int col = width - hscale; col < width; col++)
+    {
+      const float right = coarse[2*width - 2 - (col+hscale)];
+      // add up left/center/right, and renormalize by dividing by the total weight of all numbers added together
+      const float hat = (2.f * coarse[col] + coarse[col-hscale] + right) / 16.f;
+      // the normalized value is our 'coarse' result; 'diff' is the difference between original input and 'coarse'
+      // (which would ordinarily be stored as the details scale, but we don't need it any further)
+      const float diff = details[col] - hat;
+      details[col] = hat;		// done with original input, so we can overwrite it with 'coarse'
+      accum_row[col] += MAX(diff - thold,0.0f) + MIN(diff + thold, 0.0f);
+    }
+    if (last)
+    {
+      // add the details to the residue to create the final denoised result
+      for (int col = 0; col < width; col++)
+      {
+        details[col] += accum_row[col];
+      }
+    }
+  }
+}
+
+/* this function denoises an image by decomposing it into the specified number of wavelet scales and
+ * recomposing the result from just the portion of each scale which exceeds the magnitude of the given
+ * threshold for that scale.
+ */
+__DT_CLONE_TARGETS__
+int dwt_denoise(float *const img, const int width, const int height, const int bands, const float *const noise)
+{
+  float *const details = dt_pixelpipe_cache_alloc_align_float_cache((size_t)2 * width * height, 0);
+  if(IS_NULL_PTR(details)) return 1;
+  float *const interm = details + width * height;	// temporary storage for use during each pass
+
+  // zero the accumulator
+  dt_iop_image_fill(details, 0.0f, width, height, 1);
+
+  for(int lev = 0; lev < bands; lev++)
+  {
+    const int last = (lev+1) == bands;
+
+    // "vertical" pass, averages pixels with those 'scale' rows above and below and puts result in 'interm'
+    dwt_denoise_vert_1ch(interm, img, height, width, lev);
+    // horizontal filtering pass, averages pixels in 'interm' with those 'scale' rows to the left and right
+    // accumulates the portion of the detail scale that is above the noise threshold into 'details'; this
+    // will be added to the residue left in 'img' on the last iteration
+    dwt_denoise_horiz_1ch(interm, img, details, height, width, lev, noise[lev], last);
+  }
+  dt_pixelpipe_cache_free_align(details);
+  return 0;
 }
 
 #ifdef HAVE_OPENCL
@@ -492,7 +550,7 @@ dt_dwt_cl_global_t *dt_dwt_init_cl_global()
 
 void dt_dwt_free_cl_global(dt_dwt_cl_global_t *g)
 {
-  if(!g) return;
+  if(IS_NULL_PTR(g)) return;
 
   // destroy kernels
   dt_opencl_free_kernel(g->kernel_dwt_add_img_to_layer);
@@ -501,7 +559,7 @@ void dt_dwt_free_cl_global(dt_dwt_cl_global_t *g)
   dt_opencl_free_kernel(g->kernel_dwt_hat_transform_row);
   dt_opencl_free_kernel(g->kernel_dwt_init_buffer);
 
-  free(g);
+  dt_free(g);
 }
 
 dwt_params_cl_t *dt_dwt_init_cl(const int devid, cl_mem image, const int width, const int height, const int scales,
@@ -509,7 +567,7 @@ dwt_params_cl_t *dt_dwt_init_cl(const int devid, cl_mem image, const int width, 
                                 const float preview_scale)
 {
   dwt_params_cl_t *p = (dwt_params_cl_t *)malloc(sizeof(dwt_params_cl_t));
-  if(!p) return NULL;
+  if(IS_NULL_PTR(p)) return NULL;
 
   p->global = darktable.opencl->dwt;
   p->devid = devid;
@@ -528,12 +586,12 @@ dwt_params_cl_t *dt_dwt_init_cl(const int devid, cl_mem image, const int width, 
 
 void dt_dwt_free_cl(dwt_params_cl_t *p)
 {
-  if(!p) return;
+  if(IS_NULL_PTR(p)) return;
 
   // be sure we're done with the memory:
   dt_opencl_finish(p->devid);
 
-  free(p);
+  dt_free(p);
 }
 
 int dwt_get_max_scale_cl(dwt_params_cl_t *p)
@@ -553,7 +611,7 @@ static cl_int dwt_subtract_layer_cl(cl_mem bl, cl_mem bh, dwt_params_cl_t *const
   const int devid = p->devid;
   const int kernel = p->global->kernel_dwt_subtract_layer;
 
-  size_t sizes[] = { ROUNDUPWD(p->width), ROUNDUPHT(p->height), 1 };
+  size_t sizes[] = { ROUNDUPDWD(p->width, devid), ROUNDUPDHT(p->height, devid), 1 };
 
   const float lpass_mult = (1.f / 16.f);
   const int width = p->width;
@@ -576,7 +634,7 @@ static cl_int dwt_add_layer_cl(cl_mem img, cl_mem layers, dwt_params_cl_t *const
   const int devid = p->devid;
   const int kernel = p->global->kernel_dwt_add_img_to_layer;
 
-  size_t sizes[] = { ROUNDUPWD(p->width), ROUNDUPHT(p->height), 1 };
+  size_t sizes[] = { ROUNDUPDWD(p->width, devid), ROUNDUPDHT(p->height, devid), 1 };
 
   const int width = p->width;
   const int height = p->height;
@@ -625,7 +683,7 @@ static cl_int dwt_wavelet_decompose_cl(cl_mem img, dwt_params_cl_t *const p, _dw
   /* image buffers */
   buffer[0] = img;
   /* temporary storage */
-  buffer[1] = dt_opencl_alloc_device_buffer(devid, (size_t)p->width * p->height * p->ch * sizeof(float));
+  buffer[1] = dt_opencl_alloc_device_buffer(devid, sizeof(float) * p->ch * p->width * p->height);
   if(buffer[1] == NULL)
   {
     printf("not enough memory for wavelet decomposition");
@@ -634,8 +692,8 @@ static cl_int dwt_wavelet_decompose_cl(cl_mem img, dwt_params_cl_t *const p, _dw
   }
 
   // buffer to reconstruct the image
-  layers = dt_opencl_alloc_device_buffer(devid, (size_t)p->width * p->height * p->ch * sizeof(float));
-  if(layers == NULL)
+  layers = dt_opencl_alloc_device_buffer(devid, sizeof(float) * p->ch * p->width * p->height);
+  if(IS_NULL_PTR(layers))
   {
     printf("not enough memory for wavelet decomposition");
     err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
@@ -645,7 +703,7 @@ static cl_int dwt_wavelet_decompose_cl(cl_mem img, dwt_params_cl_t *const p, _dw
   {
     const int kernel = p->global->kernel_dwt_init_buffer;
 
-    size_t sizes[] = { ROUNDUPWD(p->width), ROUNDUPHT(p->height), 1 };
+    size_t sizes[] = { ROUNDUPDWD(p->width, devid), ROUNDUPDHT(p->height, devid), 1 };
     const int width = p->width;
     const int height = p->height;
 
@@ -658,8 +716,8 @@ static cl_int dwt_wavelet_decompose_cl(cl_mem img, dwt_params_cl_t *const p, _dw
 
   if(p->merge_from_scale > 0)
   {
-    merged_layers = dt_opencl_alloc_device_buffer(devid, (size_t)p->width * p->height * p->ch * sizeof(float));
-    if(merged_layers == NULL)
+    merged_layers = dt_opencl_alloc_device_buffer(devid, sizeof(float) * p->ch * p->width * p->height);
+    if(IS_NULL_PTR(merged_layers))
     {
       printf("not enough memory for wavelet decomposition");
       err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
@@ -669,7 +727,7 @@ static cl_int dwt_wavelet_decompose_cl(cl_mem img, dwt_params_cl_t *const p, _dw
     {
       const int kernel = p->global->kernel_dwt_init_buffer;
 
-      size_t sizes[] = { ROUNDUPWD(p->width), ROUNDUPHT(p->height), 1 };
+      size_t sizes[] = { ROUNDUPDWD(p->width, devid), ROUNDUPDHT(p->height, devid), 1 };
       const int width = p->width;
       const int height = p->height;
 
@@ -690,8 +748,8 @@ static cl_int dwt_wavelet_decompose_cl(cl_mem img, dwt_params_cl_t *const p, _dw
 
     // when (*layer_func) uses too much memory I get a -4 error, so alloc and free for each scale
     // setup a temp buffer
-    temp = dt_opencl_alloc_device_buffer(devid, (size_t)p->width * p->height * p->ch * sizeof(float));
-    if(temp == NULL)
+    temp = dt_opencl_alloc_device_buffer(devid, sizeof(float) * p->ch * p->width * p->height);
+    if(IS_NULL_PTR(temp))
     {
       printf("not enough memory for wavelet decomposition");
       err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
@@ -706,7 +764,7 @@ static cl_int dwt_wavelet_decompose_cl(cl_mem img, dwt_params_cl_t *const p, _dw
       sc = (int)(sc * p->preview_scale);
       if(sc > p->width) sc = p->width;
 
-      size_t sizes[] = { ROUNDUPWD(p->width), ROUNDUPHT(p->height), 1 };
+      size_t sizes[] = { ROUNDUPDWD(p->width, devid), ROUNDUPDHT(p->height, devid), 1 };
 
       dt_opencl_set_kernel_arg(devid, kernel, 0, sizeof(cl_mem), (void *)&temp);
       dt_opencl_set_kernel_arg(devid, kernel, 1, sizeof(cl_mem), (void *)&(buffer[hpass]));
@@ -726,7 +784,7 @@ static cl_int dwt_wavelet_decompose_cl(cl_mem img, dwt_params_cl_t *const p, _dw
       if(sc > p->height) sc = p->height;
       const float lpass_mult = (1.f / 16.f);
 
-      size_t sizes[] = { ROUNDUPWD(p->width), ROUNDUPHT(p->height), 1 };
+      size_t sizes[] = { ROUNDUPDWD(p->width, devid), ROUNDUPDHT(p->height, devid), 1 };
 
       dt_opencl_set_kernel_arg(devid, kernel, 0, sizeof(cl_mem), (void *)&temp);
       dt_opencl_set_kernel_arg(devid, kernel, 1, sizeof(int), (void *)&(p->width));
@@ -848,10 +906,10 @@ static cl_int dwt_wavelet_decompose_cl(cl_mem img, dwt_params_cl_t *const p, _dw
   }
 
 cleanup:
-  if(layers) dt_opencl_release_mem_object(layers);
-  if(merged_layers) dt_opencl_release_mem_object(merged_layers);
-  if(temp) dt_opencl_release_mem_object(temp);
-  if(buffer[1]) dt_opencl_release_mem_object(buffer[1]);
+  dt_opencl_release_mem_object(layers);
+  dt_opencl_release_mem_object(merged_layers);
+  dt_opencl_release_mem_object(temp);
+  dt_opencl_release_mem_object(buffer[1]);
 
   return err;
 }
@@ -890,3 +948,8 @@ cl_int dwt_decompose_cl(dwt_params_cl_t *p, _dwt_layer_func_cl layer_func)
 }
 
 #endif
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
+// vim: shiftwidth=2 expandtab tabstop=2 cindent
+// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

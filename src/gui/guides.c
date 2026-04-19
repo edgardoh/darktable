@@ -1,17 +1,30 @@
 /*
  *    This file is part of darktable,
- *    copyright (c) 2012-2015 tobias ellinghaus.
- *
+ *    Copyright (C) 2012 Richard Wonka.
+ *    Copyright (C) 2012-2016 Tobias Ellinghaus.
+ *    Copyright (C) 2015 Edouard Gomez.
+ *    Copyright (C) 2016 Roman Lebedev.
+ *    Copyright (C) 2019 Jakub Filipowicz.
+ *    Copyright (C) 2020, 2022 Chris Elston.
+ *    Copyright (C) 2020-2022 Diederik Ter Rahe.
+ *    Copyright (C) 2020 Pascal Obry.
+ *    Copyright (C) 2020, 2022 Ralf Brown.
+ *    Copyright (C) 2021-2022 Aldric Renaudin.
+ *    Copyright (C) 2022 Martin Bařinka.
+ *    Copyright (C) 2022 Nicolas Auffray.
+ *    Copyright (C) 2023-2025 Aurélien PIERRE.
+ *    Copyright (C) 2025 Guillaume Stutin.
+ *    
  *    darktable is free software: you can redistribute it and/or modify
  *    it under the terms of the GNU General Public License as published by
  *    the Free Software Foundation, either version 3 of the License, or
  *    (at your option) any later version.
- *
+ *    
  *    darktable is distributed in the hope that it will be useful,
  *    but WITHOUT ANY WARRANTY; without even the implied warranty of
  *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  *    GNU General Public License for more details.
- *
+ *    
  *    You should have received a copy of the GNU General Public License
  *    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
  */
@@ -20,7 +33,34 @@
 
 #include "bauhaus/bauhaus.h"
 #include "common/darktable.h"
+#include "develop/imageop_gui.h"
+#include "dtgtk/button.h"
 #include "gui/guides.h"
+#include "gui/draw.h"
+#include "control/control.h"
+
+#define DEFAULT_GUIDE_NAME "rules of thirds"
+
+static const char *_guide_names[]
+  = { N_("grid"),
+      N_("rules of thirds"),
+      N_("metering"),
+      N_("perspective"),
+      N_("diagonal method"),
+      N_("harmonious triangles"),
+      N_("golden sections"),
+      N_("golden spiral"),
+      N_("golden spiral sections"),
+      N_("golden mean (all guides)"),
+      NULL };
+
+typedef enum dt_golden_type_t
+{
+  GOLDEN_SECTION = 0,
+  GOLDEN_SPIRAL,
+  GOLDEN_SPIRAL_SECTION,
+  GOLDEN_ALL
+} dt_golden_type_t;
 
 typedef struct dt_QRect_t
 {
@@ -37,91 +77,182 @@ static void dt_guides_q_rect(dt_QRect_t *R1, float left, float top, float width,
   R1->height = height;
 }
 
-typedef struct _grid_t
+typedef struct _guides_settings_t
 {
-  unsigned horizontal;
-  unsigned vertical;
-  unsigned subdiv;
-} _grid_t;
+  GtkWidget *g_flip, *g_widgets;
+} _guides_settings_t;
 
-static void dt_guides_draw_grid(cairo_t *cr, const float x, const float y, const float w,
-                                       const float h, float zoom_scale, _grid_t *data)
+
+// return the index of the guide in the list or -1 if not found
+static int _guides_get_value(gchar *name)
 {
+  int i = 0;
+  for(GList *iter = darktable.guides; iter; iter = g_list_next(iter), i++)
+  {
+    dt_guides_t *guide = (dt_guides_t *)iter->data;
+    if(!g_strcmp0(name, guide->name)) return i;
+  }
+  return -1;
+}
+
+static gchar *_conf_get_path(gchar *module_name, gchar *property_1, gchar *property_2)
+{
+  if(IS_NULL_PTR(darktable.view_manager)) return NULL;
+  const dt_view_t *cv = dt_view_manager_get_current_view(darktable.view_manager);
+  // in lighttable, we store panels states per layout
+  char lay[32] = "";
+  if(g_strcmp0(cv->module_name, "lighttable") == 0)
+  {
+    g_snprintf(lay, sizeof(lay), "%d/", 0);
+  }
+  else if(g_strcmp0(cv->module_name, "darkroom") == 0)
+  {
+    g_snprintf(lay, sizeof(lay), "%d/", dt_view_darkroom_get_layout(darktable.view_manager));
+  }
+
+  if(property_2)
+    return dt_util_dstrcat(NULL, "guides/%s/%s%s/%s/%s", cv->module_name, lay, module_name, property_1, property_2);
+  else
+    return dt_util_dstrcat(NULL, "guides/%s/%s%s/%s", cv->module_name, lay, module_name, property_1);
+}
+
+static dt_guides_t *_conf_get_guide(gchar *module_name)
+{
+  dt_guides_t *guide = NULL;
+  gchar *key = _conf_get_path(module_name, "guide", NULL);
+  if(!dt_conf_key_exists(key)) dt_conf_set_string(key, DEFAULT_GUIDE_NAME);
+  gchar *val = dt_conf_get_string(key);
+  guide = (dt_guides_t *)g_list_nth_data(darktable.guides, _guides_get_value(val));
+  dt_free(val);
+  dt_free(key);
+
+  // if we don't have any valid guide, let's fallback to default one
+  if(!guide)
+  {
+    // global case : we fallback to "rule of third"
+    guide = (dt_guides_t *)g_list_nth_data(darktable.guides, 1);
+  }
+
+  return guide;
+}
+
+static gchar *_conf_get_guide_name(gchar *module_name)
+{
+  dt_guides_t *guide = _conf_get_guide(module_name);
+  if(guide) return guide->name;
+  return NULL;
+}
+
+static void dt_guides_draw_grid(cairo_t *cr, const float x, const float y, const float w, const float h,
+                                float zoom_scale, void *data)
+{
+  // retrieve the grid values in settings
+  int nbh = 3, nbv = 3, subdiv = 3;
+  gboolean loaded = FALSE;
+
+  // if we want the global setting
+  gchar *val = _conf_get_guide_name("global");
+  if(val && !g_strcmp0(val, "grid"))
+  {
+    gchar *key = _conf_get_path("global", "grid_nbh", NULL);
+    if(dt_conf_key_exists(key)) nbh = dt_conf_get_int(key);
+    dt_free(key);
+    key = _conf_get_path("global", "grid_nbv", NULL);
+    if(dt_conf_key_exists(key)) nbv = dt_conf_get_int(key);
+    dt_free(key);
+    key = _conf_get_path("global", "grid_subdiv", NULL);
+    if(dt_conf_key_exists(key)) subdiv = dt_conf_get_int(key);
+    dt_free(key);
+    loaded = TRUE;
+  }
+  // if stille not loaded that mean we don't want to be here !
+  if(!loaded) return;
+
   float right = x + w;
   float bottom = y + h;
-  double dashes = 5.0 / zoom_scale;
+  double dashes = DT_PIXEL_APPLY_DPI(5.0) / zoom_scale;
 
-  cairo_set_line_width(cr, 1.0 / zoom_scale);
-
-  cairo_set_dash(cr, &dashes, 1, 0);
-  cairo_set_source_rgba(cr, .2, .2, .2, .3);
-  dt_draw_horizontal_lines(cr, (1+data->horizontal) * (1+data->subdiv), x, y, right, bottom);
-  dt_draw_vertical_lines(cr, (1+data->vertical) * (1+data->subdiv), x, y, right, bottom);
-  cairo_set_dash(cr, &dashes, 1, dashes);
-  cairo_set_source_rgba(cr, .8, .8, .8, .3);
-  dt_draw_horizontal_lines(cr, (1+data->horizontal) * (1+data->subdiv), x, y, right, bottom);
-  dt_draw_vertical_lines(cr, (1+data->vertical) * (1+data->subdiv), x, y, right, bottom);
+  cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(1.0) / zoom_scale);
 
   cairo_set_dash(cr, &dashes, 1, 0);
-  cairo_set_source_rgba(cr, .2, .2, .2, .5);
-  dt_draw_horizontal_lines(cr, 1+data->horizontal, x, y, right, bottom);
-  dt_draw_vertical_lines(cr, 1+data->vertical, x, y, right, bottom);
+  dt_draw_set_color_overlay(cr, FALSE, 0.3);
+  dt_draw_horizontal_lines(cr, (1 + nbh) * (1 + subdiv), x, y, right, bottom);
+  dt_draw_vertical_lines(cr, (1 + nbv) * (1 + subdiv), x, y, right, bottom);
+  cairo_set_dash(cr, &dashes, 1, dashes);
+  dt_draw_set_color_overlay(cr, TRUE, 0.3);
+  dt_draw_horizontal_lines(cr, (1 + nbh) * (1 + subdiv), x, y, right, bottom);
+  dt_draw_vertical_lines(cr, (1 + nbv) * (1 + subdiv), x, y, right, bottom);
+
+  cairo_set_dash(cr, &dashes, 1, 0);
+  dt_draw_set_color_overlay(cr, FALSE, 0.5);
+  dt_draw_horizontal_lines(cr, 1 + nbh, x, y, right, bottom);
+  dt_draw_vertical_lines(cr, 1 + nbv, x, y, right, bottom);
 
   cairo_set_dash(cr, &dashes, 1, dashes);
-  cairo_set_source_rgba(cr, .8, .8, .8, .5);
-  dt_draw_horizontal_lines(cr, 1+data->horizontal, x, y, right, bottom);
-  dt_draw_vertical_lines(cr, 1+data->vertical, x, y, right, bottom);
+  dt_draw_set_color_overlay(cr, TRUE, 0.5);
+  dt_draw_horizontal_lines(cr, 1 + nbh, x, y, right, bottom);
+  dt_draw_vertical_lines(cr, 1 + nbv, x, y, right, bottom);
 }
 
-static void _grid_horizontal_changed(GtkWidget *w, _grid_t *data)
+static void _grid_horizontal_changed(GtkWidget *w, void *data)
 {
   int horizontal = dt_bauhaus_slider_get(w);
-  data->horizontal = horizontal;
-  dt_conf_set_int("plugins/darkroom/clipping/grid_horizontal", horizontal);
+  gchar *key = _conf_get_path("global", "grid_nbh", NULL);
+  dt_conf_set_int(key, horizontal);
+  dt_free(key);
   dt_control_queue_redraw_center();
 }
 
-static void _grid_vertical_changed(GtkWidget *w, _grid_t *data)
+static void _grid_vertical_changed(GtkWidget *w, void *data)
 {
   int vertical = dt_bauhaus_slider_get(w);
-  data->vertical = vertical;
-  dt_conf_set_int("plugins/darkroom/clipping/grid_vertical", vertical);
+  gchar *key = _conf_get_path("global", "grid_nbv", NULL);
+  dt_conf_set_int(key, vertical);
+  dt_free(key);
   dt_control_queue_redraw_center();
 }
 
-static void _grid_subdiv_changed(GtkWidget *w, _grid_t *data)
+static void _grid_subdiv_changed(GtkWidget *w, void *data)
 {
   int subdiv = dt_bauhaus_slider_get(w);
-  data->subdiv = subdiv;
-  dt_conf_set_int("plugins/darkroom/clipping/grid_subdiv", subdiv);
+  gchar *key = _conf_get_path("global", "grid_subdiv", NULL);
+  dt_conf_set_int(key, subdiv);
+  dt_free(key);
   dt_control_queue_redraw_center();
 }
 
 static GtkWidget *_guides_gui_grid(dt_iop_module_t *self, void *user_data)
 {
-  _grid_t *data = (_grid_t *)user_data;
-
   GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, DT_BAUHAUS_SPACE);
 
-  GtkWidget *grid_horizontal = dt_bauhaus_slider_new_with_range(self, 0, 12, 1, data->horizontal, 0);
+  GtkWidget *grid_horizontal = dt_bauhaus_slider_new_with_range(darktable.bauhaus, DT_GUI_MODULE(NULL), 0, 12, 1, 3, 0);
   dt_bauhaus_slider_set_hard_max(grid_horizontal, 36);
-  dt_bauhaus_widget_set_label(grid_horizontal, NULL, _("horizontal lines"));
+  dt_bauhaus_widget_set_label(grid_horizontal, N_("horizontal lines"));
   gtk_widget_set_tooltip_text(grid_horizontal, _("number of horizontal guide lines"));
   gtk_box_pack_start(GTK_BOX(box), GTK_WIDGET(grid_horizontal), TRUE, TRUE, 0);
+  gchar *key = _conf_get_path("global", "grid_nbh", NULL);
+  dt_bauhaus_slider_set(grid_horizontal, dt_conf_key_exists(key) ? dt_conf_get_int(key) : 3);
+  dt_free(key);
   g_signal_connect(G_OBJECT(grid_horizontal), "value-changed", G_CALLBACK(_grid_horizontal_changed), user_data);
 
-  GtkWidget *grid_vertical = dt_bauhaus_slider_new_with_range(self, 0, 12, 1, data->vertical, 0);
+  GtkWidget *grid_vertical = dt_bauhaus_slider_new_with_range(darktable.bauhaus, DT_GUI_MODULE(NULL), 0, 12, 1, 3, 0);
   dt_bauhaus_slider_set_hard_max(grid_vertical, 36);
-  dt_bauhaus_widget_set_label(grid_vertical, NULL, _("vertical lines"));
+  dt_bauhaus_widget_set_label(grid_vertical, N_("vertical lines"));
   gtk_widget_set_tooltip_text(grid_vertical, _("number of vertical guide lines"));
   gtk_box_pack_start(GTK_BOX(box), GTK_WIDGET(grid_vertical), TRUE, TRUE, 0);
+  key = _conf_get_path("global", "grid_nbv", NULL);
+  dt_bauhaus_slider_set(grid_vertical, dt_conf_key_exists(key) ? dt_conf_get_int(key) : 3);
+  dt_free(key);
   g_signal_connect(G_OBJECT(grid_vertical), "value-changed", G_CALLBACK(_grid_vertical_changed), user_data);
 
-  GtkWidget *grid_subdiv = dt_bauhaus_slider_new_with_range(self, 0, 10, 1, data->subdiv, 0);
+  GtkWidget *grid_subdiv = dt_bauhaus_slider_new_with_range(darktable.bauhaus, DT_GUI_MODULE(NULL), 0, 10, 1, 3, 0);
   dt_bauhaus_slider_set_hard_max(grid_subdiv, 30);
-  dt_bauhaus_widget_set_label(grid_subdiv, NULL, _("subdivisions"));
+  dt_bauhaus_widget_set_label(grid_subdiv, N_("subdivisions"));
   gtk_widget_set_tooltip_text(grid_subdiv, _("number of subdivisions per grid rectangle"));
   gtk_box_pack_start(GTK_BOX(box), GTK_WIDGET(grid_subdiv), TRUE, TRUE, 0);
+  key = _conf_get_path("global", "grid_subdiv", NULL);
+  dt_bauhaus_slider_set(grid_subdiv, dt_conf_key_exists(key) ? dt_conf_get_int(key) : 3);
+  dt_free(key);
   g_signal_connect(G_OBJECT(grid_subdiv), "value-changed", G_CALLBACK(_grid_subdiv_changed), user_data);
 
   return box;
@@ -163,7 +294,7 @@ static void dt_guides_draw_rules_of_thirds(cairo_t *cr, const float left, const 
 static void dt_guides_draw_harmonious_triangles(cairo_t *cr, const float left, const float top, const float width,
                                                 const float height/*, const float dst*/)
 {
-  int dst = (int)((height * cos(atan(width / height)) / (cos(atan(height / width)))));
+  int dst = (int)((height * cosf(atanf(width / height)) / (cosf(atanf(height / width)))));
 
   dt_draw_line(cr, -width / 2, -height / 2, width / 2, height / 2);
   dt_draw_line(cr, -width / 2 + dst, -height / 2, -width / 2, height / 2);
@@ -341,15 +472,6 @@ static void dt_guides_draw_golden_mean(cairo_t *cr, dt_QRect_t *R1, dt_QRect_t *
 
 ///////// wrappers for the guides system
 
-typedef struct _golden_mean_t
-{
-  int which;
-  gboolean golden_section;
-  gboolean golden_triangle;
-  gboolean golden_spiral_section;
-  gboolean golden_spiral;
-} _golden_mean_t;
-
 static void _guides_draw_grid(cairo_t *cr, const float x, const float y,
                               const float w, const float h,
                               const float zoom_scale, void *user_data)
@@ -390,7 +512,9 @@ static void _guides_draw_golden_mean(cairo_t *cr, const float x, const float y,
                                      const float w, const float h,
                                      const float zoom_scale, void *user_data)
 {
-  _golden_mean_t *d = (_golden_mean_t *)user_data;
+  // retrieve the golden extra in settings
+  dt_golden_type_t extra = GOLDEN_SECTION;
+  if(user_data) extra = GPOINTER_TO_INT(user_data);
 
   // lengths for the golden mean and half the sizes of the region:
   float w_g = w * INVPHI;
@@ -411,49 +535,16 @@ static void _guides_draw_golden_mean(cairo_t *cr, const float x, const float y,
                    R5.height * INVPHI);
   dt_guides_q_rect(&R7, R6.right - R6.width * INVPHI, R4.bottom, R6.width * INVPHI, R5.height - R6.height);
 
-  dt_guides_draw_golden_mean(cr, &R1, &R2, &R3, &R4, &R5, &R6, &R7, d->golden_section, d->golden_triangle,
-                             d->golden_spiral_section, d->golden_spiral);
+  dt_guides_draw_golden_mean(
+      cr, &R1, &R2, &R3, &R4, &R5, &R6, &R7, (extra == GOLDEN_SECTION || extra == GOLDEN_ALL), FALSE,
+      (extra == GOLDEN_SPIRAL_SECTION || extra == GOLDEN_ALL), (extra == GOLDEN_SPIRAL || extra == GOLDEN_ALL));
 }
-static inline void _golden_mean_set_data(_golden_mean_t *data, int which)
-{
-  data->which = which;
-  data->golden_section = which == 0 || which == 3;
-  data->golden_triangle = 0;
-  data->golden_spiral_section = which == 1 || which == 3;
-  data->golden_spiral = which == 2 || which == 3;
-}
-static void _golden_mean_changed(GtkWidget *combo, _golden_mean_t *user_data)
-{
-  int which = dt_bauhaus_combobox_get(combo);
-
-  // remember setting
-  dt_conf_set_int("plugins/darkroom/clipping/golden_extras", which);
-
-  _golden_mean_set_data(user_data, which);
-
-  dt_control_queue_redraw_center();
-}
-static GtkWidget *_guides_gui_golden_mean(dt_iop_module_t *self, void *user_data)
-{
-  _golden_mean_t *data = (_golden_mean_t *)user_data;
-  GtkWidget *golden_extras = dt_bauhaus_combobox_new(self);
-  dt_bauhaus_widget_set_label(golden_extras, NULL, _("extra"));
-  dt_bauhaus_combobox_add(golden_extras, _("golden sections"));
-  dt_bauhaus_combobox_add(golden_extras, _("golden spiral sections"));
-  dt_bauhaus_combobox_add(golden_extras, _("golden spiral"));
-  dt_bauhaus_combobox_add(golden_extras, _("all"));
-  gtk_widget_set_tooltip_text(golden_extras, _("show some extra guides"));
-  dt_bauhaus_combobox_set(golden_extras, data->which);
-  g_signal_connect(G_OBJECT(golden_extras), "value-changed", G_CALLBACK(_golden_mean_changed), user_data);
-
-  return golden_extras;
-}
-
 
 static void _guides_add_guide(GList **list, const char *name,
                               dt_guides_draw_callback draw,
                               dt_guides_widget_callback widget,
-                              void *user_data, GDestroyNotify free)
+                              void *user_data, GDestroyNotify free,
+                              gboolean support_flip)
 {
   dt_guides_t *guide = (dt_guides_t *)malloc(sizeof(dt_guides_t));
   g_strlcpy(guide->name, name, sizeof(guide->name));
@@ -461,51 +552,313 @@ static void _guides_add_guide(GList **list, const char *name,
   guide->widget = widget;
   guide->user_data = user_data;
   guide->free = free;
+  guide->support_flip = support_flip;
   *list = g_list_append(*list, guide);
+
+  gchar *key, *val;
+  key = _conf_get_path("global", "guide", NULL);
+  if(key)
+  {
+    val = dt_conf_get_string(key);
+    if(val)
+    {
+      const int i = _guides_get_value(val);
+      dt_free(val);
+      dt_bauhaus_combobox_set(darktable.view_manager->guides, i);
+    }
+    dt_free(key);
+  }
 }
 
 void dt_guides_add_guide(const char *name, dt_guides_draw_callback draw, dt_guides_widget_callback widget, void *user_data, GDestroyNotify free)
 {
-  _guides_add_guide(&darktable.guides, name, draw, widget, user_data, free);
+  _guides_add_guide(&darktable.guides, name, draw, widget, user_data, free, TRUE);
+
+  dt_bauhaus_combobox_add(darktable.view_manager->guides, _(name));
 }
 
 GList *dt_guides_init()
 {
   GList *guides = NULL;
 
-  {
-    _grid_t *user_data = (_grid_t *)malloc(sizeof(_grid_t));
-    user_data->horizontal = dt_conf_key_exists("plugins/darkroom/clipping/grid_horizontal") ? dt_conf_get_int("plugins/darkroom/clipping/grid_horizontal") : 3;
-    user_data->vertical = dt_conf_key_exists("plugins/darkroom/clipping/grid_vertical") ? dt_conf_get_int("plugins/darkroom/clipping/grid_vertical") : 3;
-    user_data->subdiv = dt_conf_key_exists("plugins/darkroom/clipping/grid_subdiv") ? dt_conf_get_int("plugins/darkroom/clipping/grid_subdiv") : 3;
-    _guides_add_guide(&guides, _("grid"), _guides_draw_grid, _guides_gui_grid, user_data, free);
-  }
-  _guides_add_guide(&guides, _("rules of thirds"), _guides_draw_rules_of_thirds, NULL, NULL, NULL);
-  _guides_add_guide(&guides, _("metering"), _guides_draw_metering, NULL, NULL, NULL);
-  _guides_add_guide(&guides, _("perspective"), _guides_draw_perspective, NULL, NULL, NULL); // TODO: make the number of lines configurable with a slider?
-  _guides_add_guide(&guides, _("diagonal method"), _guides_draw_diagonal_method, NULL, NULL, NULL);
-  _guides_add_guide(&guides, _("harmonious triangles"), _guides_draw_harmonious_triangles, NULL, NULL, NULL);
-  {
-    _golden_mean_t *user_data = (_golden_mean_t *)malloc(sizeof(_golden_mean_t));
-    _golden_mean_set_data(user_data, dt_conf_get_int("plugins/darkroom/clipping/golden_extras"));
-    _guides_add_guide(&guides, _("golden mean"), _guides_draw_golden_mean, _guides_gui_golden_mean, user_data, free);
-  }
+  const char **names = _guide_names;
+  _guides_add_guide(&guides, *names++, _guides_draw_grid, _guides_gui_grid, NULL, NULL, FALSE);
+  _guides_add_guide(&guides, *names++, _guides_draw_rules_of_thirds, NULL, NULL, NULL, FALSE);
+  _guides_add_guide(&guides, *names++, _guides_draw_metering, NULL, NULL, NULL, FALSE);
+  _guides_add_guide(&guides, *names++, _guides_draw_perspective, NULL, NULL, NULL, FALSE); // TODO: make the number of lines configurable with a slider?
+  _guides_add_guide(&guides, *names++, _guides_draw_diagonal_method, NULL, NULL, NULL, FALSE);
+  _guides_add_guide(&guides, *names++, _guides_draw_harmonious_triangles, NULL, NULL, NULL, TRUE);
+  _guides_add_guide(&guides, *names++, _guides_draw_golden_mean, NULL, GINT_TO_POINTER(GOLDEN_SECTION), NULL, TRUE);
+  _guides_add_guide(&guides, *names++, _guides_draw_golden_mean, NULL, GINT_TO_POINTER(GOLDEN_SPIRAL), NULL, TRUE);
+  _guides_add_guide(&guides, *names++, _guides_draw_golden_mean, NULL, GINT_TO_POINTER(GOLDEN_SPIRAL_SECTION), NULL, TRUE);
+  _guides_add_guide(&guides, *names++, _guides_draw_golden_mean, NULL, GINT_TO_POINTER(GOLDEN_ALL), NULL, TRUE);
 
   return guides;
+}
+
+static void _settings_update_visibility(_guides_settings_t *gw)
+{
+  // show or hide the flip and extra widgets for global case
+  dt_guides_t *guide = (dt_guides_t *)g_list_nth_data(darktable.guides, dt_bauhaus_combobox_get(darktable.view_manager->guides));
+  gtk_widget_set_visible(gw->g_flip, (guide && guide->support_flip));
+  gtk_widget_set_visible(gw->g_widgets, (guide && guide->widget));
+  if((guide && guide->widget))
+  {
+    GtkWidget *w = gtk_bin_get_child(GTK_BIN(gw->g_widgets));
+    if(w) gtk_widget_destroy(w);
+
+    GtkWidget *extra = guide->widget(NULL, guide->user_data);
+    gtk_container_add(GTK_CONTAINER(gw->g_widgets), extra);
+    gtk_widget_show_all(extra);
+  }
+}
+
+static void _settings_flip_update(_guides_settings_t *gw)
+{
+  ++darktable.gui->reset;
+
+  // we retrieve the global settings
+  dt_guides_t *guide = (dt_guides_t *)g_list_nth_data(darktable.guides, dt_bauhaus_combobox_get(darktable.view_manager->guides));
+  if(guide && guide->support_flip)
+  {
+    gchar *key = _conf_get_path("global", guide->name, "flip");
+    dt_bauhaus_combobox_set(gw->g_flip, dt_conf_get_int(key));
+    dt_free(key);
+  }
+
+  --darktable.gui->reset;
+}
+
+static void _settings_guides_changed(GtkWidget *w, _guides_settings_t *gw)
+{
+  // we save the new setting
+  dt_guides_t *guide = (dt_guides_t *)g_list_nth_data(darktable.guides, dt_bauhaus_combobox_get(darktable.view_manager->guides));
+  gchar *key = _conf_get_path("global", "guide", NULL);
+  dt_conf_set_string(key, guide ? guide->name : "rule of thirds");
+  dt_free(key);
+
+  // we update the flip combo
+  _settings_flip_update(gw);
+  // we update the gui
+  _settings_update_visibility(gw);
+  // we update global button state
+  dt_guides_update_button_state();
+
+  // we update the drawing
+  dt_control_queue_redraw_center();
+}
+
+static void _settings_flip_changed(GtkWidget *w, _guides_settings_t *gw)
+{
+  // we save the new setting
+  dt_guides_t *guide = (dt_guides_t *)g_list_nth_data(darktable.guides, dt_bauhaus_combobox_get(darktable.view_manager->guides));
+  if(guide)
+  {
+    gchar *key = _conf_get_path("global", guide->name, "flip");
+    dt_conf_set_int(key, dt_bauhaus_combobox_get(w));
+    dt_free(key);
+  }
+
+  // we update the drawing
+  dt_control_queue_redraw_center();
+}
+
+void dt_guides_set_overlay_colors()
+{
+  const int overlay_color = dt_conf_get_int("darkroom/ui/overlay_color");
+
+  darktable.gui->overlay_contrast = dt_conf_get_float("darkroom/ui/overlay_contrast");
+
+  darktable.gui->overlay_red = darktable.gui->overlay_green = darktable.gui->overlay_blue = 0.0f;
+
+  if(overlay_color == DT_DEV_OVERLAY_GRAY)
+    darktable.gui->overlay_red = darktable.gui->overlay_green = darktable.gui->overlay_blue = 1.0f;
+  else if(overlay_color == DT_DEV_OVERLAY_RED)
+    darktable.gui->overlay_red = 1.0f;
+  else if(overlay_color == DT_DEV_OVERLAY_GREEN)
+    darktable.gui->overlay_green = 1.0f;
+  else if(overlay_color == DT_DEV_OVERLAY_YELLOW)
+    darktable.gui->overlay_red = darktable.gui->overlay_green = 1.0f;
+  else if(overlay_color == DT_DEV_OVERLAY_CYAN)
+    darktable.gui->overlay_green = darktable.gui->overlay_blue = 1.0f;
+  else if(overlay_color == DT_DEV_OVERLAY_MAGENTA)
+    darktable.gui->overlay_red = darktable.gui->overlay_blue = 1.0f;
+}
+
+static void _settings_colors_changed(GtkWidget *combo, _guides_settings_t *gw)
+{
+  dt_conf_set_int("darkroom/ui/overlay_color", dt_bauhaus_combobox_get(combo));
+  dt_guides_set_overlay_colors();
+  dt_control_queue_redraw_center();
+}
+
+static void _settings_contrast_changed(GtkWidget *slider, _guides_settings_t *gw)
+{
+  dt_conf_set_float("darkroom/ui/overlay_contrast", dt_bauhaus_slider_get(slider));
+  dt_guides_set_overlay_colors();
+  dt_control_queue_redraw_center();
+}
+
+// return the box to be included in the settings popup
+GtkWidget *dt_guides_popover(dt_view_t *self, GtkWidget *button)
+{
+  GtkWidget *pop = gtk_popover_new(button);
+
+  // create a new struct for all the widgets
+  _guides_settings_t *gw = (_guides_settings_t *)g_malloc0(sizeof(_guides_settings_t));
+  GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+
+  // title
+  GtkWidget *lb = gtk_label_new(_("global guide overlay settings"));
+  gtk_label_set_justify(GTK_LABEL(lb), GTK_JUSTIFY_CENTER);
+  dt_gui_add_class(lb, "dt_section_label");
+  gtk_box_pack_start(GTK_BOX(vbox), lb, TRUE, TRUE, 0);
+
+  // global guides section
+  gw->g_widgets = gtk_event_box_new();
+  gtk_box_pack_start(GTK_BOX(vbox), gw->g_widgets, TRUE, TRUE, 0);
+  gtk_widget_set_no_show_all(gw->g_widgets, TRUE);
+
+  DT_BAUHAUS_COMBOBOX_NEW_FULL(darktable.bauhaus, gw->g_flip, NULL, N_("flip"), _("flip guides"),
+                               0, (GtkCallback)_settings_flip_changed, gw,
+                               N_("none"),
+                               N_("horizontally"),
+                               N_("vertically"),
+                               N_("both"));
+  gtk_box_pack_start(GTK_BOX(vbox), gw->g_flip, TRUE, TRUE, 0);
+  gtk_widget_set_no_show_all(gw->g_flip, TRUE);
+
+  darktable.view_manager->guides = dt_bauhaus_combobox_new_full(
+      darktable.bauhaus, NULL, N_("type"), _("setup guide lines"), 0,
+      (GtkCallback)_settings_guides_changed, gw, _guide_names);
+  gtk_box_pack_start(GTK_BOX(vbox), darktable.view_manager->guides, TRUE, TRUE, 0);
+
+  // color section
+  gtk_box_pack_start(GTK_BOX(vbox), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL), TRUE, TRUE, 0);
+
+  DT_BAUHAUS_COMBOBOX_NEW_FULL(darktable.bauhaus, darktable.view_manager->guides_colors, NULL, N_("overlay color"), _("set overlay color"),
+                               dt_conf_get_int("darkroom/ui/overlay_color"), (GtkCallback)_settings_colors_changed, gw,
+                               N_("gray"),
+                               N_("red"),
+                               N_("green"),
+                               N_("yellow"),
+                               N_("cyan"),
+                               N_("magenta"));
+  // NOTE: any change in the number of entries above will require a corresponding change in _overlay_cycle_callback
+  // in src/views/darkroom.c
+  gtk_box_pack_start(GTK_BOX(vbox), darktable.view_manager->guides_colors, TRUE, TRUE, 0);
+
+  GtkWidget *contrast = darktable.view_manager->guides_contrast = dt_bauhaus_slider_new_with_range(darktable.bauhaus, DT_GUI_MODULE(NULL), 0, 1, 0.005, 0.5, 3);
+  dt_bauhaus_widget_set_label(contrast, N_("contrast"));
+  gtk_widget_set_tooltip_text(contrast, N_("set the contrast between the lightest and darkest part of the guide overlays"));
+  dt_bauhaus_slider_set(contrast, dt_conf_get_float("darkroom/ui/overlay_contrast"));
+  gtk_box_pack_start(GTK_BOX(vbox), contrast, TRUE, TRUE, 0);
+  g_signal_connect(G_OBJECT(contrast), "value-changed", G_CALLBACK(_settings_contrast_changed), NULL);
+
+  gtk_container_add(GTK_CONTAINER(pop), vbox);
+
+  gtk_widget_show_all(vbox);
+
+  return pop;
+}
+
+void dt_guides_update_button_state()
+{
+  if(IS_NULL_PTR(darktable.view_manager)) return;
+  GtkWidget *bt = darktable.view_manager->guides_toggle;
+
+  gchar *key = _conf_get_path("global", "show", NULL);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(bt), dt_conf_get_bool(key));
+  dt_free(key);
+}
+
+void dt_guides_button_toggled(gboolean active)
+{
+  gchar *key = _conf_get_path("global", "show", NULL);
+  dt_conf_set_bool(key, active);
+  dt_free(key);
+}
+
+void dt_guides_draw(cairo_t *cr, const float left, const float top, const float width, const float height,
+                    const float zoom_scale)
+{
+  const double dashes = DT_PIXEL_APPLY_DPI(5.0) / zoom_scale;
+
+  // first, we check if we need to show the guides or not
+  gchar *key = _conf_get_path("global", "show", NULL);
+  gboolean show = dt_conf_get_bool(key);
+  dt_free(key);
+  if(!show) return;
+
+  // let's get the guide to show
+  dt_guides_t *guide = _conf_get_guide("global");
+  if(IS_NULL_PTR(guide)) return;
+
+  int flip = 0;
+  // retrieve guide flip
+  if(guide->support_flip)
+  {
+    key = _conf_get_path("global", guide->name, "flip");
+    if(dt_conf_key_exists(key)) flip = dt_conf_get_int(key);
+    dt_free(key);
+  }
+
+  // save context
+  cairo_save(cr);
+  cairo_rectangle(cr, left, top, width, height);
+  cairo_clip(cr);
+  cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(1.0) / zoom_scale);
+  dt_draw_set_color_overlay(cr, FALSE, 0.8);
+  cairo_set_dash(cr, &dashes, 0, 0);
+
+  // Move coordinates to local center selection.
+  cairo_translate(cr, (width / 2 + left), (height / 2 + top));
+
+  // Flip horizontal.
+  if(flip == 1 || flip == 3) cairo_scale(cr, -1, 1);
+  // Flip vertical.
+  if(flip == 2 || flip == 3) cairo_scale(cr, 1, -1);
+
+  // we do the drawing itself
+  guide->draw(cr, -width / 2.0, -height / 2.0, width, height, zoom_scale, guide->user_data);
+
+  cairo_stroke_preserve(cr);
+  cairo_set_dash(cr, &dashes, 1, 0);
+  dt_draw_set_color_overlay(cr, TRUE, 1.0);
+  cairo_stroke(cr);
+
+  cairo_restore(cr);
 }
 
 static void free_guide(void *data)
 {
   dt_guides_t *guide = (dt_guides_t *)data;
   if(guide->free) guide->free(guide->user_data);
-  free(guide);
+  dt_free(guide);
 }
 
 void dt_guides_cleanup(GList *guides)
 {
   g_list_free_full(guides, free_guide);
+  guides = NULL;
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+void dt_guides_update_popover_values()
+{
+  // configure the values that may have changed from the last show
+  gchar *key = _conf_get_path("global", "guide", NULL);
+  if(!dt_conf_key_exists(key)) dt_conf_set_string(key, DEFAULT_GUIDE_NAME);
+  gchar *val = dt_conf_get_string(key);
+  dt_free(key);
+  const int i = _guides_get_value(val);
+  dt_free(val);
+  dt_bauhaus_combobox_set(darktable.view_manager->guides, i);
+  // colors
+  dt_bauhaus_combobox_set(darktable.view_manager->guides_colors, dt_conf_get_int("darkroom/ui/overlay_color"));
+  dt_bauhaus_slider_set(darktable.view_manager->guides_contrast, dt_conf_get_float("darkroom/ui/overlay_contrast"));
+}
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

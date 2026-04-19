@@ -1,30 +1,48 @@
 /*
     This file is part of darktable,
-    copyright (c) 2012 johannes hanika.
-    copyright (c) 2012--2014 tobias ellinghaus.
-
+    Copyright (C) 2012-2014, 2016 johannes hanika.
+    Copyright (C) 2012, 2019 parafin.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2012-2014, 2016-2019 Tobias Ellinghaus.
+    Copyright (C) 2012, 2016 Ulrich Pegelow.
+    Copyright (C) 2013, 2019, 2021-2022 Aldric Renaudin.
+    Copyright (C) 2013 Dennis Gnad.
+    Copyright (C) 2013 Simon Spannagel.
+    Copyright (C) 2013 Yari Adan.
+    Copyright (C) 2015 Jérémy Rosen.
+    Copyright (C) 2016 Roman Lebedev.
+    Copyright (C) 2017, 2020-2021 Dan Torop.
+    Copyright (C) 2018 David Polak.
+    Copyright (C) 2018, 2020-2021 Pascal Obry.
+    Copyright (C) 2018 Peter Budai.
+    Copyright (C) 2019-2020, 2022-2023, 2025 Aurélien PIERRE.
+    Copyright (C) 2019-2020 Heiko Bauke.
+    Copyright (C) 2020-2022 Diederik Ter Rahe.
+    Copyright (C) 2020 Hubert Kowalski.
+    Copyright (C) 2021 Philippe Weyland.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2025 Alynx Zhou.
+    Copyright (C) 2025 Guillaume Stutin.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
 #pragma once
 
-#include "common/debug.h"
-#include "control/control.h"
-#include "develop/develop.h"
-#include "develop/imageop.h"
-#include "gui/draw.h"
-#include "gui/gtk.h"
+#include "common/colorlabels.h"
+#include "common/gui_module_api.h"
+#include "common/introspection.h"
 
 #include <assert.h>
 #include <gdk/gdkkeysyms.h>
@@ -33,6 +51,10 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 #define DT_BAUHAUS_WIDGET_TYPE dt_bh_get_type()
 #define DT_BAUHAUS_WIDGET(obj) G_TYPE_CHECK_INSTANCE_CAST((obj), DT_BAUHAUS_WIDGET_TYPE, DtBauhausWidget)
@@ -46,7 +68,15 @@ extern GType DT_BAUHAUS_WIDGET_TYPE;
 
 #define DT_BAUHAUS_SLIDER_VALUE_CHANGED_DELAY_MAX 500
 #define DT_BAUHAUS_SLIDER_VALUE_CHANGED_DELAY_MIN 25
-#define DT_BAUHAUS_SLIDER_MAX_STOPS 10
+#define DT_BAUHAUS_SLIDER_MAX_STOPS 20
+#define DT_BAUHAUS_COMBO_MAX_TEXT 180
+
+// INNER_PADDING is the horizontal space between slider and quad
+// and vertical space between labels and slider baseline
+#define INNER_PADDING DT_PIXEL_APPLY_DPI(4)
+#define INTERNAL_PADDING 2. * INNER_PADDING
+
+typedef struct dt_bauhaus_t dt_bauhaus_t;
 
 typedef enum dt_bauhaus_type_t
 {
@@ -55,11 +85,11 @@ typedef enum dt_bauhaus_type_t
   // TODO: all the fancy color sliders..
 } dt_bauhaus_type_t;
 
-typedef enum dt_bauhaus_callback_t
+typedef enum dt_bauhaus_curve_t
 {
   DT_BAUHAUS_SET = 1,
   DT_BAUHAUS_GET = 2
-} dt_bauhaus_callback_t;
+} dt_bauhaus_curve_t;
 
 // data portion for a slider
 typedef struct dt_bauhaus_slider_data_t
@@ -67,25 +97,23 @@ typedef struct dt_bauhaus_slider_data_t
   float pos;      // normalized slider value
   float oldpos;   // slider value before entering finetune mode (normalized)
   float step;     // step width (not normalized)
-  float defpos;   // default value (normalized)
+  float defpos;   // default value (not normalized)
   float min, max; // min and max range
   float soft_min, soft_max;
   float hard_min, hard_max;
-  float scale; // step width for loupe mode
   int digits;  // how many decimals to round to
 
-  float grad_col[DT_BAUHAUS_SLIDER_MAX_STOPS][3]; // colors for gradient slider
-  int grad_cnt;                                   // how many stops
-  float grad_pos[DT_BAUHAUS_SLIDER_MAX_STOPS];    // and position of these.
+  float (*grad_col)[3]; // colors for gradient slider
+  int grad_cnt;         // how many stops
+  float *grad_pos;      // and position of these.
 
-  int fill_feedback; // fill the slider with brighter part up to the handle?
+  int fill_feedback : 1; // fill the slider with brighter part up to the handle?
 
-  char format[24]; // numeric value is printed with this string
+  const char *format;   // numeric value is printed with this format
+  float factor;         // multiplication factor before printing
+  float offset;         // addition before printing
 
-  int is_dragging;      // indicates is mouse is dragging slider
-  int is_changed;       // indicates new data
-  guint timeout_handle; // used to store id of timeout routine
-  float (*callback)(GtkWidget*, float, dt_bauhaus_callback_t); // callback function
+  gboolean is_dragging;      // indicates is mouse is dragging slider
 } dt_bauhaus_slider_data_t;
 
 typedef enum dt_bauhaus_combobox_alignment_t
@@ -100,18 +128,21 @@ typedef struct dt_bauhaus_combobox_entry_t
   char *label;
   dt_bauhaus_combobox_alignment_t alignment;
   gboolean sensitive;
-  void *data;
-  void (*free_func)(void *); // callback to free data elements
+  gpointer data;
+  void (*free_func)(gpointer); // callback to free data elements
 } dt_bauhaus_combobox_entry_t;
 
 typedef struct dt_bauhaus_combobox_data_t
 {
-  int num_labels;     // number of elements
-  int active;         // currently active element
-  int defpos;         // default position
-  int editable;       // 1 if arbitrary text may be typed
-  char text[180];     // roughly as much as a slider
-  GList *entries;
+  int active;           // currently active element
+  int hovered;          // currently hovered element, to be used by drawings until and if it is set to active
+  int defpos;           // default position
+  int editable;         // 1 if arbitrary text may be typed
+  dt_bauhaus_combobox_alignment_t text_align; // if selected text in combo should be aligned to the left/right
+  char *text;           // to hold arbitrary text if editable
+  PangoEllipsizeMode entries_ellipsis;
+  GPtrArray *entries;
+  void (*populate)(GtkWidget *w, void *module); // function to populate the combo list on the fly
 } dt_bauhaus_combobox_data_t;
 
 typedef union dt_bauhaus_data_t
@@ -137,7 +168,12 @@ typedef struct dt_bauhaus_widget_t
   // which type of control
   dt_bauhaus_type_t type;
   // associated image operation module (to handle focus and such)
-  dt_iop_module_t *module;
+  dt_gui_module_t *module;
+  // pointer to iop field linked to widget
+  gpointer field;
+  // type of field
+  dt_introspection_type_t field_type;
+
   // label text, short
   char label[256];
   // callback function to draw the quad icon
@@ -148,19 +184,33 @@ typedef struct dt_bauhaus_widget_t
   void *quad_paint_data;
   // quad is a toggle button?
   int quad_toggle;
+  // show quad icon or space
+  gboolean show_quad;
 
-  // function to populate the combo list on the fly
-  void (*combo_populate)(GtkWidget *w, struct dt_iop_module_t **module);
+  // horizontally expand to fit container's width. Set to TRUE by default,
+  // assuming vertical columns. Manually set to FALSE if using in toolbar menu.
+  gboolean expand;
+
+  // margin and padding structure, defined in css, retrieve on each draw
+  GtkBorder *margin, *padding;
+
+  // TRUE if accels should not be enabled here.
+  // Use that for blending
+  gboolean no_accels;
+  gboolean no_module_list;
+
+  // Reference to the global bauhaus structure holding common styles and such.
+  dt_bauhaus_t *bauhaus;
+
+  // Use the app-wise default value-changed callback from *bauhaus
+  // or use custom implementation
+  gboolean use_default_callback;
 
   // goes last, might extend past the end:
   dt_bauhaus_data_t data;
+
 } dt_bauhaus_widget_t;
 
-// class of our new widget, inheriting from drawing area
-typedef struct dt_bauhaus_widget_class_t
-{
-  GtkDrawingAreaClass parent_class;
-} dt_bauhaus_widget_class_t;
 
 // global static data:
 enum
@@ -170,16 +220,30 @@ enum
   DT_BAUHAUS_LAST_SIGNAL
 };
 
-typedef struct dt_bauhaus_t
+
+// class of our new widget, inheriting from drawing area
+typedef struct dt_bauhaus_widget_class_t
 {
-  dt_bauhaus_widget_t *current;
+  GtkDrawingAreaClass parent_class;
+
+  // our custom signals
+  guint signals[DT_BAUHAUS_LAST_SIGNAL];
+} dt_bauhaus_widget_class_t;
+
+struct dt_bauhaus_t
+{
+  // The bauhaus widget popup is shared across widgets,
+  // so we need to track which one is currently capturing it
+  struct dt_bauhaus_widget_t *current;
   GtkWidget *popup_window;
   GtkWidget *popup_area;
+
   // are set by the motion notification, to be used during drawing.
   float mouse_x, mouse_y;
+
   // time when the popup window was opened. this is sortof a hack to
   // detect `double clicks between windows' to reset the combobox.
-  double opentime;
+  guint32 opentime;
   // pointer position when popup window is closed
   float end_mouse_x, end_mouse_y;
   // used to determine whether the user crossed the line already.
@@ -188,55 +252,45 @@ typedef struct dt_bauhaus_t
   // key input buffer
   char keys[64];
   int keys_cnt;
-  // our custom signals
-  guint signals[DT_BAUHAUS_LAST_SIGNAL];
 
-  // vim-style keyboard interfacing/scripting stuff:
-  GHashTable *keymap; // hashtable translating control name -> bauhaus widget ptr
-  GList *key_mod;     // for autocomplete, before the point: module.
-  GList *key_val;     // for autocomplete, after the point: .value
-  char key_history[64][256];
+  // flag set on button press indicating that popup should be hidden in button release handler
+  gboolean hiding;
 
   // appearance relevant stuff:
   // sizes and fonts:
-  float scale;                           // gui scale multiplier
-  float widget_space;                      // space between widgets in a module
-  float line_space;                        // space between lines of text in e.g. the combo box
-  float line_height;                       // height of a line of text
+  float line_height;                     // height of a line of text
   float marker_size;                     // height of the slider indicator
   float baseline_size;                   // height of the slider bar
   float border_width;                    // width of the border of the slider marker
   float quad_width;                      // width of the quad area to paint icons
-  float label_font_size;                 // percent of line height to fill with font for labels
-  float value_font_size;                 // percent of line height to fill with font for values
-  char label_font[256];                  // font to draw the label with
-  char value_font[256];                  // font to draw the value with
   PangoFontDescription *pango_font_desc; // no need to recreate this for every string we want to print
 
-  // the slider popup has a blinking cursor
-  guint cursor_timeout;
-  gboolean cursor_visible;
-  int cursor_blink_counter;
-
   // colors for sliders and comboboxes
-  GdkRGBA color_fg, color_fg_insensitive, color_bg, color_border, indicator_border, color_fill;
+  GdkRGBA color_fg, color_fg_insensitive, color_bg, color_border, indicator_border, color_fill,
+      color_value, color_value_insensitive, color_value_text, color_value_text_insensitive;
 
   // colors for graphs
-  GdkRGBA graph_bg, graph_border, graph_fg, graph_grid, graph_fg_active, inset_histogram;
-} dt_bauhaus_t;
+  GdkRGBA graph_bg, graph_exterior, graph_border, graph_fg, graph_grid, graph_fg_active, graph_overlay, inset_histogram;
+  GdkRGBA graph_colors[3];               // primaries
+  GdkRGBA colorlabels[DT_COLORLABELS_LAST];
+
+  // View-wise default callback to wire to the value-changed signal
+  // if the widget declaration sets the boolean
+  void (*default_value_changed_callback)(GtkWidget *widget);
+};
 
 #define DT_BAUHAUS_SPACE 0
 
 
-void dt_bauhaus_init();
-void dt_bauhaus_cleanup();
+dt_bauhaus_t * dt_bauhaus_init();
+void dt_bauhaus_cleanup(dt_bauhaus_t *bauhaus);
 
 // load theme colors, fonts, etc
-void dt_bauhaus_load_theme();
+void dt_bauhaus_load_theme(dt_bauhaus_t *bauhaus);
 
 // common functions:
 // set the label text:
-void dt_bauhaus_widget_set_label(GtkWidget *w, const char *section, const char *label);
+void dt_bauhaus_widget_set_label(GtkWidget *w, const char *label);
 const char* dt_bauhaus_widget_get_label(GtkWidget *w);
 // attach a custom painted quad to the space at the right side (overwriting the default icon if any):
 void dt_bauhaus_widget_set_quad_paint(GtkWidget *w, dt_bauhaus_quad_paint_f f, int paint_flags, void *paint_data);
@@ -246,28 +300,36 @@ void dt_bauhaus_widget_set_quad_toggle(GtkWidget *w, int toggle);
 void dt_bauhaus_widget_set_quad_active(GtkWidget *w, int active);
 // get active status for the quad toggle button:
 int dt_bauhaus_widget_get_quad_active(GtkWidget *w);
+// set quad visibility:
+void dt_bauhaus_widget_set_quad_visibility(GtkWidget *w, const gboolean visible);
+// set pointer to iop params field:
+void dt_bauhaus_widget_set_field(GtkWidget *w, gpointer field, dt_introspection_type_t field_type);
 
-void dt_bauhaus_hide_popup();
-void dt_bauhaus_show_popup(dt_bauhaus_widget_t *w);
+void dt_bauhaus_hide_popup(dt_bauhaus_t *bh);
+void dt_bauhaus_show_popup(GtkWidget *w);
 
 // slider:
-GtkWidget *dt_bauhaus_slider_new(dt_iop_module_t *self);
-GtkWidget *dt_bauhaus_slider_new_with_range(dt_iop_module_t *self, float min, float max, float step,
+GtkWidget *dt_bauhaus_slider_new(dt_bauhaus_t *bh, dt_gui_module_t *self);
+GtkWidget *dt_bauhaus_slider_new_with_range(dt_bauhaus_t *bh, dt_gui_module_t *self, float min, float max, float step,
                                             float defval, int digits);
-GtkWidget *dt_bauhaus_slider_new_with_range_and_feedback(dt_iop_module_t *self, float min, float max,
+GtkWidget *dt_bauhaus_slider_new_with_range_and_feedback(dt_bauhaus_t *bh, dt_gui_module_t *self, float min, float max,
                                                          float step, float defval, int digits, int feedback);
 
-GtkWidget *dt_bauhaus_slider_from_widget(dt_bauhaus_widget_t* widget, dt_iop_module_t *self, float min, float max,
-                                                         float step, float defval, int digits, int feedback);
+GtkWidget *dt_bauhaus_slider_from_widget(dt_bauhaus_t *bh, dt_bauhaus_widget_t *widget, dt_gui_module_t *self, float min, float max,
+                                         float step, float defval, int digits, int feedback);
+
 // outside doesn't see the real type, we cast it internally.
 void dt_bauhaus_slider_set(GtkWidget *w, float pos);
-void dt_bauhaus_slider_set_soft(GtkWidget *w, float pos);
+void dt_bauhaus_slider_set_val(GtkWidget *w, float val);
 float dt_bauhaus_slider_get(GtkWidget *w);
+float dt_bauhaus_slider_get_val(GtkWidget *w);
+char *dt_bauhaus_slider_get_text(GtkWidget *w, float val);
 
 void dt_bauhaus_slider_set_soft_min(GtkWidget* w, float val);
 float dt_bauhaus_slider_get_soft_min(GtkWidget* w);
 void dt_bauhaus_slider_set_soft_max(GtkWidget* w, float val);
 float dt_bauhaus_slider_get_soft_max(GtkWidget* w);
+void dt_bauhaus_slider_set_soft_range(GtkWidget *widget, float soft_min, float soft_max);
 
 void dt_bauhaus_slider_set_hard_min(GtkWidget* w, float val);
 float dt_bauhaus_slider_get_hard_min(GtkWidget* w);
@@ -279,53 +341,83 @@ int dt_bauhaus_slider_get_digits(GtkWidget *w);
 void dt_bauhaus_slider_set_step(GtkWidget *w, float val);
 float dt_bauhaus_slider_get_step(GtkWidget *w);
 
+void dt_bauhaus_slider_set_feedback(GtkWidget *w, int feedback);
+
 void dt_bauhaus_slider_reset(GtkWidget *widget);
 void dt_bauhaus_slider_set_format(GtkWidget *w, const char *format);
+void dt_bauhaus_slider_set_factor(GtkWidget *w, float factor);
+void dt_bauhaus_slider_set_offset(GtkWidget *w, float offset);
 void dt_bauhaus_slider_set_stop(GtkWidget *widget, float stop, float r, float g, float b);
 void dt_bauhaus_slider_clear_stops(GtkWidget *widget);
 void dt_bauhaus_slider_set_default(GtkWidget *widget, float def);
-void dt_bauhaus_slider_enable_soft_boundaries(GtkWidget *widget, float hard_min, float hard_max);
-void dt_bauhaus_slider_set_callback(GtkWidget *widget, float (*callback)(GtkWidget *self, float value, dt_bauhaus_callback_t dir));
 
 // combobox:
-void dt_bauhaus_combobox_from_widget(dt_bauhaus_widget_t* widget,dt_iop_module_t *self);
-GtkWidget *dt_bauhaus_combobox_new(dt_iop_module_t *self);
+void dt_bauhaus_combobox_from_widget(dt_bauhaus_t *bh, dt_bauhaus_widget_t* widget,dt_gui_module_t *self);
+GtkWidget *dt_bauhaus_combobox_new(dt_bauhaus_t *bh, dt_gui_module_t *self);
+GtkWidget *dt_bauhaus_combobox_new_full(dt_bauhaus_t *bh, dt_gui_module_t *self,
+                                        const char *label, const char *tip, int pos, GtkCallback callback,
+                                        gpointer data, const char **texts);
+
+#define DT_BAUHAUS_COMBOBOX_NEW_FULL(bauhaus, widget, action,  label, tip, pos, callback, data, ...)         \
+{                                                                                                            \
+  static const gchar *texts[] = { __VA_ARGS__, NULL };                                                       \
+  widget = dt_bauhaus_combobox_new_full(bauhaus, action, label, tip, pos, callback, data, texts);            \
+}
 
 void dt_bauhaus_combobox_add(GtkWidget *widget, const char *text);
 void dt_bauhaus_combobox_add_aligned(GtkWidget *widget, const char *text, dt_bauhaus_combobox_alignment_t align);
 void dt_bauhaus_combobox_add_full(GtkWidget *widget, const char *text, dt_bauhaus_combobox_alignment_t align,
-                                  gpointer data, void (*free_func)(void *data));
+                                  gpointer data, void (*free_func)(void *data), gboolean sensitive);
 void dt_bauhaus_combobox_set(GtkWidget *w, int pos);
 gboolean dt_bauhaus_combobox_set_from_text(GtkWidget *w, const char *text);
+gboolean dt_bauhaus_combobox_set_from_value(GtkWidget *w, int value);
 void dt_bauhaus_combobox_remove_at(GtkWidget *widget, int pos);
 void dt_bauhaus_combobox_insert(GtkWidget *widget, const char *text,int pos);
 void dt_bauhaus_combobox_insert_full(GtkWidget *widget, const char *text, dt_bauhaus_combobox_alignment_t align,
                                      gpointer data, void (*free_func)(void *data), int pos);
 int dt_bauhaus_combobox_length(GtkWidget *widget);
 void dt_bauhaus_combobox_set_editable(GtkWidget *w, int editable);
+void dt_bauhaus_combobox_set_selected_text_align(GtkWidget *widget, const dt_bauhaus_combobox_alignment_t text_align);
 int dt_bauhaus_combobox_get_editable(GtkWidget *w);
 const char *dt_bauhaus_combobox_get_text(GtkWidget *w);
 void dt_bauhaus_combobox_set_text(GtkWidget *w, const char *text);
 int dt_bauhaus_combobox_get(GtkWidget *w);
-const GList *dt_bauhaus_combobox_get_entries(GtkWidget *w);
+const char *dt_bauhaus_combobox_get_entry(GtkWidget *w, int pos);
 gpointer dt_bauhaus_combobox_get_data(GtkWidget *widget);
 void dt_bauhaus_combobox_clear(GtkWidget *w);
 void dt_bauhaus_combobox_set_default(GtkWidget *widget, int def);
-int dt_bauhaus_combobox_get_default(GtkWidget *widget);
-void dt_bauhaus_combobox_add_populate_fct(GtkWidget *widget, void (*fct)(GtkWidget *w, struct dt_iop_module_t **module));
+void dt_bauhaus_combobox_add_populate_fct(GtkWidget *widget, void (*fct)(GtkWidget *w, void *module));
+void dt_bauhaus_combobox_add_list(GtkWidget *widget, const char **texts);
 void dt_bauhaus_combobox_entry_set_sensitive(GtkWidget *widget, int pos, gboolean sensitive);
+void dt_bauhaus_combobox_set_entries_ellipsis(GtkWidget *widget, PangoEllipsizeMode ellipis);
 
-// key accel parsing:
-// execute a line of input
-void dt_bauhaus_vimkey_exec(const char *input);
-// give autocomplete suggestions
-GList *dt_bauhaus_vimkey_complete(const char *input);
+/* Disable accels for this widget.
+* WARNING: accels are inited when setting the widget label. This function should be called before.
+* It will be useless for the "one-line" init & setter functions.
+*/
+void dt_bauhaus_disable_accels(GtkWidget *widget);
+/** Prevent this Bauhaus widget from being tracked in the parent module refresh lists. */
+void dt_bauhaus_disable_module_list(GtkWidget *widget);
 
 static inline void set_color(cairo_t *cr, GdkRGBA color)
 {
   cairo_set_source_rgba(cr, color.red, color.green, color.blue, color.alpha);
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+/**
+ * @brief Tell the widget to use the globally-defined default callback in the bauhaus structure
+ * This callback needs to be defined first, of course.
+ *
+ * @param widget
+ */
+void dt_bauhaus_set_use_default_callback(GtkWidget *widget);
+
+#ifdef __cplusplus
+}
+#endif
+
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

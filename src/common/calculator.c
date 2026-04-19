@@ -1,21 +1,28 @@
 /*
     This file is part of darktable,
-    copyright (c) 2013 tobias ellinghaus.
-
+    Copyright (C) 2013-2014, 2016 Tobias Ellinghaus.
+    Copyright (C) 2014 parafin.
+    Copyright (C) 2014 Ulrich Pegelow.
+    Copyright (C) 2016 Roman Lebedev.
+    Copyright (C) 2020 Heiko Bauke.
+    Copyright (C) 2020, 2022 Pascal Obry.
+    Copyright (C) 2022 Martin Bařinka.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include "common/darktable.h"
 #include <glib.h>
 #include <math.h>
 #include <stdio.h>
@@ -47,17 +54,17 @@ typedef union token_data_t
   operators_t operator;
 } token_data_t;
 
-typedef struct token_t
+typedef struct dt_calc_token_t
 {
   token_types_t type;
   token_data_t data;
-} token_t;
+} dt_calc_token_t;
 
 typedef struct parser_state_t
 {
   char *p;
   float x;
-  token_t *token;
+  dt_calc_token_t *token;
 } parser_state_t;
 
 /** the scanner **/
@@ -67,11 +74,11 @@ static float read_number(parser_state_t *self)
   return g_ascii_strtod(self->p, &self->p);
 }
 
-static token_t *get_token(parser_state_t *self)
+static dt_calc_token_t *get_token(parser_state_t *self)
 {
-  if(!self->p) return NULL;
+  if(IS_NULL_PTR(self->p)) return NULL;
 
-  token_t *token = (token_t *)malloc(sizeof(token_t));
+  dt_calc_token_t *token = (dt_calc_token_t *)malloc(sizeof(dt_calc_token_t));
 
   for(; *self->p; self->p++)
   {
@@ -166,7 +173,7 @@ static token_t *get_token(parser_state_t *self)
     }
   }
 
-  free(token);
+  dt_free(token);
   return NULL;
 }
 
@@ -186,22 +193,20 @@ static float parse_expression(parser_state_t *self)
 
 static float parse_additive_expression(parser_state_t *self)
 {
-  float left, right;
+  if(IS_NULL_PTR(self->token)) return NAN;
 
-  if(!self->token) return NAN;
-
-  left = parse_multiplicative_expression(self);
+  float left = parse_multiplicative_expression(self);
 
   while(self->token && self->token->type == T_OPERATOR)
   {
-    operators_t operator= self->token->data.operator;
+    const operators_t operator= self->token->data.operator;
 
     if(operator!= O_PLUS &&operator!= O_MINUS) return left;
 
-    free(self->token);
+    dt_free(self->token);
     self->token = get_token(self);
 
-    right = parse_multiplicative_expression(self);
+    const float right = parse_multiplicative_expression(self);
 
     if(operator== O_PLUS)
       left += right;
@@ -214,22 +219,20 @@ static float parse_additive_expression(parser_state_t *self)
 
 static float parse_multiplicative_expression(parser_state_t *self)
 {
-  float left, right;
+  if(IS_NULL_PTR(self->token)) return NAN;
 
-  if(!self->token) return NAN;
-
-  left = parse_power_expression(self);
+  float left = parse_power_expression(self);
 
   while(self->token && self->token->type == T_OPERATOR)
   {
-    operators_t operator= self->token->data.operator;
+    const operators_t operator= self->token->data.operator;
 
     if(operator!= O_MULTIPLY &&operator!= O_DIVISION &&operator!= O_MODULO) return left;
 
-    free(self->token);
+    dt_free(self->token);
     self->token = get_token(self);
 
-    right = parse_power_expression(self);
+    float right = parse_power_expression(self);
 
     if(operator== O_MULTIPLY)
       left *= right;
@@ -244,20 +247,18 @@ static float parse_multiplicative_expression(parser_state_t *self)
 
 static float parse_power_expression(parser_state_t *self)
 {
-  float left, right;
+  if(IS_NULL_PTR(self->token)) return NAN;
 
-  if(!self->token) return NAN;
-
-  left = parse_unary_expression(self);
+  float left = parse_unary_expression(self);
 
   while(self->token && self->token->type == T_OPERATOR)
   {
     if(self->token->data.operator!= O_POWER) return left;
 
-    free(self->token);
+    dt_free(self->token);
     self->token = get_token(self);
 
-    right = parse_unary_expression(self);
+    const float right = parse_unary_expression(self);
 
     left = powf(left, right);
   }
@@ -267,20 +268,20 @@ static float parse_power_expression(parser_state_t *self)
 
 static float parse_unary_expression(parser_state_t *self)
 {
-  if(!self->token) return NAN;
+  if(IS_NULL_PTR(self->token)) return NAN;
 
   if(self->token->type == T_OPERATOR)
   {
     if(self->token->data.operator== O_MINUS)
     {
-      free(self->token);
+      dt_free(self->token);
       self->token = get_token(self);
 
       return -1.0 * parse_unary_expression(self);
     }
     if(self->token->data.operator== O_PLUS)
     {
-      free(self->token);
+      dt_free(self->token);
       self->token = get_token(self);
 
       return parse_unary_expression(self);
@@ -292,24 +293,23 @@ static float parse_unary_expression(parser_state_t *self)
 
 static float parse_primary_expression(parser_state_t *self)
 {
-  if(!self->token) return NAN;
+  if(IS_NULL_PTR(self->token)) return NAN;
 
   if(self->token->type == T_NUMBER)
   {
-    float result = self->token->data.number;
-    free(self->token);
+    const float result = self->token->data.number;
+    dt_free(self->token);
     self->token = get_token(self);
     return result;
   }
   if(self->token->type == T_OPERATOR && self->token->data.operator== O_LEFTROUND)
   {
-    float result;
-    free(self->token);
+    dt_free(self->token);
     self->token = get_token(self);
-    result = parse_expression(self);
-    if(!self->token || self->token->type != T_OPERATOR || self->token->data.operator!= O_RIGHTROUND)
+    const float result = parse_expression(self);
+    if(IS_NULL_PTR(self->token) || self->token->type != T_OPERATOR || self->token->data.operator!= O_RIGHTROUND)
       return NAN;
-    free(self->token);
+    dt_free(self->token);
     self->token = get_token(self);
     return result;
   }
@@ -319,11 +319,10 @@ static float parse_primary_expression(parser_state_t *self)
 
 /** the public interface **/
 
-float dt_calculator_solve(float x, const char *formula)
+float dt_calculator_solve(const float x, const char *formula)
 {
-  if(formula == NULL || *formula == '\0') return NAN;
+  if(IS_NULL_PTR(formula) || *formula == '\0') return NAN;
 
-  float result;
   gchar *dotformula = g_strdup(formula);
   parser_state_t *self = (parser_state_t *)malloc(sizeof(parser_state_t));
 
@@ -331,6 +330,8 @@ float dt_calculator_solve(float x, const char *formula)
   self->x = x;
 
   self->token = get_token(self);
+
+  float result = .0f;
 
   //   operators_t operator = -1;
   if(self->token && self->token->type == T_OPERATOR)
@@ -350,7 +351,7 @@ float dt_calculator_solve(float x, const char *formula)
       //       case O_MODULO:
       //       case O_POWER:
       //         operator = self->token->data.operator;
-      //         free(self->token);
+      //         g_free(self->token);
       //         self->token = get_token(self);
       //         break;
       default:
@@ -374,9 +375,9 @@ float dt_calculator_solve(float x, const char *formula)
   if(self->token) result = NAN;
 
 end:
-  free(self->token);
-  free(self);
-  g_free(dotformula);
+  dt_free(self->token);
+  dt_free(self);
+  dt_free(dotformula);
 
   return result;
 }
@@ -395,6 +396,8 @@ end:
 //   return 0;
 // }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

@@ -1,17 +1,44 @@
 /*
     This file is part of darktable,
-    copyright (c) 2010-2011 henrik andersson.
-
+    Copyright (C) 2010 calca.
+    Copyright (C) 2010-2012 Henrik Andersson.
+    Copyright (C) 2010-2012 johannes hanika.
+    Copyright (C) 2010-2017 Tobias Ellinghaus.
+    Copyright (C) 2012-2013, 2019-2022 Aldric Renaudin.
+    Copyright (C) 2012 Frédéric Grollier.
+    Copyright (C) 2012-2013 Jérémy Rosen.
+    Copyright (C) 2012-2015, 2017, 2019-2022 Pascal Obry.
+    Copyright (C) 2012 Richard Levitte.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2012-2013, 2015 Ulrich Pegelow.
+    Copyright (C) 2013 Pascal de Bruijn.
+    Copyright (C) 2013 Simon Spannagel.
+    Copyright (C) 2014, 2016 Roman Lebedev.
+    Copyright (C) 2018-2019 Edgardo Hoszowski.
+    Copyright (C) 2019, 2021 Hanno Schwalm.
+    Copyright (C) 2019-2020 Heiko Bauke.
+    Copyright (C) 2019-2020 Philippe Weyland.
+    Copyright (C) 2020 Chris Elston.
+    Copyright (C) 2020-2021 darkelectron.
+    Copyright (C) 2020 EdgarLux.
+    Copyright (C) 2020-2022 Hubert Kowalski.
+    Copyright (C) 2020 JP Verrue.
+    Copyright (C) 2021-2022 Diederik Ter Rahe.
+    Copyright (C) 2021 luzpaz.
+    Copyright (C) 2021 Ralf Brown.
+    Copyright (C) 2022, 2025-2026 Aurélien PIERRE.
+    Copyright (C) 2022 Martin Bařinka.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -26,11 +53,16 @@
 #include "common/history_snapshot.h"
 #include "common/image_cache.h"
 #include "common/imageio.h"
+#include "common/iop_order.h"
 #include "common/tags.h"
 #include "control/control.h"
-#include "develop/develop.h"
 
-#include "gui/accelerators.h"
+static sqlite3_stmt *_styles_get_list_stmt = NULL;
+static sqlite3_stmt *_styles_apply_items_stmt = NULL;
+#include "develop/develop.h"
+#include "develop/dev_history.h"
+
+
 #include "gui/styles.h"
 #include <libxml/encoding.h>
 #include <libxml/xmlwriter.h>
@@ -39,10 +71,13 @@
 #include <stdio.h>
 #include <string.h>
 
+#define DT_IOP_ORDER_INFO (darktable.unmuted & DT_DEBUG_IOPORDER)
+
 typedef struct
 {
   GString *name;
   GString *description;
+  GList *iop_list;
 } StyleInfoData;
 
 typedef struct
@@ -69,46 +104,36 @@ typedef struct
 void dt_style_free(gpointer data)
 {
   dt_style_t *style = (dt_style_t *)data;
-  g_free(style->name);
-  g_free(style->description);
+  dt_free(style->name);
+  dt_free(style->description);
   style->name = NULL;
   style->description = NULL;
-  g_free(style);
+  dt_free(style);
 }
 
 void dt_style_item_free(gpointer data)
 {
   dt_style_item_t *item = (dt_style_item_t *)data;
-  g_free(item->name);
-  g_free(item->operation);
-  g_free(item->multi_name);
-  free(item->params);
-  free(item->blendop_params);
+  dt_free(item->name);
+  dt_free(item->operation);
+  dt_free(item->multi_name);
+  dt_free(item->params);
+  dt_free(item->blendop_params);
   item->name = NULL;
   item->operation = NULL;
   item->multi_name = NULL;
   item->params = NULL;
   item->blendop_params = NULL;
-  free(item);
+  dt_free(item);
 }
 
-static gboolean _apply_style_shortcut_callback(GtkAccelGroup *accel_group, GObject *acceleratable,
-                                               guint keyval, GdkModifierType modifier, gpointer data)
-{
-  dt_styles_apply_to_selection(data, 0);
-  return TRUE;
-}
-
-static void _destroy_style_shortcut_callback(gpointer data, GClosure *closure)
-{
-  g_free(data);
-}
-
-static int32_t dt_styles_get_id_by_name(const char *name);
+int32_t dt_styles_get_id_by_name(const char *name);
 
 gboolean dt_styles_exists(const char *name)
 {
-  return (dt_styles_get_id_by_name(name)) != 0 ? TRUE : FALSE;
+  if(name)
+    return (dt_styles_get_id_by_name(name)) != 0 ? TRUE : FALSE;
+  return FALSE;
 }
 
 static void _dt_style_cleanup_multi_instance(int id)
@@ -154,16 +179,16 @@ static void _dt_style_cleanup_multi_instance(int id)
 
     d->rowid = sqlite3_column_int(stmt, 0);
     d->mi = last_mi;
-    list = g_list_append(list, d);
+    list = g_list_prepend(list, d);
   }
   sqlite3_finalize(stmt);
+  list = g_list_reverse(list);   // list was built in reverse order, so un-reverse it
 
   /* 2. now update all multi_instance values previously recorded */
 
-  list = g_list_first(list);
-  while(list)
+  for(GList *list_iter = list; list_iter; list_iter = g_list_next(list_iter))
   {
-    struct _data *d = (struct _data *)list->data;
+    struct _data *d = (struct _data *)list_iter->data;
 
     DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
                                 "UPDATE data.style_items SET multi_priority=?1 WHERE rowid=?2", -1, &stmt, NULL);
@@ -171,43 +196,99 @@ static void _dt_style_cleanup_multi_instance(int id)
     DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, d->rowid);
     sqlite3_step(stmt);
     sqlite3_finalize(stmt);
-
-    list = g_list_next(list);
   }
 
-  g_list_free_full(list, free);
+  /* 3. free the list we built in step 1 */
+  g_list_free_full(list, dt_free_gpointer);
+  list = NULL;
 }
 
-static gboolean dt_styles_create_style_header(const char *name, const char *description)
+gboolean dt_styles_has_module_order(const char *name)
 {
   sqlite3_stmt *stmt;
+  // clang-format off
+  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                              "SELECT iop_list"
+                              " FROM data.styles"
+                              " WHERE name=?1",
+                              -1, &stmt, NULL);
+  // clang-format on
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 1, name, -1, SQLITE_TRANSIENT);
+  sqlite3_step(stmt);
+  const gboolean has_iop_list = (sqlite3_column_type(stmt, 0) != SQLITE_NULL);
+  sqlite3_finalize(stmt);
+  return has_iop_list;
+}
+
+GList *dt_styles_module_order_list(const char *name)
+{
+  GList *iop_list = NULL;
+  sqlite3_stmt *stmt;
+  // clang-format off
+  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                              "SELECT iop_list"
+                              " FROM data.styles"
+                              " WHERE name=?1",
+                              -1, &stmt, NULL);
+  // clang-format on
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 1, name, -1, SQLITE_TRANSIENT);
+  sqlite3_step(stmt);
+  if(sqlite3_column_type(stmt, 0) != SQLITE_NULL)
+  {
+    const char *iop_list_txt = (char *)sqlite3_column_text(stmt, 0);
+    iop_list = dt_ioppr_deserialize_text_iop_order_list(iop_list_txt);
+  }
+  sqlite3_finalize(stmt);
+  return iop_list;
+}
+
+static gboolean dt_styles_create_style_header(const char *name, const char *description, GList *iop_list)
+{
+  sqlite3_stmt *stmt;
+
   if(dt_styles_get_id_by_name(name) != 0)
   {
     dt_control_log(_("style with name '%s' already exists"), name);
     return FALSE;
   }
+
+  char *iop_list_txt = NULL;
+
   /* first create the style header */
+  // clang-format off
   DT_DEBUG_SQLITE3_PREPARE_V2(
       dt_database_get(darktable.db),
-      "INSERT INTO data.styles (name,description,id) VALUES "
-      "(?1,?2,(SELECT COALESCE(MAX(id),0)+1 FROM data.styles))", -1, &stmt, NULL);
+      "INSERT INTO data.styles (name, description, id, iop_list)"
+      " VALUES (?1, ?2, (SELECT COALESCE(MAX(id),0)+1 FROM data.styles), ?3)", -1, &stmt, NULL);
+  // clang-format on
   DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 1, name, -1, SQLITE_STATIC);
   DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 2, description, -1, SQLITE_STATIC);
+  if(iop_list)
+  {
+    iop_list_txt = dt_ioppr_serialize_text_iop_order_list(iop_list);
+    DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 3, iop_list_txt, -1, SQLITE_STATIC);
+  }
+  else
+    sqlite3_bind_null(stmt, 3);
+
   sqlite3_step(stmt);
   sqlite3_finalize(stmt);
+
+  dt_free(iop_list_txt);
   return TRUE;
 }
 
-static void _dt_style_update_from_image(int id, int imgid, GList *filter, GList *update)
+static void _dt_style_update_from_image(int id, int32_t imgid, GList *filter, GList *update)
 {
-  if(update && imgid != -1)
+  if(update && imgid != UNKNOWN_IMAGE)
   {
     GList *list = filter;
     GList *upd = update;
     char query[4096] = { 0 };
     char tmp[500];
     char *fields[] = { "op_params",       "module",         "enabled",    "blendop_params",
-                       "blendop_version", "multi_priority", "multi_name", "iop_order", 0 };
+                       "blendop_version", "multi_priority", "multi_name", 0 };
+
     do
     {
       query[0] = '\0';
@@ -220,8 +301,9 @@ static void _dt_style_update_from_image(int id, int imgid, GList *filter, GList 
         for(int k = 0; fields[k]; k++)
         {
           if(k != 0) g_strlcat(query, ",", sizeof(query));
-          snprintf(tmp, sizeof(tmp), "%s=(SELECT %s FROM main.history WHERE imgid=%d AND num=%d)", fields[k],
-                   fields[k], imgid, GPOINTER_TO_INT(upd->data));
+          snprintf(tmp, sizeof(tmp),
+                   "%s=(SELECT %s FROM main.history WHERE imgid=%d AND num=%d)",
+                   fields[k], fields[k], imgid, GPOINTER_TO_INT(upd->data));
           g_strlcat(query, tmp, sizeof(query));
         }
         snprintf(tmp, sizeof(tmp), " WHERE styleid=%d AND data.style_items.num=%d", id,
@@ -230,13 +312,22 @@ static void _dt_style_update_from_image(int id, int imgid, GList *filter, GList 
       }
       // update only, so we want to insert the new style item
       else if(GPOINTER_TO_INT(upd->data) != -1)
-        snprintf(query, sizeof(query), "INSERT INTO data.style_items "
-                                       "(styleid,num,module,operation,op_params,enabled,blendop_params,"
-                                       "blendop_version,multi_priority,multi_name,iop_order) SELECT %d,(SELECT num+1 "
-                                       "FROM data.style_items WHERE styleid=%d ORDER BY num DESC LIMIT 1), "
-                                       "module,operation,op_params,enabled,blendop_params,blendop_version,"
-                                       "multi_priority,multi_name,iop_order FROM main.history WHERE imgid=%d AND num=%d",
+        // clang-format off
+        snprintf(query, sizeof(query),
+                 "INSERT INTO data.style_items "
+                 "  (styleid, num, module, operation, op_params, enabled, blendop_params,"
+                 "   blendop_version, multi_priority, multi_name)"
+                 " SELECT %d,"
+                 "    (SELECT num+1 "
+                 "     FROM data.style_items"
+                 "     WHERE styleid=%d"
+                 "     ORDER BY num DESC LIMIT 1), "
+                 "   module, operation, op_params, enabled, blendop_params, blendop_version,"
+                 "   multi_priority, multi_name"
+                 " FROM main.history"
+                 " WHERE imgid=%d AND num=%d",
                  id, id, imgid, GPOINTER_TO_INT(upd->data));
+        // clang-format on
 
       if(*query) DT_DEBUG_SQLITE3_EXEC(dt_database_get(darktable.db), query, NULL, NULL, NULL);
 
@@ -246,17 +337,54 @@ static void _dt_style_update_from_image(int id, int imgid, GList *filter, GList 
   }
 }
 
-void dt_styles_update(const char *name, const char *newname, const char *newdescription, GList *filter,
-                      int imgid, GList *update)
+static void  _dt_style_update_iop_order(const gchar *name, const int id, const int32_t imgid,
+                                        const gboolean copy_iop_order, const gboolean update_iop_order)
 {
   sqlite3_stmt *stmt;
-  int id = 0;
-  gchar *desc = NULL;
 
-  id = dt_styles_get_id_by_name(name);
+  GList *iop_list = dt_styles_module_order_list(name);
+
+  // if we update or if the style does not contains an order then the
+  // copy must be done using the imgid iop-order.
+
+  if(update_iop_order || IS_NULL_PTR(iop_list))
+    iop_list = dt_ioppr_get_iop_order_list(imgid, FALSE);
+
+  gchar *iop_list_txt = dt_ioppr_serialize_text_iop_order_list(iop_list);
+
+  if(copy_iop_order || update_iop_order)
+  {
+    // copy from style name to style id
+    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                                "UPDATE data.styles SET iop_list=?1 WHERE id=?2", -1, &stmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 1, iop_list_txt, -1, SQLITE_TRANSIENT);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, id);
+  }
+  else
+  {
+    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                                "UPDATE data.styles SET iop_list=NULL WHERE id=?1", -1, &stmt, NULL);
+    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, id);
+  }
+
+  g_list_free_full(iop_list, dt_free_gpointer);
+  iop_list = NULL;
+  dt_free(iop_list_txt);
+
+  sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+}
+
+void dt_styles_update(const char *name, const char *newname, const char *newdescription, GList *filter,
+                      const int32_t imgid, GList *update,
+                      const gboolean copy_iop_order, const gboolean update_iop_order)
+{
+  sqlite3_stmt *stmt;
+
+  const int id = dt_styles_get_id_by_name(name);
   if(id == 0) return;
 
-  desc = dt_styles_get_description(name);
+  gchar *desc = dt_styles_get_description(name);
 
   if((g_strcmp0(name, newname)) || (g_strcmp0(desc, newdescription)))
   {
@@ -271,16 +399,15 @@ void dt_styles_update(const char *name, const char *newname, const char *newdesc
 
   if(filter)
   {
-    GList *list = filter;
     char tmp[64];
     char include[2048] = { 0 };
     g_strlcat(include, "num NOT IN (", sizeof(include));
-    do
+    for(GList *list = filter; list; list = g_list_next(list))
     {
-      if(list != g_list_first(list)) g_strlcat(include, ",", sizeof(include));
+      if(list != filter) g_strlcat(include, ",", sizeof(include));
       snprintf(tmp, sizeof(tmp), "%d", GPOINTER_TO_INT(list->data));
       g_strlcat(include, tmp, sizeof(include));
-    } while((list = g_list_next(list)));
+    }
     g_strlcat(include, ")", sizeof(include));
 
     char query[4096] = { 0 };
@@ -293,85 +420,72 @@ void dt_styles_update(const char *name, const char *newname, const char *newdesc
 
   _dt_style_update_from_image(id, imgid, filter, update);
 
+  _dt_style_update_iop_order(name, id, imgid, copy_iop_order, update_iop_order);
+
   _dt_style_cleanup_multi_instance(id);
 
   /* backup style to disk */
-  char stylesdir[PATH_MAX] = { 0 };
-  dt_loc_get_user_config_dir(stylesdir, sizeof(stylesdir));
-  g_strlcat(stylesdir, "/styles", sizeof(stylesdir));
-  g_mkdir_with_parents(stylesdir, 00755);
+  dt_styles_save_to_file(newname, NULL, TRUE);
 
-  dt_styles_save_to_file(newname, stylesdir, TRUE);
+  DT_DEBUG_CONTROL_SIGNAL_RAISE(darktable.signals, DT_SIGNAL_STYLE_CHANGED);
 
-  /* delete old accelerator and create a new one */
-  // TODO: should better use dt_accel_rename_global() to keep the old accel_key untouched, but it seems to be
-  // buggy
-  if(g_strcmp0(name, newname))
-  {
-    char tmp_accel[1024];
-    snprintf(tmp_accel, sizeof(tmp_accel), C_("accel", "styles/apply %s"), name);
-    dt_accel_deregister_global(tmp_accel);
-
-    gchar *tmp_name = g_strdup(newname); // freed by _destroy_style_shortcut_callback
-    snprintf(tmp_accel, sizeof(tmp_accel), C_("accel", "styles/apply %s"), newname);
-    dt_accel_register_global(tmp_accel, 0, 0);
-    GClosure *closure;
-    closure = g_cclosure_new(G_CALLBACK(_apply_style_shortcut_callback), tmp_name,
-                             _destroy_style_shortcut_callback);
-    dt_accel_connect_global(tmp_accel, closure);
-  }
-
-  dt_control_signal_raise(darktable.signals, DT_SIGNAL_STYLE_CHANGED);
-
-  g_free(desc);
+  dt_free(desc);
 }
 
 void dt_styles_create_from_style(const char *name, const char *newname, const char *description,
-                                 GList *filter, int imgid, GList *update)
+                                 GList *filter, const int32_t imgid, GList *update,
+                                 const gboolean copy_iop_order, const gboolean update_iop_order)
 {
   sqlite3_stmt *stmt;
   int id = 0;
-  int oldid = 0;
 
-  oldid = dt_styles_get_id_by_name(name);
+  const int oldid = dt_styles_get_id_by_name(name);
   if(oldid == 0) return;
 
   /* create the style header */
-  if(!dt_styles_create_style_header(newname, description)) return;
+  if(!dt_styles_create_style_header(newname, description, NULL)) return;
 
   if((id = dt_styles_get_id_by_name(newname)) != 0)
   {
     if(filter)
     {
-      GList *list = filter;
       char tmp[64];
       char include[2048] = { 0 };
       g_strlcat(include, "num IN (", sizeof(include));
-      do
+      for(GList *list = filter; list; list = g_list_next(list))
       {
-        if(list != g_list_first(list)) g_strlcat(include, ",", sizeof(include));
+        if(list != filter) g_strlcat(include, ",", sizeof(include));
         snprintf(tmp, sizeof(tmp), "%d", GPOINTER_TO_INT(list->data));
         g_strlcat(include, tmp, sizeof(include));
-      } while((list = g_list_next(list)));
+      }
       g_strlcat(include, ")", sizeof(include));
       char query[4096] = { 0 };
 
-      snprintf(query, sizeof(query), "INSERT INTO data.style_items "
-                                     "(styleid,num,module,operation,op_params,enabled,blendop_params,blendop_"
-                                     "version,multi_priority,multi_name,iop_order) SELECT ?1, "
-                                     "num,module,operation,op_params,enabled,blendop_params,blendop_version,"
-                                     "multi_priority,multi_name,iop_order FROM data.style_items WHERE styleid=?2 AND %s",
+      // clang-format off
+      snprintf(query, sizeof(query),
+               "INSERT INTO data.style_items "
+               "  (styleid,num,module,operation,op_params,enabled,blendop_params,blendop_version,"
+               "   multi_priority,multi_name)"
+               " SELECT ?1, num,module,operation,op_params,enabled,blendop_params,blendop_version,"
+               "   multi_priority,multi_name"
+               " FROM data.style_items"
+               " WHERE styleid=?2 AND %s",
                include);
+      // clang-format on
       DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), query, -1, &stmt, NULL);
     }
     else
+      // clang-format off
       DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
                                   "INSERT INTO data.style_items "
-                                  "(styleid,num,module,operation,op_params,enabled,blendop_params,blendop_"
-                                  "version,multi_priority,multi_name,iop_order) SELECT ?1, "
-                                  "num,module,operation,op_params,enabled,blendop_params,blendop_version,"
-                                  "multi_priority,multi_name,iop_order FROM data.style_items WHERE styleid=?2",
+                                  "  (styleid,num,module,operation,op_params,enabled,blendop_params,"
+                                  "   blendop_version,multi_priority,multi_name)"
+                                  " SELECT ?1, num,module,operation,op_params,enabled,blendop_params,"
+                                  "        blendop_version,multi_priority,multi_name"
+                                  " FROM data.style_items"
+                                  " WHERE styleid=?2",
                                   -1, &stmt, NULL);
+    // clang-format on
     DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, id);
     DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, oldid);
     sqlite3_step(stmt);
@@ -381,70 +495,78 @@ void dt_styles_create_from_style(const char *name, const char *newname, const ch
 
     _dt_style_update_from_image(id, imgid, filter, update);
 
+    _dt_style_update_iop_order(name, id, imgid, copy_iop_order, update_iop_order);
+
     _dt_style_cleanup_multi_instance(id);
 
     /* backup style to disk */
-    char stylesdir[PATH_MAX] = { 0 };
-    dt_loc_get_user_config_dir(stylesdir, sizeof(stylesdir));
-    g_strlcat(stylesdir, "/styles", sizeof(stylesdir));
-    g_mkdir_with_parents(stylesdir, 00755);
+    dt_styles_save_to_file(newname, NULL, FALSE);
 
-    dt_styles_save_to_file(newname, stylesdir, FALSE);
-
-    char tmp_accel[1024];
-    gchar *tmp_name = g_strdup(newname); // freed by _destroy_style_shortcut_callback
-    snprintf(tmp_accel, sizeof(tmp_accel), C_("accel", "styles/apply %s"), newname);
-    dt_accel_register_global(tmp_accel, 0, 0);
-    GClosure *closure;
-    closure = g_cclosure_new(G_CALLBACK(_apply_style_shortcut_callback), tmp_name,
-                             _destroy_style_shortcut_callback);
-    dt_accel_connect_global(tmp_accel, closure);
     dt_control_log(_("style named '%s' successfully created"), newname);
-    dt_control_signal_raise(darktable.signals, DT_SIGNAL_STYLE_CHANGED);
+    DT_DEBUG_CONTROL_SIGNAL_RAISE(darktable.signals, DT_SIGNAL_STYLE_CHANGED);
   }
 }
 
-gboolean dt_styles_create_from_image(const char *name, const char *description, int32_t imgid, GList *filter)
+gboolean dt_styles_create_from_image(const char *name, const char *description,
+                                     const int32_t imgid, GList *filter, gboolean copy_iop_order)
 {
   int id = 0;
   sqlite3_stmt *stmt;
 
+  GList *iop_list = NULL;
+  if(copy_iop_order)
+  {
+    iop_list = dt_ioppr_get_iop_order_list(imgid, FALSE);
+  }
+
   /* first create the style header */
-  if(!dt_styles_create_style_header(name, description)) return FALSE;
+  if(!dt_styles_create_style_header(name, description, iop_list)) return FALSE;
+
+  g_list_free_full(iop_list, dt_free_gpointer);
+  iop_list = NULL;
 
   if((id = dt_styles_get_id_by_name(name)) != 0)
   {
     /* create the style_items from source image history stack */
     if(filter)
     {
-      GList *list = filter;
       char tmp[64];
       char include[2048] = { 0 };
       g_strlcat(include, "num IN (", sizeof(include));
-      do
+      for(GList *list = filter; list; list = g_list_next(list))
       {
-        if(list != g_list_first(list)) g_strlcat(include, ",", sizeof(include));
+        if(list != filter) g_strlcat(include, ",", sizeof(include));
         snprintf(tmp, sizeof(tmp), "%d", GPOINTER_TO_INT(list->data));
         g_strlcat(include, tmp, sizeof(include));
-      } while((list = g_list_next(list)));
+      }
+
       g_strlcat(include, ")", sizeof(include));
       char query[4096] = { 0 };
-      snprintf(query, sizeof(query), "INSERT INTO data.style_items "
-                                     "(styleid,num,module,operation,op_params,enabled,blendop_params,blendop_"
-                                     "version,multi_priority,multi_name,iop_order) SELECT ?1, "
-                                     "num,module,operation,op_params,enabled,blendop_params,blendop_version,"
-                                     "multi_priority,multi_name,iop_order FROM main.history WHERE imgid=?2 AND %s",
+      // clang-format off
+      snprintf(query, sizeof(query),
+               "INSERT INTO data.style_items"
+               " (styleid,num,module,operation,op_params,enabled,blendop_params,"
+               "  blendop_version,multi_priority,multi_name)"
+               " SELECT ?1, num,module,operation,op_params,enabled,blendop_params,blendop_version,"
+               "  multi_priority,multi_name"
+               " FROM main.history"
+               " WHERE imgid=?2 AND %s",
                include);
+      // clang-format on
       DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), query, -1, &stmt, NULL);
     }
     else
+      // clang-format off
       DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
-                                  "INSERT INTO data.style_items "
-                                  "(styleid,num,module,operation,op_params,enabled,blendop_params,blendop_"
-                                  "version,multi_priority,multi_name,iop_order) SELECT ?1, "
-                                  "num,module,operation,op_params,enabled,blendop_params,blendop_version,"
-                                  "multi_priority,multi_name,iop_order FROM main.history WHERE imgid=?2",
+                                  "INSERT INTO data.style_items"
+                                  "  (styleid,num,module,operation,op_params,enabled,blendop_params,"
+                                  "   blendop_version,multi_priority,multi_name)"
+                                  " SELECT ?1, num,module,operation,op_params,enabled,blendop_params,blendop_version,"
+                                  "   multi_priority,multi_name"
+                                  " FROM main.history"
+                                  " WHERE imgid=?2",
                                   -1, &stmt, NULL);
+      // clang-format on
     DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, id);
     DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, imgid);
     sqlite3_step(stmt);
@@ -453,327 +575,450 @@ gboolean dt_styles_create_from_image(const char *name, const char *description, 
     _dt_style_cleanup_multi_instance(id);
 
     /* backup style to disk */
-    char stylesdir[PATH_MAX] = { 0 };
-    dt_loc_get_user_config_dir(stylesdir, sizeof(stylesdir));
-    g_strlcat(stylesdir, "/styles", sizeof(stylesdir));
-    g_mkdir_with_parents(stylesdir, 00755);
+    dt_styles_save_to_file(name, NULL, FALSE);
 
-    dt_styles_save_to_file(name, stylesdir, FALSE);
-
-    char tmp_accel[1024];
-    gchar *tmp_name = g_strdup(name); // freed by _destroy_style_shortcut_callback
-    snprintf(tmp_accel, sizeof(tmp_accel), C_("accel", "styles/apply %s"), name);
-    dt_accel_register_global(tmp_accel, 0, 0);
-    GClosure *closure;
-    closure = g_cclosure_new(G_CALLBACK(_apply_style_shortcut_callback), tmp_name,
-                             _destroy_style_shortcut_callback);
-    dt_accel_connect_global(tmp_accel, closure);
-    dt_control_signal_raise(darktable.signals, DT_SIGNAL_STYLE_CHANGED);
+    DT_DEBUG_CONTROL_SIGNAL_RAISE(darktable.signals, DT_SIGNAL_STYLE_CHANGED);
     return TRUE;
   }
   return FALSE;
 }
 
-void dt_styles_apply_to_selection(const char *name, gboolean duplicate)
-{
-  gboolean selected = FALSE;
 
-  /* write current history changes so nothing gets lost, do that only in the darkroom as there is nothing to
-     be
-     save when in the lighttable (and it would write over current history stack) */
-  const dt_view_t *cv = dt_view_manager_get_current_view(darktable.view_manager);
-  if(cv->view((dt_view_t *)cv) == DT_VIEW_DARKROOM) dt_dev_write_history(darktable.develop);
+void dt_multiple_styles_apply_to_list(GList *styles, const GList *list, gboolean duplicate)
+{
+  /* write current history changes so nothing gets lost,
+     do that only in the darkroom as there is nothing to be saved
+     when in the lighttable (and it would write over current history stack) */
+
+  if(IS_NULL_PTR(styles) && !list)
+  {
+    dt_control_log(_("no images nor styles selected!"));
+    return;
+  }
+  else if(!styles)
+  {
+    dt_control_log(_("no styles selected!"));
+    return;
+  }
+  else if(!list)
+  {
+    dt_control_log(_("no image selected!"));
+    return;
+  }
 
   /* for each selected image apply style */
-  sqlite3_stmt *stmt;
   dt_undo_start_group(darktable.undo, DT_UNDO_LT_HISTORY);
-  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), "SELECT imgid FROM main.selected_images",
-                              -1, &stmt, NULL);
-  while(sqlite3_step(stmt) == SQLITE_ROW)
+  for(const GList *l = list; l; l = g_list_next(l))
   {
-    const int imgid = sqlite3_column_int(stmt, 0);
-    dt_styles_apply_to_image(name, duplicate, imgid);
-    selected = TRUE;
+    const int32_t imgid = GPOINTER_TO_INT(l->data);
+    for(GList *style = styles; style; style = g_list_next(style))
+    {
+      dt_history_style_on_image(imgid, (char *)style->data, duplicate);
+    }
   }
-  sqlite3_finalize(stmt);
   dt_undo_end_group(darktable.undo);
 
-  if(!selected) dt_control_log(_("no image selected!"));
+  const guint styles_cnt = g_list_length(styles);
+  dt_control_log(ngettext("style successfully applied!", "styles successfully applied!", styles_cnt));
 }
 
-void dt_styles_create_from_selection()
+void dt_styles_create_from_list(const GList *list)
 {
   gboolean selected = FALSE;
-  /* for each selected create style */
-  sqlite3_stmt *stmt;
-  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), "SELECT imgid FROM main.selected_images",
-                              -1, &stmt, NULL);
-  while(sqlite3_step(stmt) == SQLITE_ROW)
+  /* for each image create style */
+  for(const GList *l = list; l; l = g_list_next(l))
   {
-    int imgid = sqlite3_column_int(stmt, 0);
+    const int32_t imgid = GPOINTER_TO_INT(l->data);
     dt_gui_styles_dialog_new(imgid);
     selected = TRUE;
   }
-  sqlite3_finalize(stmt);
 
   if(!selected) dt_control_log(_("no image selected!"));
 }
 
-// returns the first module on modules_list with operation = op_name
-static dt_iop_module_t *_search_list_iop_by_op(GList *modules_list, const char *op_name)
+static const char *_dt_styles_normalize_multi_name(const char *multi_name)
 {
-  dt_iop_module_t *mod_ret = NULL;
-  GList *modules = g_list_first(modules_list);
-  while(modules)
-  {
-    dt_iop_module_t *mod = (dt_iop_module_t *)(modules->data);
-
-    if(strcmp(mod->op, op_name) == 0)
-    {
-      mod_ret = mod;
-      break;
-    }
-    modules = g_list_next(modules);
-  }
-  return mod_ret;
+  if(IS_NULL_PTR(multi_name) || !*multi_name || !strcmp(multi_name, "0")) return "";
+  return multi_name;
 }
 
-// returns a new multi_priority number for op_name
-static int _get_new_iop_multi_priority(dt_develop_t *dev, const char *op_name)
+static gboolean _dt_styles_apply_item_to_module(dt_iop_module_t *module, const dt_style_item_t *style_item)
 {
-  int multi_priority_new = -1;
-  GList *modules = g_list_first(dev->iop);
-  while(modules)
-  {
-    dt_iop_module_t *mod = (dt_iop_module_t *)(modules->data);
+  module->enabled = style_item->enabled;
 
-    if(strcmp(mod->op, op_name) == 0)
-    {
-      multi_priority_new = MAX(multi_priority_new, mod->multi_priority);
-    }
-    modules = g_list_next(modules);
+  const char *multi_name = _dt_styles_normalize_multi_name(style_item->multi_name);
+  if(*multi_name)
+    g_strlcpy(module->multi_name, multi_name, sizeof(module->multi_name));
+  else
+    module->multi_name[0] = '\0';
+
+  if(style_item->blendop_params && (style_item->blendop_version == dt_develop_blend_version())
+     && (style_item->blendop_params_size == sizeof(dt_develop_blend_params_t)))
+  {
+    memcpy(module->blend_params, style_item->blendop_params, sizeof(dt_develop_blend_params_t));
   }
-  return (multi_priority_new + 1);
+  else if(style_item->blendop_params
+          && dt_develop_blend_legacy_params(module, style_item->blendop_params, style_item->blendop_version,
+                                            module->blend_params, dt_develop_blend_version(),
+                                            style_item->blendop_params_size)
+                 == 0)
+  {
+    // do nothing
+  }
+  else if(module->default_blendop_params)
+  {
+    memcpy(module->blend_params, module->default_blendop_params, sizeof(dt_develop_blend_params_t));
+  }
+
+  gboolean ok = TRUE;
+  if(module->version() != style_item->module_version || module->params_size != style_item->params_size
+     || strcmp(style_item->operation, module->op))
+  {
+    if(!module->legacy_params
+       || module->legacy_params(module, style_item->params, labs(style_item->module_version), module->params,
+                                labs(module->version())))
+    {
+      fprintf(stderr, "[dt_styles_apply] module `%s' version mismatch: history is %d, dt %d.\n", module->op,
+              style_item->module_version, module->version());
+      dt_control_log(_("module `%s' version mismatch: %d != %d"), module->op, module->version(),
+                     style_item->module_version);
+      ok = FALSE;
+    }
+  }
+  else
+  {
+    memcpy(module->params, style_item->params, module->params_size);
+  }
+
+  if(ok && !strcmp(module->op, "flip") && module->enabled == 0 && labs(style_item->module_version) == 1)
+  {
+    memcpy(module->params, module->default_params, module->params_size);
+    module->enabled = 1;
+  }
+
+  return ok;
 }
 
-void dt_styles_apply_style_item(dt_develop_t *dev, dt_style_item_t *style_item, GList **modules_used,
-                                const int append)
+static dt_iop_module_t *_dt_styles_get_or_create_module_instance(dt_develop_t *dev, const dt_style_item_t *style_item)
 {
-  // get any instance of the same operation so we can copy it
-  dt_iop_module_t *mod_src = _search_list_iop_by_op(dev->iop, style_item->operation);
-  if(mod_src)
+  const char *multi_name = _dt_styles_normalize_multi_name(style_item->multi_name);
+  dt_iop_module_t *module = dt_dev_get_module_instance(dev, style_item->operation, multi_name,
+                                                       style_item->multi_priority);
+  if(module) return module;
+
+  module = dt_dev_create_module_instance(dev, style_item->operation, multi_name, style_item->multi_priority, FALSE);
+  if(module) module->iop_order = style_item->iop_order;
+  return module;
+}
+
+static dt_iop_module_t *_dt_styles_tmp_module_from_style_item(dt_develop_t *dev, const dt_style_item_t *style_item)
+{
+  dt_iop_module_t *mod_src = dt_iop_get_module_by_op_priority(dev->iop, style_item->operation, -1);
+  if(IS_NULL_PTR(mod_src)) return NULL;
+
+  dt_iop_module_t *module = (dt_iop_module_t *)calloc(1, sizeof(dt_iop_module_t));
+  if(dt_iop_load_module(module, mod_src->so, dev))
   {
-    dt_iop_module_t *module = (dt_iop_module_t *)calloc(1, sizeof(dt_iop_module_t));
-    if(dt_iop_load_module(module, mod_src->so, dev))
-    {
-      module = NULL;
-      fprintf(stderr, "[dt_styles_apply_style_item] can't load module %s %s\n", style_item->operation,
-              style_item->multi_name);
-    }
-    else
-    {
-      int do_merge = 1;
+    fprintf(stderr, "[dt_styles_apply] can't load module %s %s\n", style_item->operation,
+            style_item->multi_name ? style_item->multi_name : "(null)");
+    dt_free(module);
+    return NULL;
+  }
 
-      module->instance = mod_src->instance;
-      module->multi_priority = _get_new_iop_multi_priority(dev, mod_src->op);
-      module->iop_order = style_item->iop_order;
+  module->instance = mod_src->instance;
+  module->multi_priority = style_item->multi_priority;
+  module->iop_order = style_item->iop_order;
 
-      module->enabled = style_item->enabled;
-      snprintf(module->multi_name, sizeof(module->multi_name), "%s", style_item->multi_name);
+  if(!_dt_styles_apply_item_to_module(module, style_item))
+  {
+    dt_iop_cleanup_module(module);
+    dt_free(module);
+    return NULL;
+  }
 
-      // TODO: this is copied from dt_dev_read_history_ext(), maybe do a helper with this?
-      if(style_item->blendop_params && (style_item->blendop_version == dt_develop_blend_version())
-         && (style_item->blendop_params_size == sizeof(dt_develop_blend_params_t)))
-      {
-        memcpy(module->blend_params, style_item->blendop_params, sizeof(dt_develop_blend_params_t));
-      }
-      else if(style_item->blendop_params
-              && dt_develop_blend_legacy_params(module, style_item->blendop_params, style_item->blendop_version,
-                  module->blend_params, dt_develop_blend_version(), style_item->blendop_params_size) == 0)
-      {
-        // do nothing
-      }
-      else
-      {
-        memcpy(module->blend_params, module->default_blendop_params, sizeof(dt_develop_blend_params_t));
-      }
+  return module;
+}
 
-      if(module->version() != style_item->module_version || module->params_size != style_item->params_size
-         || strcmp(style_item->operation, module->op))
-      {
-        if(!module->legacy_params
-           || module->legacy_params(module, style_item->params, labs(style_item->module_version),
-                                          module->params, labs(module->version())))
-        {
-          fprintf(stderr, "[dt_styles_apply_style_item] module `%s' version mismatch: history is %d, dt %d.\n",
-                  module->op, style_item->module_version, module->version());
-          dt_control_log(_("module `%s' version mismatch: %d != %d"), module->op,
-                         module->version(), style_item->module_version);
+static GList *_dt_styles_get_apply_items(const int style_id)
+{
+  if(IS_NULL_PTR(_styles_apply_items_stmt))
+  {
+    // clang-format off
+    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                                "SELECT num, module, operation, op_params, enabled,"
+                                "  blendop_params, blendop_version, multi_priority, multi_name"
+                                " FROM data.style_items WHERE styleid=?1 "
+                                " ORDER BY num, operation, multi_priority",
+                                -1, &_styles_apply_items_stmt, NULL);
+    // clang-format on
+  }
 
-          do_merge = 0;
-        }
-        else
-        {
-          if(!strcmp(module->op, "spots") && style_item->module_version == 1)
-          {
-            // FIXME: not sure how to handle this here...
-            // quick and dirty hack to handle spot removal legacy_params
-            /* memcpy(module->blend_params, module->blend_params, sizeof(dt_develop_blend_params_t));
-            memcpy(module->blend_params, module->default_blendop_params,
-                   sizeof(dt_develop_blend_params_t)); */
-          }
-        }
+  sqlite3_stmt *stmt = _styles_apply_items_stmt;
+  sqlite3_reset(stmt);
+  sqlite3_clear_bindings(stmt);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, style_id);
 
-        /*
-         * Fix for flip iop: previously it was not always needed, but it might be
-         * in history stack as "orientation (off)", but now we always want it
-         * by default, so if it is disabled, enable it, and replace params with
-         * default_params. if user want to, he can disable it.
-         */
-        if(!strcmp(module->op, "flip") && module->enabled == 0 && labs(style_item->module_version) == 1)
-        {
-          memcpy(module->params, module->default_params, module->params_size);
-          module->enabled = 1;
-        }
-      }
-      else
-      {
-        memcpy(module->params, style_item->params, module->params_size);
-      }
+  GList *si_list = NULL;
+  while(sqlite3_step(stmt) == SQLITE_ROW)
+  {
+    dt_style_item_t *style_item = (dt_style_item_t *)malloc(sizeof(dt_style_item_t));
 
-      if(do_merge)
-        dt_history_merge_module_into_history(dev, NULL, module, modules_used, append);
-    }
+    style_item->num = sqlite3_column_int(stmt, 0);
+    style_item->selimg_num = 0;
+    style_item->enabled = sqlite3_column_int(stmt, 4);
+    style_item->multi_priority = sqlite3_column_int(stmt, 7);
+    style_item->name = NULL;
+    style_item->operation = g_strdup((char *)sqlite3_column_text(stmt, 2));
+    style_item->multi_name = g_strdup((char *)sqlite3_column_text(stmt, 8));
+    style_item->module_version = sqlite3_column_int(stmt, 1);
+    style_item->blendop_version = sqlite3_column_int(stmt, 6);
+    style_item->params_size = sqlite3_column_bytes(stmt, 3);
+    style_item->params = (void *)malloc(style_item->params_size);
+    memcpy(style_item->params, (void *)sqlite3_column_blob(stmt, 3), style_item->params_size);
+    style_item->blendop_params_size = sqlite3_column_bytes(stmt, 5);
+    style_item->blendop_params = (void *)malloc(style_item->blendop_params_size);
+    memcpy(style_item->blendop_params, (void *)sqlite3_column_blob(stmt, 5), style_item->blendop_params_size);
+    style_item->iop_order = 0;
+
+    si_list = g_list_prepend(si_list, style_item);
+  }
+
+  sqlite3_reset(stmt);
+  return g_list_reverse(si_list);  // list was built in reverse order, so un-reverse it
+}
+
+static GList *_dt_styles_build_mod_list_from_history(dt_develop_t *dev, GHashTable *style_ids)
+{
+  GList *mod_list = NULL;
+  for(GList *h = g_list_first(dev->history); h; h = g_list_next(h))
+  {
+    dt_dev_history_item_t *hist = (dt_dev_history_item_t *)h->data;
+    if(!hist || !hist->module) continue;
+    char *id_str = g_strdup_printf("%s|%s", hist->op_name, hist->multi_name);
+    const gboolean keep = g_hash_table_contains(style_ids, id_str);
+    dt_free(id_str);
+    if(!keep) continue;
+
+    if(!g_list_find(mod_list, hist->module))
+      mod_list = g_list_append(mod_list, hist->module);
+  }
+  return mod_list;
+}
+
+static void _dt_styles_tmp_module_free(dt_iop_module_t *module)
+{
+  if(IS_NULL_PTR(module)) return;
+  dt_iop_cleanup_module(module);
+  dt_free(module);
+}
+
+static int _styles_init_source_dev(dt_develop_t *dev_src, const char *name, const int32_t imgid)
+{
+  dt_dev_init(dev_src, FALSE);
+  if(dt_dev_ensure_image_storage(dev_src, imgid)) return 1;
+
+  dt_ioppr_set_default_iop_order(dev_src, imgid);
+  dt_dev_init_default_history(dev_src, imgid, FALSE);
+
+  // If the style has a stored iop-order list, apply it to the temporary pipeline
+  GList *iop_list = dt_styles_module_order_list(name);
+  if(iop_list)
+  {
+    g_list_free_full(dev_src->iop_order_list, dt_free_gpointer);
+    dev_src->iop_order_list = iop_list;
+    dt_ioppr_resync_pipeline(dev_src, 0, NULL, FALSE);
+  }
+
+  return 0;
+}
+
+static GList *_styles_collect_applied_items(dt_develop_t *dev_src, GList *si_list, GHashTable *style_ids)
+{
+  GList *applied_items = NULL;
+
+  for(GList *l = si_list; l; l = g_list_next(l))
+  {
+    dt_style_item_t *style_item = (dt_style_item_t *)l->data;
+    dt_iop_module_t *module = _dt_styles_get_or_create_module_instance(dev_src, style_item);
+    if(IS_NULL_PTR(module)) continue;
+
+    const char *multi_name = _dt_styles_normalize_multi_name(style_item->multi_name);
+    module->multi_priority = style_item->multi_priority;
+    g_strlcpy(module->multi_name, multi_name, sizeof(module->multi_name));
+
+    if(!_dt_styles_apply_item_to_module(module, style_item)) continue;
+
+    applied_items = g_list_append(applied_items, style_item);
+    g_hash_table_add(style_ids, g_strdup_printf("%s|%s", style_item->operation, multi_name));
+  }
+
+  return applied_items;
+}
+
+static void _styles_sync_pipeline_from_items(dt_develop_t *dev_src, GList *applied_items)
+{
+  dt_ioppr_update_for_style_items(dev_src, applied_items, FALSE);
+
+  for(GList *l = applied_items; l; l = g_list_next(l))
+  {
+    dt_style_item_t *style_item = (dt_style_item_t *)l->data;
+    const char *multi_name = _dt_styles_normalize_multi_name(style_item->multi_name);
+    dt_iop_module_t *module
+        = dt_dev_get_module_instance(dev_src, style_item->operation, multi_name, style_item->multi_priority);
     if(module)
     {
-      dt_iop_cleanup_module(module);
-      free(module);
+      module->multi_priority = style_item->multi_priority;
+      module->iop_order = style_item->iop_order;
     }
   }
+
+  dt_ioppr_resync_pipeline(dev_src, 0, NULL, FALSE);
 }
 
-void dt_styles_apply_to_image(const char *name, gboolean duplicate, int32_t imgid)
+static int _styles_rebuild_history_from_items(dt_develop_t *dev_src, GList *applied_items)
 {
-  int id = 0;
-  sqlite3_stmt *stmt;
-  int32_t newimgid;
+  dt_dev_history_free_history(dev_src);
 
-  if((id = dt_styles_get_id_by_name(name)) != 0)
+  for(GList *l = applied_items; l; l = g_list_next(l))
   {
-    /* check if we should make a duplicate before applying style */
-    if(duplicate)
+    dt_style_item_t *style_item = (dt_style_item_t *)l->data;
+    const char *multi_name = _dt_styles_normalize_multi_name(style_item->multi_name);
+    dt_iop_module_t *module
+        = dt_dev_get_module_instance(dev_src, style_item->operation, multi_name, style_item->multi_priority);
+    if(IS_NULL_PTR(module)) continue;
+
+    dt_dev_history_item_t *hist = (dt_dev_history_item_t *)calloc(1, sizeof(dt_dev_history_item_t));
+    if(IS_NULL_PTR(hist)) return 1;
+
+    dev_src->history = g_list_append(dev_src->history, hist);
+    if(!dt_dev_history_item_update_from_params(dev_src, hist, module, module->enabled, NULL, 0, NULL, NULL))
     {
-      newimgid = dt_image_duplicate(imgid);
-      if(newimgid != -1) dt_history_copy_and_paste_on_image(imgid, newimgid, FALSE, NULL);
+      dt_dev_history_free_history(dev_src);
+      return 1;
     }
-    else
-      newimgid = imgid;
-
-    // now deal with the history
-    GList *modules_used = NULL;
-
-    dt_develop_t _dev_dest = { 0 };
-
-    dt_develop_t *dev_dest = &_dev_dest;
-
-    dt_dev_init(dev_dest, FALSE);
-
-    dev_dest->iop = dt_iop_load_modules_ext(dev_dest, TRUE);
-
-    dt_dev_read_history_ext(dev_dest, newimgid, TRUE);
-
-    dt_ioppr_check_iop_order(dev_dest, newimgid, "dt_styles_apply_to_image ");
-
-    dt_dev_pop_history_items_ext(dev_dest, dev_dest->history_end);
-
-    dt_ioppr_check_iop_order(dev_dest, newimgid, "dt_styles_apply_to_image 1");
-
-    // go through all entries in style
-    DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
-                                "SELECT num, module, operation, op_params, enabled, "
-                                "blendop_params, blendop_version, multi_priority, multi_name, iop_order "
-                                "FROM data.style_items WHERE styleid=?1 "
-                                "ORDER BY num",
-                                -1, &stmt, NULL);
-    DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, id);
-    while(sqlite3_step(stmt) == SQLITE_ROW)
-    {
-      dt_style_item_t style_item = { 0 };
-
-      style_item.num = sqlite3_column_int(stmt, 0);
-      style_item.selimg_num = 0;
-      style_item.enabled = sqlite3_column_int(stmt, 4);
-      style_item.multi_priority = sqlite3_column_int(stmt, 7);
-      style_item.name = NULL;
-      style_item.operation = (char *)sqlite3_column_text(stmt, 2);
-      style_item.multi_name = (char *)sqlite3_column_text(stmt, 8);
-      style_item.module_version = sqlite3_column_int(stmt, 1);
-      style_item.blendop_version = sqlite3_column_int(stmt, 6);
-      style_item.params = (void *)sqlite3_column_blob(stmt, 3);
-      style_item.blendop_params = (void *)sqlite3_column_blob(stmt, 5);
-      style_item.params_size = sqlite3_column_bytes(stmt, 3);
-      style_item.blendop_params_size = sqlite3_column_bytes(stmt, 5);
-      style_item.iop_order = sqlite3_column_double(stmt, 9);
-
-      dt_styles_apply_style_item(dev_dest, &style_item, &modules_used, FALSE);
-    }
-    sqlite3_finalize(stmt);
-
-    dt_ioppr_check_iop_order(dev_dest, newimgid, "dt_styles_apply_to_image 2");
-
-    dt_undo_lt_history_t *hist = dt_history_snapshot_item_init();
-    hist->imgid = newimgid;
-    dt_history_snapshot_undo_create(hist->imgid, &hist->before, &hist->before_history_end);
-
-    // write history and forms to db
-    dt_dev_write_history_ext(dev_dest, newimgid);
-
-    dt_history_snapshot_undo_create(hist->imgid, &hist->after, &hist->after_history_end);
-    dt_undo_start_group(darktable.undo, DT_UNDO_LT_HISTORY);
-    dt_undo_record(darktable.undo, NULL, DT_UNDO_LT_HISTORY, (dt_undo_data_t)hist,
-                   dt_history_snapshot_undo_pop, dt_history_snapshot_undo_lt_history_data_free);
-    dt_undo_end_group(darktable.undo);
-
-    dt_dev_cleanup(dev_dest);
-
-    g_list_free(modules_used);
-
-    /* add tag */
-    guint tagid = 0;
-    gchar ntag[512] = { 0 };
-    g_snprintf(ntag, sizeof(ntag), "darktable|style|%s", name);
-    if(dt_tag_new(ntag, &tagid)) dt_tag_attach_from_gui(tagid, newimgid);
-    if(dt_tag_new("darktable|changed", &tagid)) dt_tag_attach_from_gui(tagid, newimgid);
-
-    /* if current image in develop reload history */
-    if(dt_dev_is_current_image(darktable.develop, newimgid))
-    {
-      dt_dev_reload_history_items(darktable.develop);
-      dt_dev_modulegroups_set(darktable.develop, dt_dev_modulegroups_get(darktable.develop));
-    }
-
-    /* update xmp file */
-    dt_image_synch_xmp(newimgid);
-
-    /* remove old obsolete thumbnails */
-    dt_mipmap_cache_remove(darktable.mipmap_cache, newimgid);
-    dt_image_reset_final_size(newimgid);
-
-    /* update the aspect ratio. recompute only if really needed for performance reasons */
-    if(darktable.collection->params.sort == DT_COLLECTION_SORT_ASPECT_RATIO)
-      dt_image_set_aspect_ratio(newimgid);
-    else
-      dt_image_reset_aspect_ratio(newimgid);
-
-    /* if we have created a duplicate, reset collected images */
-    if(duplicate) dt_control_signal_raise(darktable.signals, DT_SIGNAL_COLLECTION_CHANGED);
-
-    /* redraw center view to update visible mipmaps */
-    dt_control_queue_redraw_center();
   }
+
+  dt_dev_set_history_end_ext(dev_src, g_list_length(dev_src->history));
+
+  dt_dev_history_compress_ext(dev_src, FALSE);
+  dt_dev_pop_history_items_ext(dev_src);
+
+  return 0;
 }
 
-void dt_styles_delete_by_name(const char *name)
+static int _styles_prepare_source_dev(dt_develop_t *dev_src, const char *name, const int style_id,
+                                      const int32_t imgid, GList **out_si_list, GHashTable **out_style_ids,
+                                      GList **out_mod_list)
+{
+  if(_styles_init_source_dev(dev_src, name, imgid)) return 1;
+
+  GList *si_list = _dt_styles_get_apply_items(style_id);
+  GHashTable *style_ids = g_hash_table_new_full(g_str_hash, g_str_equal, dt_free_gpointer, NULL);
+  GList *applied_items = _styles_collect_applied_items(dev_src, si_list, style_ids);
+
+  if(IS_NULL_PTR(applied_items))
+  {
+    g_hash_table_destroy(style_ids);
+    g_list_free_full(si_list, dt_style_item_free);
+    si_list = NULL;
+    return 1;
+  }
+
+  _styles_sync_pipeline_from_items(dev_src, applied_items);
+  if(_styles_rebuild_history_from_items(dev_src, applied_items))
+  {
+    g_list_free(applied_items);
+    applied_items = NULL;
+    g_hash_table_destroy(style_ids);
+    g_list_free_full(si_list, dt_style_item_free);
+    si_list = NULL;
+    return 1;
+  }
+
+  // Build module list from the compressed history to guarantee a matching history entry
+  GList *mod_list = _dt_styles_build_mod_list_from_history(dev_src, style_ids);
+  g_list_free(applied_items);
+  applied_items = NULL;
+
+  if(!mod_list)
+  {
+    g_hash_table_destroy(style_ids);
+    g_list_free_full(si_list, dt_style_item_free);
+    si_list = NULL;
+    return 1;
+  }
+
+  *out_si_list = si_list;
+  *out_style_ids = style_ids;
+  *out_mod_list = mod_list;
+  return 0;
+}
+
+int dt_styles_apply_to_image_merge(const char *name, const int style_id, const int32_t newimgid,
+                                   const dt_history_merge_strategy_t mode)
+{
+  int ret_val = 1;
+
+  // Init source history + pipeline (style content)
+  dt_develop_t dev_src = { 0 };
+
+  GList *si_list = NULL;
+  GHashTable *style_ids = NULL;
+  GList *mod_list = NULL;
+
+  if(_styles_prepare_source_dev(&dev_src, name, style_id, newimgid, &si_list, &style_ids, &mod_list))
+  {
+    dt_dev_cleanup(&dev_src);
+    return 1;
+  }
+
+  if (DT_IOP_ORDER_INFO) fprintf(stderr,"\n^^^^^ Apply style on image %i, history size %i\n",newimgid, dt_dev_get_history_end_ext(&dev_src));
+
+  if(mode == DT_HISTORY_MERGE_REPLACE)
+  {
+    ret_val = dt_dev_replace_history_on_image(&dev_src, newimgid, TRUE, "_styles_apply_to_image_merge");
+  }
+  else
+  {
+    ret_val = dt_dev_merge_history_into_image(&dev_src, newimgid, mod_list,
+                                              dt_conf_get_bool("history/copy_iop_order"), mode,
+                                              dt_conf_get_bool("history/paste_instances"));
+  }
+
+  g_list_free(mod_list);
+  mod_list = NULL;
+  g_hash_table_destroy(style_ids);
+  g_list_free_full(si_list, dt_style_item_free);
+  si_list = NULL;
+  dt_dev_cleanup(&dev_src);
+
+  return ret_val;
+}
+
+void dt_styles_apply_style_item(dt_develop_t *dev, dt_style_item_t *style_item)
+{
+  dt_pthread_rwlock_wrlock(&dev->history_mutex);
+
+  dt_iop_module_t *module = _dt_styles_tmp_module_from_style_item(dev, style_item);
+  if(module)
+  {
+    dt_history_merge_module_into_history(dev, NULL, module);
+    dt_ioppr_resync_pipeline(dev, 0, NULL, FALSE);
+    dt_dev_pop_history_items_ext(dev);
+    _dt_styles_tmp_module_free(module);
+  }
+
+  dt_pthread_rwlock_unlock(&dev->history_mutex);
+}
+
+void dt_styles_apply_to_image(const char *name, const gboolean duplicate, const int32_t imgid)
+{
+  dt_undo_start_group(darktable.undo, DT_UNDO_LT_HISTORY);
+  dt_history_style_on_image(imgid, name, duplicate);
+  dt_undo_end_group(darktable.undo);
+}
+
+void dt_styles_delete_by_name_adv(const char *name, const gboolean raise)
 {
   int id = 0;
   if((id = dt_styles_get_id_by_name(name)) != 0)
@@ -793,14 +1038,17 @@ void dt_styles_delete_by_name(const char *name)
     sqlite3_step(stmt);
     sqlite3_finalize(stmt);
 
-    char tmp_accel[1024];
-    snprintf(tmp_accel, sizeof(tmp_accel), C_("accel", "styles/apply %s"), name);
-    dt_accel_deregister_global(tmp_accel);
-    dt_control_signal_raise(darktable.signals, DT_SIGNAL_STYLE_CHANGED);
+    if(raise)
+      DT_DEBUG_CONTROL_SIGNAL_RAISE(darktable.signals, DT_SIGNAL_STYLE_CHANGED);
   }
 }
 
-GList *dt_styles_get_item_list(const char *name, gboolean params, int imgid)
+void dt_styles_delete_by_name(const char *name)
+{
+  dt_styles_delete_by_name_adv(name, TRUE);
+}
+
+GList *dt_styles_get_item_list(const char *name, gboolean params, int32_t imgid)
 {
   GList *result = NULL;
   sqlite3_stmt *stmt;
@@ -808,33 +1056,49 @@ GList *dt_styles_get_item_list(const char *name, gboolean params, int imgid)
   if((id = dt_styles_get_id_by_name(name)) != 0)
   {
     if(params)
+      // clang-format off
       DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
                                   "SELECT num, multi_priority, module, operation, enabled, op_params, blendop_params, "
-                                  "multi_name, iop_order FROM data.style_items WHERE styleid=?1 ORDER BY num DESC",
+                                  "       multi_name, blendop_version"
+                                  " FROM data.style_items"
+                                  " WHERE styleid=?1 ORDER BY num DESC",
                                   -1, &stmt, NULL);
-    else if(imgid != -1)
+      // clang-format on
+    else if(imgid != UNKNOWN_IMAGE)
     {
       // get all items from the style
       //    UNION
       // get all items from history, not in the style : select only the last operation, that is max(num)
+      // clang-format off
       DT_DEBUG_SQLITE3_PREPARE_V2(
           dt_database_get(darktable.db),
-          "SELECT num, multi_priority, module, operation, enabled, (SELECT MAX(num) FROM main.history WHERE imgid=?2 "
-          "AND operation=data.style_items.operation GROUP BY multi_priority),0,multi_name,iop_order FROM data.style_items WHERE "
-          "styleid=?1 UNION SELECT -1,main.history.multi_priority,main.history.module,main.history.operation,main.history.enabled, "
-          "main.history.num,0,multi_name,iop_order FROM main.history WHERE imgid=?2 AND main.history.enabled=1 AND "
-          "(main.history.operation NOT IN (SELECT operation FROM data.style_items WHERE styleid=?1) OR "
-          "(main.history.op_params NOT IN (SELECT op_params FROM data.style_items WHERE styleid=?1 AND "
-          "operation=main.history.operation)) OR (main.history.blendop_params NOT IN (SELECT blendop_params FROM "
-          "data.style_items WHERE styleid=?1 AND operation=main.history.operation))) GROUP BY operation HAVING "
-          "MAX(num) ORDER BY num DESC", -1, &stmt, NULL);
+          "SELECT num, multi_priority, module, operation, enabled,"
+          "       (SELECT MAX(num)"
+          "        FROM main.history"
+          "        WHERE imgid=?2 "
+          "          AND operation=data.style_items.operation"
+          "          AND multi_priority=data.style_items.multi_priority),"
+          "       0, multi_name, blendop_version"
+          " FROM data.style_items"
+          " WHERE styleid=?1"
+          " UNION"
+          " SELECT -1,main.history.multi_priority,main.history.module,main.history.operation,main.history.enabled, "
+          "        main.history.num,0,multi_name, blendop_version"
+          " FROM main.history"
+          " WHERE imgid=?2 AND main.history.enabled=1"
+          "   AND (main.history.operation NOT IN (SELECT operation FROM data.style_items WHERE styleid=?1))"
+          " GROUP BY operation HAVING MAX(num) ORDER BY num DESC", -1, &stmt, NULL);
+        // clang-format on
       DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, imgid);
     }
     else
-      DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), "SELECT num, multi_priority, module, operation, "
-                                                                 "enabled, 0, 0, multi_name, iop_order FROM data.style_items WHERE "
-                                                                 "styleid=?1 ORDER BY num DESC",
+      // clang-format off
+      DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                                  "SELECT num, multi_priority, module, operation, enabled, 0, 0, multi_name"
+                                  " FROM data.style_items"
+                                  " WHERE styleid=?1 ORDER BY num DESC",
                                   -1, &stmt, NULL);
+      // clang-format on
 
     DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, id);
     while(sqlite3_step(stmt) == SQLITE_ROW)
@@ -857,21 +1121,24 @@ GList *dt_styles_get_item_list(const char *name, gboolean params, int imgid)
 
       item->enabled = sqlite3_column_int(stmt, 4);
 
+      const char *multi_name = (const char *)sqlite3_column_text(stmt, 7);
+      const gboolean has_multi_name = multi_name && *multi_name && (strcmp(multi_name, "0") != 0);
+
       if(params)
       {
         // when we get the parameters we do not want to get the operation localized as this
         // is used to compare against the internal module name.
-        const char *multi_name = (const char *)sqlite3_column_text(stmt, 7);
 
-        if(!(multi_name && *multi_name))
-          g_snprintf(iname, sizeof(iname), "%s", sqlite3_column_text(stmt, 3));
-        else
+        if(has_multi_name)
           g_snprintf(iname, sizeof(iname), "%s %s", sqlite3_column_text(stmt, 3), multi_name);
+        else
+          g_snprintf(iname, sizeof(iname), "%s", sqlite3_column_text(stmt, 3));
 
         const unsigned char *op_blob = sqlite3_column_blob(stmt, 5);
         const int32_t op_len = sqlite3_column_bytes(stmt, 5);
         const unsigned char *bop_blob = sqlite3_column_blob(stmt, 6);
         const int32_t bop_len = sqlite3_column_bytes(stmt, 6);
+        const int32_t bop_ver = sqlite3_column_int(stmt, 8);
 
         item->params = malloc(op_len);
         item->params_size = op_len;
@@ -879,69 +1146,72 @@ GList *dt_styles_get_item_list(const char *name, gboolean params, int imgid)
 
         item->blendop_params = malloc(bop_len);
         item->blendop_params_size = bop_len;
+        item->blendop_version = bop_ver;
         memcpy(item->blendop_params, bop_blob, bop_len);
       }
       else
       {
-        const char *multi_name = (const char *)sqlite3_column_text(stmt, 7);
-        gboolean has_multi_name = FALSE;
-
-        if(multi_name && *multi_name && strcmp(multi_name, "0") != 0) has_multi_name = TRUE;
+        const gchar *itname = dt_iop_get_localized_name((char *)sqlite3_column_text(stmt, 3));
 
         if(has_multi_name)
-          g_snprintf(iname, sizeof(iname), "%s %s (%s)",
-                     dt_iop_get_localized_name((gchar *)sqlite3_column_text(stmt, 3)), multi_name,
-                     (sqlite3_column_int(stmt, 4) != 0) ? _("on") : _("off"));
+          g_snprintf(iname, sizeof(iname), "%s %s", itname, multi_name);
         else
-          g_snprintf(iname, sizeof(iname), "%s (%s)",
-                     dt_iop_get_localized_name((gchar *)sqlite3_column_text(stmt, 3)),
-                     (sqlite3_column_int(stmt, 4) != 0) ? _("on") : _("off"));
+          g_snprintf(iname, sizeof(iname), "%s", itname);
 
         item->params = NULL;
         item->blendop_params = NULL;
         item->params_size = 0;
         item->blendop_params_size = 0;
-        if(imgid != -1 && sqlite3_column_type(stmt, 5) != SQLITE_NULL)
+        item->blendop_version = 0;
+        if(imgid != UNKNOWN_IMAGE && sqlite3_column_type(stmt, 5) != SQLITE_NULL)
           item->selimg_num = sqlite3_column_int(stmt, 5);
       }
       item->name = g_strdup(iname);
       item->operation = g_strdup((char *)sqlite3_column_text(stmt, 3));
       item->multi_name = g_strdup((char *)sqlite3_column_text(stmt, 7));
       item->iop_order = sqlite3_column_double(stmt, 8);
-      result = g_list_append(result, item);
+      result = g_list_prepend(result, item);
     }
     sqlite3_finalize(stmt);
   }
-  return result;
+  return g_list_reverse(result);   // list was built in reverse order, so un-reverse it
 }
 
 char *dt_styles_get_item_list_as_string(const char *name)
 {
   GList *items = dt_styles_get_item_list(name, FALSE, -1);
-  if(items == NULL) return NULL;
+  if(IS_NULL_PTR(items)) return NULL;
 
   GList *names = NULL;
-  do
+  for(GList *items_iter = items; items_iter; items_iter = g_list_next(items_iter))
   {
-    dt_style_item_t *item = (dt_style_item_t *)items->data;
-    names = g_list_append(names, g_strdup(item->name));
-  } while((items = g_list_next(items)));
+    dt_style_item_t *item = (dt_style_item_t *)items_iter->data;
+    names = g_list_prepend(names, g_strdup(item->name));
+  }
+  names = g_list_reverse(names);  // list was built in reverse order, so un-reverse it
 
   char *result = dt_util_glist_to_str("\n", names);
-  g_list_free_full(names, g_free);
+  g_list_free_full(names, dt_free_gpointer);
+  names = NULL;
   g_list_free_full(items, dt_style_item_free);
+  items = NULL;
   return result;
 }
 
 GList *dt_styles_get_list(const char *filter)
 {
   char filterstring[512] = { 0 };
-  sqlite3_stmt *stmt;
   snprintf(filterstring, sizeof(filterstring), "%%%s%%", filter);
-  DT_DEBUG_SQLITE3_PREPARE_V2(
-      dt_database_get(darktable.db),
-      "SELECT name, description FROM data.styles WHERE name LIKE ?1 OR description LIKE ?1 ORDER BY name", -1,
-      &stmt, NULL);
+  if(!_styles_get_list_stmt)
+  {
+    DT_DEBUG_SQLITE3_PREPARE_V2(
+        dt_database_get(darktable.db),
+        "SELECT name, description FROM data.styles WHERE name LIKE ?1 OR description LIKE ?1 ORDER BY name", -1,
+        &_styles_get_list_stmt, NULL);
+  }
+  sqlite3_stmt *stmt = _styles_get_list_stmt;
+  sqlite3_reset(stmt);
+  sqlite3_clear_bindings(stmt);
   DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 1, filterstring, -1, SQLITE_TRANSIENT);
   GList *result = NULL;
   while(sqlite3_step(stmt) == SQLITE_ROW)
@@ -951,10 +1221,9 @@ GList *dt_styles_get_list(const char *filter)
     dt_style_t *s = g_malloc(sizeof(dt_style_t));
     s->name = g_strdup(name);
     s->description = g_strdup(description);
-    result = g_list_append(result, s);
+    result = g_list_prepend(result, s);
   }
-  sqlite3_finalize(stmt);
-  return result;
+  return g_list_reverse(result);  // list was built in reverse order, so un-reverse it
 }
 
 static char *dt_style_encode(sqlite3_stmt *stmt, int row)
@@ -966,6 +1235,15 @@ static char *dt_style_encode(sqlite3_stmt *stmt, int row)
 
 void dt_styles_save_to_file(const char *style_name, const char *filedir, gboolean overwrite)
 {
+  char stylesdir[PATH_MAX] = { 0 };
+  if(IS_NULL_PTR(filedir))
+  {
+    dt_loc_get_user_config_dir(stylesdir, sizeof(stylesdir));
+    g_strlcat(stylesdir, "/styles", sizeof(stylesdir));
+    g_mkdir_with_parents(stylesdir, 00755);
+    filedir = stylesdir;
+  }
+
   int rc = 0;
   char stylename[520];
   sqlite3_stmt *stmt;
@@ -974,7 +1252,7 @@ void dt_styles_save_to_file(const char *style_name, const char *filedir, gboolea
   // convert all characters to underscore which are not allowed in filenames
   char *filename = g_strdup(style_name);
   snprintf(stylename, sizeof(stylename), "%s/%s.dtstyle", filedir, g_strdelimit(filename, "/<>:\"\\|*?[]", '_'));
-  g_free(filename);
+  dt_free(filename);
 
   // check if file exists
   if(g_file_test(stylename, G_FILE_TEST_EXISTS) == TRUE)
@@ -997,7 +1275,7 @@ void dt_styles_save_to_file(const char *style_name, const char *filedir, gboolea
   if(!dt_styles_exists(style_name)) return;
 
   xmlTextWriterPtr writer = xmlNewTextWriterFilename(stylename, 0);
-  if(writer == NULL)
+  if(IS_NULL_PTR(writer))
   {
     fprintf(stderr, "[dt_styles_save_to_file] Error creating the xml writer\n, path: %s", stylename);
     return;
@@ -1014,13 +1292,26 @@ void dt_styles_save_to_file(const char *style_name, const char *filedir, gboolea
   xmlTextWriterStartElement(writer, BAD_CAST "info");
   xmlTextWriterWriteFormatElement(writer, BAD_CAST "name", "%s", style_name);
   xmlTextWriterWriteFormatElement(writer, BAD_CAST "description", "%s", dt_styles_get_description(style_name));
+  GList *iop_list = dt_styles_module_order_list(style_name);
+  if(iop_list)
+  {
+    char *iop_list_text = dt_ioppr_serialize_text_iop_order_list(iop_list);
+    xmlTextWriterWriteFormatElement(writer, BAD_CAST "iop_list", "%s", iop_list_text);
+    dt_free(iop_list_text);
+    g_list_free_full(iop_list, dt_free_gpointer);
+    iop_list = NULL;
+  }
   xmlTextWriterEndElement(writer);
 
   xmlTextWriterStartElement(writer, BAD_CAST "style");
-  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), "SELECT num,module,operation,op_params,enabled,"
-                                                             "blendop_params,blendop_version,multi_priority,"
-                                                             "multi_name,iop_order FROM data.style_items WHERE styleid =?1",
+  // clang-format off
+  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                              "SELECT num, module, operation, op_params, enabled,"
+                              "  blendop_params, blendop_version, multi_priority, multi_name"
+                              " FROM data.style_items"
+                              " WHERE styleid =?1",
                               -1, &stmt, NULL);
+  // clang-format on
   DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, dt_styles_get_id_by_name(style_name));
   while(sqlite3_step(stmt) == SQLITE_ROW)
   {
@@ -1034,7 +1325,6 @@ void dt_styles_save_to_file(const char *style_name, const char *filedir, gboolea
     xmlTextWriterWriteFormatElement(writer, BAD_CAST "blendop_version", "%d", sqlite3_column_int(stmt, 6));
     xmlTextWriterWriteFormatElement(writer, BAD_CAST "multi_priority", "%d", sqlite3_column_int(stmt, 7));
     xmlTextWriterWriteFormatElement(writer, BAD_CAST "multi_name", "%s", sqlite3_column_text(stmt, 8));
-    xmlTextWriterWriteFormatElement(writer, BAD_CAST "iop_order", "%f", sqlite3_column_double(stmt, 9));
     xmlTextWriterEndElement(writer);
   }
   sqlite3_finalize(stmt);
@@ -1071,8 +1361,11 @@ static void dt_styles_style_data_free(StyleData *style, gboolean free_segments)
 {
   g_string_free(style->info->name, free_segments);
   g_string_free(style->info->description, free_segments);
+  g_list_free_full(style->info->iop_list, dt_free_gpointer);
+  style->info->iop_list = NULL;
   g_list_free(style->plugins);
-  g_free(style);
+  style->plugins = NULL;
+  dt_free(style);
 }
 
 static void dt_styles_start_tag_handler(GMarkupParseContext *context, const gchar *element_name,
@@ -1108,7 +1401,6 @@ static void dt_styles_end_tag_handler(GMarkupParseContext *context, const gchar 
 static void dt_styles_style_text_handler(GMarkupParseContext *context, const gchar *text, gsize text_len,
                                          gpointer user_data, GError **error)
 {
-
   StyleData *style = user_data;
   const gchar *elt = g_markup_parse_context_get_element(context);
 
@@ -1120,9 +1412,13 @@ static void dt_styles_style_text_handler(GMarkupParseContext *context, const gch
   {
     g_string_append_len(style->info->description, text, text_len);
   }
+  else if(g_ascii_strcasecmp(elt, "iop_list") == 0)
+  {
+    style->info->iop_list = dt_ioppr_deserialize_text_iop_order_list(text);
+  }
   else if(style->in_plugin)
   {
-    StylePluginData *plug = g_list_first(style->plugins)->data;
+    StylePluginData *plug = style->plugins->data;
     if(g_ascii_strcasecmp(elt, "operation") == 0)
     {
       g_string_append_len(plug->operation, text, text_len);
@@ -1178,11 +1474,14 @@ static void dt_style_plugin_save(StylePluginData *plugin, gpointer styleId)
 {
   int id = GPOINTER_TO_INT(styleId);
   sqlite3_stmt *stmt;
+  // clang-format off
   DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
                               "INSERT INTO data.style_items "
-                              "(styleid,num,module,operation,op_params,enabled,blendop_params,blendop_"
-                              "version,multi_priority,multi_name,iop_order) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                              " (styleid, num, module, operation, op_params, enabled, blendop_params,"
+                              "  blendop_version, multi_priority, multi_name)"
+                              " VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                               -1, &stmt, NULL);
+  // clang-format on
   DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, id);
   DT_DEBUG_SQLITE3_BIND_INT(stmt, 2, plugin->num);
   DT_DEBUG_SQLITE3_BIND_INT(stmt, 3, plugin->module);
@@ -1206,65 +1505,22 @@ static void dt_style_plugin_save(StylePluginData *plugin, gpointer styleId)
 
   DT_DEBUG_SQLITE3_BIND_INT(stmt, 9, plugin->multi_priority);
   DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 10, plugin->multi_name->str, plugin->multi_name->len, SQLITE_TRANSIENT);
-  DT_DEBUG_SQLITE3_BIND_DOUBLE(stmt, 11, plugin->iop_order);
 
   sqlite3_step(stmt);
   sqlite3_finalize(stmt);
-  free(params);
-}
-
-static int _style_get_min_num(GList *style_plugins, const char *op)
-{
-  int min_num = INT_MAX;
-
-  GList *plugins = g_list_first(style_plugins);
-  while(plugins)
-  {
-    StylePluginData *plugin = (StylePluginData*)plugins->data;
-
-    if(strcmp(plugin->operation->str, op) == 0)
-      min_num = MIN(min_num, plugin->num);
-
-    plugins = g_list_next(plugins);
-  }
-
-  if(min_num == INT_MAX)
-    min_num = 0;
-
-  return min_num;
-}
-
-static void _style_rebuild_iop_order(GList *style_plugins, const int id)
-{
-  // check if any entry has a missing iop_order
-  GList *plugins = g_list_first(style_plugins);
-  while(plugins)
-  {
-    StylePluginData *plugin = (StylePluginData*)plugins->data;
-
-    if(plugin->iop_order <= 0.0)
-    {
-      plugin->iop_order = dt_ioppr_get_iop_order(darktable.iop_order_list, plugin->operation->str) +
-                            (plugin->num - _style_get_min_num(style_plugins, plugin->operation->str)) / 1000.0;
-    }
-
-    plugins = g_list_next(plugins);
-  }
-
+  dt_free(params);
 }
 
 static void dt_style_save(StyleData *style)
 {
   int id = 0;
-  if(style == NULL) return;
+  if(IS_NULL_PTR(style)) return;
 
   /* first create the style header */
-  if(!dt_styles_create_style_header(style->info->name->str, style->info->description->str)) return;
+  if(!dt_styles_create_style_header(style->info->name->str, style->info->description->str, style->info->iop_list)) return;
 
   if((id = dt_styles_get_id_by_name(style->info->name->str)) != 0)
   {
-    _style_rebuild_iop_order(style->plugins, id);
-
     g_list_foreach(style->plugins, (GFunc)dt_style_plugin_save, GINT_TO_POINTER(id));
     dt_control_log(_("style %s was successfully imported"), style->info->name->str);
   }
@@ -1276,7 +1532,6 @@ void dt_styles_import_from_file(const char *style_path)
   StyleData *style;
   GMarkupParseContext *parser;
   gchar buf[1024];
-  size_t num_read;
 
   style = dt_styles_style_data_new();
   parser = g_markup_parse_context_new(&dt_style_parser, 0, style, NULL);
@@ -1286,7 +1541,7 @@ void dt_styles_import_from_file(const char *style_path)
 
     while(!feof(style_file))
     {
-      num_read = fread(buf, sizeof(gchar), sizeof(buf), style_file);
+      const size_t num_read = fread(buf, sizeof(gchar), sizeof(buf), style_file);
 
       if(num_read == 0)
       {
@@ -1311,6 +1566,7 @@ void dt_styles_import_from_file(const char *style_path)
   else
   {
     // Failed to open file, clean up.
+    dt_control_log(_("could not read file `%s'"), style_path);
     g_markup_parse_context_free(parser);
     dt_styles_style_data_free(style, TRUE);
     return;
@@ -1330,7 +1586,7 @@ void dt_styles_import_from_file(const char *style_path)
   dt_styles_style_data_free(style, TRUE);
   fclose(style_file);
 
-  dt_control_signal_raise(darktable.signals, DT_SIGNAL_STYLE_CHANGED);
+  DT_DEBUG_CONTROL_SIGNAL_RAISE(darktable.signals, DT_SIGNAL_STYLE_CHANGED);
 }
 
 gchar *dt_styles_get_description(const char *name)
@@ -1351,7 +1607,7 @@ gchar *dt_styles_get_description(const char *name)
   return description;
 }
 
-static int32_t dt_styles_get_id_by_name(const char *name)
+int32_t dt_styles_get_id_by_name(const char *name)
 {
   int id = 0;
   sqlite3_stmt *stmt;
@@ -1365,41 +1621,6 @@ static int32_t dt_styles_get_id_by_name(const char *name)
   }
   sqlite3_finalize(stmt);
   return id;
-}
-
-void init_styles_key_accels()
-{
-  GList *result = dt_styles_get_list("");
-  if(result)
-  {
-    do
-    {
-      dt_style_t *style = (dt_style_t *)result->data;
-      char tmp_accel[1024];
-      snprintf(tmp_accel, sizeof(tmp_accel), C_("accel", "styles/apply %s"), style->name);
-      dt_accel_register_global(tmp_accel, 0, 0);
-    } while((result = g_list_next(result)) != NULL);
-    g_list_free_full(result, dt_style_free);
-  }
-}
-
-void connect_styles_key_accels()
-{
-  GList *result = dt_styles_get_list("");
-  if(result)
-  {
-    do
-    {
-      GClosure *closure;
-      dt_style_t *style = (dt_style_t *)result->data;
-      closure = g_cclosure_new(G_CALLBACK(_apply_style_shortcut_callback), g_strdup(style->name),
-                               _destroy_style_shortcut_callback);
-      char tmp_accel[1024];
-      snprintf(tmp_accel, sizeof(tmp_accel), C_("accel", "styles/apply %s"), style->name);
-      dt_accel_connect_global(tmp_accel, closure);
-    } while((result = g_list_next(result)) != NULL);
-    g_list_free_full(result, dt_style_free);
-  }
 }
 
 dt_style_t *dt_styles_get_by_name(const char *name)
@@ -1425,6 +1646,24 @@ dt_style_t *dt_styles_get_by_name(const char *name)
     return NULL;
   }
 }
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+
+void dt_styles_cleanup(void)
+{
+  if(_styles_get_list_stmt)
+  {
+    sqlite3_finalize(_styles_get_list_stmt);
+    _styles_get_list_stmt = NULL;
+  }
+  if(_styles_apply_items_stmt)
+  {
+    sqlite3_finalize(_styles_apply_items_stmt);
+    _styles_apply_items_stmt = NULL;
+  }
+}
+
+#undef DT_IOP_ORDER_INFO
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

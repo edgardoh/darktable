@@ -1,24 +1,30 @@
 #!/bin/bash
-#    This file is part of darktable.
-#
+#    This file is part of darktable,
+#    Copyright (C) 2016-2018 Peter Budai.
+#    Copyright (C) 2017 Roman Lebedev.
+#    Copyright (C) 2020 Coffee in Space.
+#    Copyright (C) 2020 David-Tillmann Schaefer.
+#    Copyright (C) 2020 Heiko Bauke.
+#    Copyright (C) 2020 Jim Robinson.
+#    Copyright (C) 2020 Miloš Komarčević.
+#    Copyright (C) 2022-2023, 2026 Aurélien PIERRE.
+#    
 #    darktable is free software: you can redistribute it and/or modify
 #    it under the terms of the GNU General Public License as published by
 #    the Free Software Foundation, either version 3 of the License, or
 #    (at your option) any later version.
-#
+#    
 #    darktable is distributed in the hope that it will be useful,
 #    but WITHOUT ANY WARRANTY; without even the implied warranty of
 #    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 #    GNU General Public License for more details.
-#
+#    
 #    You should have received a copy of the GNU General Public License
 #    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
-
+#
 # Continuous Integration script for darktable
-# Author: Peter Budai <peterbudai@hotmail.com>
-
 # it is supposed to be run by appveyor-ci
-
+#    
 # Enable colors
 normal=$(tput sgr0)
 red=$(tput setaf 1)
@@ -35,7 +41,7 @@ _status() {
         success) local -n nameref_color='green'; title='[DARKTABLE CI] SUCCESS:' ;;
         message) local -n nameref_color='cyan';  title='[DARKTABLE CI]'
     esac
-    printf "\n${nameref_color}${title}${normal} ${status}\n\n"
+    printf "%s" "\n${nameref_color}${title}${normal} ${status}\n\n"
 }
 
 # Run command with status
@@ -43,21 +49,21 @@ execute(){
     local status="${1}"
     local command="${2}"
     local arguments=("${@:3}")
-    cd "${package:-.}"
+    cd "${package:-.}" || exit "$?"
     message "${status}"
     if [[ "${command}" != *:* ]]
-        then ${command} ${arguments[@]}
-        else ${command%%:*} | ${command#*:} ${arguments[@]}
+        then "${command}" "${arguments[@]}"
+        else "${command%%:*}" | "${command#*:}" "${arguments[@]}"
     fi || failure "${status} failed"
     cd - > /dev/null
 }
 
 # Build
 build_darktable() {
-    cd $(cygpath ${APPVEYOR_BUILD_FOLDER})
+    cd "$(cygpath "${APPVEYOR_BUILD_FOLDER}")" || exit "$?"
 
-    mkdir build && cd build
-    cmake -G "MSYS Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$(cygpath ${APPVEYOR_BUILD_FOLDER})/build $(cygpath ${APPVEYOR_BUILD_FOLDER})
+    mkdir build && cd build || exit "$?"
+    cmake -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_INSTALL_PREFIX="$(cygpath "${APPVEYOR_BUILD_FOLDER}")"/build "$(cygpath "${APPVEYOR_BUILD_FOLDER}")"
     cmake --build .
     cmake --build . --target package
 }
@@ -81,7 +87,8 @@ cat > "$FONTCONFIG_FILE" <<EOF
 <fontconfig><dir>$(cygpath -aw fonts)</dir></fontconfig>
 EOF
 
-execute 'Installing base-devel and toolchain'  pacman -S --needed --noconfirm mingw-w64-x86_64-{toolchain,clang,cmake}
-execute 'Installing dependencies' pacman -S --needed --noconfirm  mingw-w64-x86_64-{exiv2,lcms2,lensfun,dbus-glib,openexr,sqlite3,libxslt,libsoup,libwebp,libsecret,lua,graphicsmagick,openjpeg2,gtk3,pugixml,libexif,osm-gps-map,libgphoto2,flickcurl,drmingw,gettext,python3,iso-codes}
+execute 'Installing dependencies' bash "$(cygpath "${APPVEYOR_BUILD_FOLDER}")/packaging/install-deps-windows-msys2.sh"
+
 execute 'Updating lensfun databse' lensfun-update-data
-execute 'Building darktable' build_darktable
+
+execute 'Building Ansel' build_darktable

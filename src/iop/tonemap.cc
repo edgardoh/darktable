@@ -1,18 +1,43 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2010 Thierry Leconte.
-    copyright (c) 2012 Henrik Andersson.
-
+    Copyright (C) 2010-2011 Bruce Guenter.
+    Copyright (C) 2010-2012 Henrik Andersson.
+    Copyright (C) 2010-2013, 2016 johannes hanika.
+    Copyright (C) 2010 Thierry Leconte.
+    Copyright (C) 2011 Jérémy Rosen.
+    Copyright (C) 2011 Olivier Tribout.
+    Copyright (C) 2011 Robert Bieber.
+    Copyright (C) 2011-2014, 2016, 2019 Tobias Ellinghaus.
+    Copyright (C) 2012 John Sheu.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2012, 2014 Ulrich Pegelow.
+    Copyright (C) 2013 Simon Spannagel.
+    Copyright (C) 2014-2016 Roman Lebedev.
+    Copyright (C) 2017 Heiko Bauke.
+    Copyright (C) 2018, 2020, 2023, 2025-2026 Aurélien PIERRE.
+    Copyright (C) 2018 Edgardo Hoszowski.
+    Copyright (C) 2018 Maurizio Paglia.
+    Copyright (C) 2018, 2020-2021 Pascal Obry.
+    Copyright (C) 2018 rawfiner.
+    Copyright (C) 2019 luzpaz.
+    Copyright (C) 2020 Aldric Renaudin.
+    Copyright (C) 2020, 2022 Diederik Ter Rahe.
+    Copyright (C) 2020 Ralf Brown.
+    Copyright (C) 2021 Chris Elston.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 Philipp Lutz.
+    Copyright (C) 2025 Alynx Zhou.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -27,7 +52,7 @@
 
 #define __STDC_FORMAT_MACROS
 
-extern "C" {
+#include "glib.h"
 
 #ifdef HAVE_CONFIG_H
 #include "config.h"
@@ -41,12 +66,13 @@ extern "C" {
 #include "control/control.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
-#include "gui/accelerators.h"
+#include "develop/imageop_gui.h"
+
 #include "gui/gtk.h"
 #include "iop/iop_api.h"
 #include <gtk/gtk.h>
 #include <inttypes.h>
-}
+
 
 #include "iop/Permutohedral.h"
 
@@ -55,7 +81,8 @@ DT_MODULE_INTROSPECTION(1, dt_iop_tonemapping_params_t)
 
 typedef struct dt_iop_tonemapping_params_t
 {
-  float contrast, Fsize;
+  float contrast; // $MIN: 1.0 $MAX: 5.0 $DEFAULT: 2.5 $DESCRIPTION: "contrast compression"
+  float Fsize;    // $MIN: 0.0 $MAX: 100.0 $DEFAULT: 30 $DESCRIPTION: "spatial extent"
 } dt_iop_tonemapping_params_t;
 
 typedef struct dt_iop_tonemapping_gui_data_t
@@ -76,38 +103,38 @@ const char *name()
 
 int default_group()
 {
-  return IOP_GROUP_TONE;
+  return IOP_GROUP_TONES;
 }
 
 int flags()
 {
-  return IOP_FLAGS_SUPPORTS_BLENDING;
+  return IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_DEPRECATED;
 }
 
-int default_colorspace(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
+const char *deprecated_msg()
 {
-  return iop_cs_rgb;
+  return _("this module is deprecated. please use the local contrast or tone equalizer module instead.");
 }
 
-void init_key_accels(dt_iop_module_so_t *self)
+int default_colorspace(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_accel_register_slider_iop(self, FALSE, NC_("accel", "contrast compression"));
-  dt_accel_register_slider_iop(self, FALSE, NC_("accel", "spatial extent"));
+  return IOP_CS_RGB;
 }
 
-void connect_key_accels(dt_iop_module_t *self)
+void output_format(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece,
+                   dt_iop_buffer_dsc_t *dsc)
 {
-  dt_iop_tonemapping_gui_data_t *g = (dt_iop_tonemapping_gui_data_t *)self->gui_data;
-
-  dt_accel_connect_slider_iop(self, "contrast compression", GTK_WIDGET(g->contrast));
-  dt_accel_connect_slider_iop(self, "spatial extent", GTK_WIDGET(g->Fsize));
+  default_output_format(self, pipe, piece, dsc);
 }
 
-void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
-             void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+__DT_CLONE_TARGETS__
+int process(struct dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
+             void *const ovoid)
 {
+  const dt_iop_roi_t *const roi_in = &piece->roi_in;
+  const dt_iop_roi_t *const roi_out = &piece->roi_out;
   dt_iop_tonemapping_data_t *data = (dt_iop_tonemapping_data_t *)piece->data;
-  const int ch = piece->colors;
+  const int ch = piece->dsc_in.channels;
 
   int width, height;
   float inv_sigma_s;
@@ -168,7 +195,7 @@ void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const 
   // Plus :
   //  Before compressing the base intensity , we remove average base intensity in order to not have
   //  variable average intensity when varying compression factor.
-  //  after compression we substract 2.0 to have an average intensity at middle tone.
+  //  after compression we subtract 2.0 to have an average intensity at middle tone.
   //
 
   const float contr = 1. / data->contrast;
@@ -197,37 +224,12 @@ void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const 
       out[3] = in[3];
     }
   }
-  // also process the clipping point, as good as we can without knowing
-  // the local environment (i.e. assuming detail == 0)
-  float *pmax = piece->pipe->dsc.processed_maximum;
-  float L = 0.2126 * pmax[0] + 0.7152 * pmax[1] + 0.0722 * pmax[2];
-  if(L <= 0.0) L = 1e-6;
-  L = logf(L);
-  const float Ln = expf(L * (contr - 1.0f) - 1.0f);
-  for(int k = 0; k < 3; k++) pmax[k] *= Ln;
+  return 0;
 }
 
 
 // GUI
 //
-static void contrast_callback(GtkWidget *slider, gpointer user_data)
-{
-  dt_iop_module_t *self = (dt_iop_module_t *)user_data;
-  if(self->dt->gui->reset) return;
-  dt_iop_tonemapping_params_t *p = (dt_iop_tonemapping_params_t *)self->params;
-  p->contrast = dt_bauhaus_slider_get(slider);
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-static void Fsize_callback(GtkWidget *slider, gpointer user_data)
-{
-  dt_iop_module_t *self = (dt_iop_module_t *)user_data;
-  if(self->dt->gui->reset) return;
-  dt_iop_tonemapping_params_t *p = (dt_iop_tonemapping_params_t *)self->params;
-  p->Fsize = dt_bauhaus_slider_get(slider);
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
 void commit_params(struct dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
@@ -235,83 +237,43 @@ void commit_params(struct dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pix
   dt_iop_tonemapping_data_t *d = (dt_iop_tonemapping_data_t *)piece->data;
   d->contrast = p->contrast;
   d->Fsize = p->Fsize;
+
+  const float contr = 1.0f / d->contrast;
+  float L = 0.2126f * piece->dsc_in.processed_maximum[0]
+          + 0.7152f * piece->dsc_in.processed_maximum[1]
+          + 0.0722f * piece->dsc_in.processed_maximum[2];
+  if(L <= 0.0f) L = 1e-6f;
+  L = logf(L);
+
+  const float Ln = expf(L * (contr - 1.0f) - 1.0f);
+  for(int k = 0; k < 3; k++) piece->dsc_out.processed_maximum[k] = piece->dsc_in.processed_maximum[k] * Ln;
 }
 
 void init_pipe(struct dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = malloc(sizeof(dt_iop_tonemapping_data_t));
-  self->commit_params(self, self->default_params, pipe, piece);
+  piece->data = dt_calloc_align(sizeof(dt_iop_tonemapping_data_t));
+  piece->data_size = sizeof(dt_iop_tonemapping_data_t);
 }
 
 void cleanup_pipe(struct dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  free(piece->data);
+  dt_free_align(piece->data);
   piece->data = NULL;
-}
-
-void gui_update(struct dt_iop_module_t *self)
-{
-  dt_iop_module_t *module = (dt_iop_module_t *)self;
-  dt_iop_tonemapping_gui_data_t *g = (dt_iop_tonemapping_gui_data_t *)self->gui_data;
-  dt_iop_tonemapping_params_t *p = (dt_iop_tonemapping_params_t *)module->params;
-  dt_bauhaus_slider_set(g->contrast, p->contrast);
-  dt_bauhaus_slider_set(g->Fsize, p->Fsize);
-}
-
-void reload_defaults(dt_iop_module_t *module)
-{
-  dt_iop_tonemapping_params_t tmp = (dt_iop_tonemapping_params_t){ 2.5, 30 };
-  memcpy(module->params, &tmp, sizeof(dt_iop_tonemapping_params_t));
-  memcpy(module->default_params, &tmp, sizeof(dt_iop_tonemapping_params_t));
-}
-
-void init(dt_iop_module_t *module)
-{
-  // module->data = malloc(sizeof(dt_iop_tonemapping_data_t));
-  module->params = (dt_iop_params_t *)malloc(sizeof(dt_iop_tonemapping_params_t));
-  module->default_params = (dt_iop_params_t *)malloc(sizeof(dt_iop_tonemapping_params_t));
-  module->default_enabled = 0;
-  module->params_size = sizeof(dt_iop_tonemapping_params_t);
-  module->gui_data = NULL;
-}
-
-void cleanup(dt_iop_module_t *module)
-{
-  free(module->params);
-  module->params = NULL;
 }
 
 void gui_init(struct dt_iop_module_t *self)
 {
-  self->gui_data = malloc(sizeof(dt_iop_tonemapping_gui_data_t));
-  dt_iop_tonemapping_gui_data_t *g = (dt_iop_tonemapping_gui_data_t *)self->gui_data;
-  dt_iop_tonemapping_params_t *p = (dt_iop_tonemapping_params_t *)self->params;
+  dt_iop_tonemapping_gui_data_t *g = IOP_GUI_ALLOC(tonemapping);
 
-  self->widget = gtk_box_new(GTK_ORIENTATION_VERTICAL, DT_BAUHAUS_SPACE);
-  dt_gui_add_help_link(self->widget, dt_get_help_url(self->op));
+  g->contrast = dt_bauhaus_slider_from_params(self, "contrast");
 
-  /* contrast */
-  g->contrast = dt_bauhaus_slider_new_with_range(self, 1.0, 5.0000, 0.1, p->contrast, 3);
-
-  gtk_box_pack_start(GTK_BOX(self->widget), GTK_WIDGET(g->contrast), TRUE, TRUE, 0);
-  dt_bauhaus_widget_set_label(g->contrast, NULL, _("contrast compression"));
-  g_signal_connect(G_OBJECT(g->contrast), "value-changed", G_CALLBACK(contrast_callback), self);
-
-  /* spatial extent */
-  g->Fsize = dt_bauhaus_slider_new_with_range(self, 0.0, 100.0, 1.0, p->Fsize, 1);
-  dt_bauhaus_slider_set_format(g->Fsize, "%.0f%%");
-  dt_bauhaus_widget_set_label(g->Fsize, NULL, _("spatial extent"));
-  gtk_box_pack_start(GTK_BOX(self->widget), GTK_WIDGET(g->Fsize), TRUE, TRUE, 0);
-  g_signal_connect(G_OBJECT(g->Fsize), "value-changed", G_CALLBACK(Fsize_callback), self);
-}
-
-void gui_cleanup(struct dt_iop_module_t *self)
-{
-  free(self->gui_data);
-  self->gui_data = NULL;
+  g->Fsize = dt_bauhaus_slider_from_params(self, "Fsize");
+  dt_bauhaus_slider_set_format(g->Fsize, "%");
 }
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

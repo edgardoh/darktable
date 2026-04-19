@@ -1,28 +1,33 @@
 /*
     This file is part of darktable,
-    copyright (c) 2014 tobias ellinghaus.
-
+    Copyright (C) 2014, 2016-2017 Tobias Ellinghaus.
+    Copyright (C) 2015 Roman Lebedev.
+    Copyright (C) 2016 parafin.
+    Copyright (C) 2019-2020 Pascal Obry.
+    Copyright (C) 2021 Ralf Brown.
+    Copyright (C) 2022-2023 Aurélien PIERRE.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2025 Hubert Figuière.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include "common/darktable.h"
 #include "common/dbus.h"
 #include "control/progress.h"
 #include "control/control.h"
 
-#ifdef HAVE_UNITY
-#include <unity/unity/unity.h>
-#endif
 #ifdef MAC_INTEGRATION
 #include <gtkosxapplication.h>
 #endif
@@ -53,10 +58,6 @@ typedef struct _dt_progress_t
   dt_progress_cancel_callback_t cancel;
   void *cancel_data;
 
-#ifdef HAVE_UNITY
-  UnityLauncherEntry *darktable_launcher;
-#endif
-
 } _dt_progress_t;
 
 static void global_progress_start(dt_control_t *control, dt_progress_t *progress)
@@ -64,18 +65,9 @@ static void global_progress_start(dt_control_t *control, dt_progress_t *progress
   control->progress_system.n_progress_bar++;
 
 #ifndef _WIN32
-
-#ifdef HAVE_UNITY
-
-  progress->darktable_launcher = unity_launcher_entry_get_for_desktop_id("darktable.desktop");
-  unity_launcher_entry_set_progress(progress->darktable_launcher, 0.0);
-  unity_launcher_entry_set_progress_visible(progress->darktable_launcher, TRUE);
-
-#else
-
   // this should work for unity as well as kde
   // https://wiki.ubuntu.com/Unity/LauncherAPI#Low_level_DBus_API:_com.canonical.Unity.LauncherEntry
-  if(darktable.dbus->dbus_connection)
+  if(darktable.dbus && darktable.dbus->dbus_connection)
   {
     GError *error = NULL;
     g_object_ref(G_OBJECT(darktable.dbus->dbus_connection));
@@ -84,7 +76,7 @@ static void global_progress_start(dt_control_t *control, dt_progress_t *progress
     g_variant_builder_init(&builder, G_VARIANT_TYPE("a{sv}"));
     g_variant_builder_add(&builder, "{sv}", "progress", g_variant_new_double(control->progress_system.global_progress));
     g_variant_builder_add(&builder, "{sv}", "progress-visible", g_variant_new_boolean(TRUE));
-    GVariant *params = g_variant_new("(sa{sv})", "application://darktable.desktop", &builder);
+    GVariant *params = g_variant_new("(sa{sv})", "application://photos.ansel.ansel.desktop", &builder);
 
     g_dbus_connection_emit_signal(darktable.dbus->dbus_connection,
                                   "com.canonical.Unity",
@@ -99,8 +91,6 @@ static void global_progress_start(dt_control_t *control, dt_progress_t *progress
       g_error_free(error);
     }
   }
-
-#endif // HAVE_UNITY
 
 #else // _WIN32
 
@@ -131,20 +121,14 @@ static void global_progress_set(dt_control_t *control, dt_progress_t *progress, 
 
 #ifndef _WIN32
 
-#ifdef HAVE_UNITY
-
-  unity_launcher_entry_set_progress(progress->darktable_launcher, value);
-
-#else
-
-  if(darktable.dbus->dbus_connection)
+  if(darktable.dbus && darktable.dbus->dbus_connection)
   {
     GError *error = NULL;
 
     GVariantBuilder builder;
     g_variant_builder_init(&builder, G_VARIANT_TYPE("a{sv}"));
     g_variant_builder_add(&builder, "{sv}", "progress", g_variant_new_double(control->progress_system.global_progress));
-    GVariant *params = g_variant_new("(sa{sv})", "application://darktable.desktop", &builder);
+    GVariant *params = g_variant_new("(sa{sv})", "application://photos.ansel.ansel.desktop", &builder);
 
     g_dbus_connection_emit_signal(darktable.dbus->dbus_connection,
                                   "com.canonical.Unity",
@@ -159,8 +143,6 @@ static void global_progress_set(dt_control_t *control, dt_progress_t *progress, 
       g_error_free(error);
     }
   }
-
-#endif // HAVE_UNITY
 
 #else // _WIN32
 
@@ -184,20 +166,13 @@ static void global_progress_end(dt_control_t *control, dt_progress_t *progress)
   {
     // this is called after the current progress got removed from the list!
     dt_progress_t *p = (dt_progress_t *)iter->data;
-    double value = dt_control_progress_get_progress(p);
+    const double value = dt_control_progress_get_progress(p);
     control->progress_system.global_progress = MAX(control->progress_system.global_progress, value);
   }
 
 #ifndef _WIN32
 
-#ifdef HAVE_UNITY
-
-  unity_launcher_entry_set_progress(progress->darktable_launcher, 1.0);
-  unity_launcher_entry_set_progress_visible(progress->darktable_launcher, FALSE);
-
-#else
-
-  if(darktable.dbus->dbus_connection)
+  if(darktable.dbus && darktable.dbus->dbus_connection)
   {
     GError *error = NULL;
 
@@ -206,7 +181,7 @@ static void global_progress_end(dt_control_t *control, dt_progress_t *progress)
     if(control->progress_system.n_progress_bar == 0)
       g_variant_builder_add(&builder, "{sv}", "progress-visible", g_variant_new_boolean(FALSE));
     g_variant_builder_add(&builder, "{sv}", "progress", g_variant_new_double(control->progress_system.global_progress));
-    GVariant *params = g_variant_new("(sa{sv})", "application://darktable.desktop", &builder);
+    GVariant *params = g_variant_new("(sa{sv})", "application://photos.ansel.ansel.desktop", &builder);
 
     g_dbus_connection_emit_signal(darktable.dbus->dbus_connection,
                                   "com.canonical.Unity",
@@ -222,9 +197,8 @@ static void global_progress_end(dt_control_t *control, dt_progress_t *progress)
     }
 
     g_object_unref(G_OBJECT(darktable.dbus->dbus_connection));
+    darktable.dbus->dbus_connection = NULL;
   }
-
-#endif // HAVE_UNITY
 
 #else // _WIN32
 
@@ -251,21 +225,14 @@ void dt_control_progress_init(struct dt_control_t *control)
 {
 #ifndef _WIN32
 
-#ifdef HAVE_UNITY
-
-  UnityLauncherEntry *darktable_launcher = unity_launcher_entry_get_for_desktop_id("darktable.desktop");
-  unity_launcher_entry_set_progress_visible(darktable_launcher, FALSE);
-
-#else
-
-  if(darktable.dbus->dbus_connection)
+  if(darktable.dbus && darktable.dbus->dbus_connection)
   {
     GError *error = NULL;
 
     GVariantBuilder builder;
     g_variant_builder_init(&builder, G_VARIANT_TYPE("a{sv}"));
     g_variant_builder_add(&builder, "{sv}", "progress-visible", g_variant_new_boolean(FALSE));
-    GVariant *params = g_variant_new("(sa{sv})", "application://darktable.desktop", &builder);
+    GVariant *params = g_variant_new("(sa{sv})", "application://photos.ansel.ansel.desktop", &builder);
 
     g_dbus_connection_emit_signal(darktable.dbus->dbus_connection,
                                   "com.canonical.Unity",
@@ -281,9 +248,8 @@ void dt_control_progress_init(struct dt_control_t *control)
     }
 
     g_object_unref(G_OBJECT(darktable.dbus->dbus_connection));
+    darktable.dbus->dbus_connection = NULL;
   }
-
-#endif // HAVE_UNITY
 
 #else // _WIN32
 
@@ -312,7 +278,7 @@ dt_progress_t *dt_control_progress_create(dt_control_t *control, gboolean has_pr
   if(has_progress_bar) global_progress_start(control, progress);
 
   // tell the gui
-  if(control->progress_system.proxy.module != NULL)
+  if(!IS_NULL_PTR(control->progress_system.proxy.module))
     progress->gui_data = control->progress_system.proxy.added(control->progress_system.proxy.module,
                                                               has_progress_bar, message);
 
@@ -326,7 +292,7 @@ void dt_control_progress_destroy(dt_control_t *control, dt_progress_t *progress)
   dt_pthread_mutex_lock(&control->progress_system.mutex);
 
   // tell the gui
-  if(control->progress_system.proxy.module != NULL)
+  if(!IS_NULL_PTR(control->progress_system.proxy.module))
     control->progress_system.proxy.destroyed(control->progress_system.proxy.module, progress->gui_data);
 
   // remove the object from the global list
@@ -338,8 +304,8 @@ void dt_control_progress_destroy(dt_control_t *control, dt_progress_t *progress)
 
   // free the object
   dt_pthread_mutex_destroy(&progress->mutex);
-  g_free(progress->message);
-  free(progress);
+  dt_free(progress->message);
+  dt_free(progress);
 }
 
 void dt_control_progress_make_cancellable(struct dt_control_t *control, dt_progress_t *progress,
@@ -353,7 +319,7 @@ void dt_control_progress_make_cancellable(struct dt_control_t *control, dt_progr
 
   // tell the gui
   dt_pthread_mutex_lock(&control->progress_system.mutex);
-  if(control->progress_system.proxy.module != NULL)
+  if(!IS_NULL_PTR(control->progress_system.proxy.module))
     control->progress_system.proxy.cancellable(control->progress_system.proxy.module, progress->gui_data,
                                                progress);
   dt_pthread_mutex_unlock(&control->progress_system.mutex);
@@ -372,7 +338,7 @@ void dt_control_progress_attach_job(dt_control_t *control, dt_progress_t *progre
 void dt_control_progress_cancel(dt_control_t *control, dt_progress_t *progress)
 {
   dt_pthread_mutex_lock(&progress->mutex);
-  if(progress->cancel == NULL)
+  if(IS_NULL_PTR(progress->cancel))
   {
     dt_pthread_mutex_unlock(&progress->mutex);
     return;
@@ -396,7 +362,7 @@ void dt_control_progress_set_progress(dt_control_t *control, dt_progress_t *prog
 
   // tell the gui
   dt_pthread_mutex_lock(&control->progress_system.mutex);
-  if(control->progress_system.proxy.module != NULL)
+  if(!IS_NULL_PTR(control->progress_system.proxy.module))
     control->progress_system.proxy.updated(control->progress_system.proxy.module, progress->gui_data, value);
 
   if(progress->has_progress_bar) global_progress_set(control, progress, value);
@@ -423,13 +389,13 @@ const gchar *dt_control_progress_get_message(dt_progress_t *progress)
 void dt_control_progress_set_message(dt_control_t *control, dt_progress_t *progress, const char *message)
 {
   dt_pthread_mutex_lock(&progress->mutex);
-  g_free(progress->message);
+  dt_free(progress->message);
   progress->message = g_strdup(message);
   dt_pthread_mutex_unlock(&progress->mutex);
 
   // tell the gui
   dt_pthread_mutex_lock(&control->progress_system.mutex);
-  if(control->progress_system.proxy.module != NULL)
+  if(!IS_NULL_PTR(control->progress_system.proxy.module))
     control->progress_system.proxy.message_updated(control->progress_system.proxy.module, progress->gui_data,
                                                    message);
   dt_pthread_mutex_unlock(&control->progress_system.mutex);
@@ -461,11 +427,13 @@ gboolean dt_control_progress_has_progress_bar(dt_progress_t *progress)
 gboolean dt_control_progress_cancellable(dt_progress_t *progress)
 {
   dt_pthread_mutex_lock(&progress->mutex);
-  gboolean res = progress->cancel != NULL;
+  gboolean res = !IS_NULL_PTR(progress->cancel);
   dt_pthread_mutex_unlock(&progress->mutex);
   return res;
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

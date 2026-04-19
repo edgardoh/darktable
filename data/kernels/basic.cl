@@ -1,26 +1,45 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2013 johannes hanika.
-    copyright (c) 2014 Ulrich Pegelow.
-    copyright (c) 2014 LebedevRI.
-
+    Copyright (C) 2010-2013, 2016-2017 johannes hanika.
+    Copyright (C) 2011 Brian Teague.
+    Copyright (C) 2011 Rostyslav Pidgornyi.
+    Copyright (C) 2011-2017 Ulrich Pegelow.
+    Copyright (C) 2012 Aldric Renaudin.
+    Copyright (C) 2012 Loic Guibert.
+    Copyright (C) 2012 Michal Babej.
+    Copyright (C) 2014-2017 Roman Lebedev.
+    Copyright (C) 2016, 2019 Pascal Obry.
+    Copyright (C) 2018-2019 Andreas Schneider.
+    Copyright (C) 2018-2023, 2026 Aurélien PIERRE.
+    Copyright (C) 2019 Edgardo Hoszowski.
+    Copyright (C) 2019 Philippe Weyland.
+    Copyright (C) 2020 Ralf Brown.
+    Copyright (C) 2021 Bill Ferguson.
+    Copyright (C) 2021 rawfiner.
+    Copyright (C) 2022 Hanno Schwalm.
+    Copyright (C) 2022 paolodepetrillo.
+    Copyright (C) 2023 Luca Zulberti.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-#include "colorspace.cl"
-#include "color_conversion.cl"
+#include "colorspace.h"
+#include "color_conversion.h"
+#include "common.h"
 #include "rgb_norms.h"
+
+#include "diffuse.cl"
 
 int
 BL(const int row, const int col)
@@ -45,7 +64,49 @@ rawprepare_1f(read_only image2d_t in, write_only image2d_t out,
   const int id = BL(ry+cy+y, rx+cx+x);
   const float pixel_scaled = (pixel - sub[id]) / div[id];
 
-  write_imagef(out, (int2)(x, y), (float4)(pixel_scaled, 0.0f, 0.0f, 0.0f));
+  write_imagef(out, (int2)(x, y), pixel_scaled);
+}
+
+kernel void
+rawprepare_1f_gainmap(read_only image2d_t in, write_only image2d_t out,
+              const int width, const int height,
+              const int cx, const int cy,
+              global const float *sub, global const float *div,
+              const int rx, const int ry,
+              read_only image2d_t map0, read_only image2d_t map1,
+              read_only image2d_t map2, read_only image2d_t map3,
+              const int2 map_size, const float2 im_to_rel,
+              const float2 rel_to_map, const float2 map_origin)
+{
+  const int x = get_global_id(0);
+  const int y = get_global_id(1);
+
+  if(x >= width || y >= height) return;
+
+  const float pixel = read_imageui(in, sampleri, (int2)(x + cx, y + cy)).x;
+
+  const int id = BL(ry+cy+y, rx+cx+x);
+  float pixel_scaled = (pixel - sub[id]) / div[id];
+
+  // Add 0.5 to compensate for CLK_FILTER_LINEAR subtracting 0.5 from the specified coordinates
+  const float2 map_pt = ((float2)(rx+cx+x,ry+cy+y) * im_to_rel - map_origin) * rel_to_map + (float2)(0.5, 0.5);
+  switch(id)
+  {
+    case 0:
+      pixel_scaled *= read_imagef(map0, samplerf, map_pt).x;
+      break;
+    case 1:
+      pixel_scaled *= read_imagef(map1, samplerf, map_pt).x;
+      break;
+    case 2:
+      pixel_scaled *= read_imagef(map2, samplerf, map_pt).x;
+      break;
+    case 3:
+      pixel_scaled *= read_imagef(map3, samplerf, map_pt).x;
+      break;
+  }
+
+  write_imagef(out, (int2)(x, y), pixel_scaled);
 }
 
 kernel void
@@ -65,7 +126,49 @@ rawprepare_1f_unnormalized(read_only image2d_t in, write_only image2d_t out,
   const int id = BL(ry+cy+y, rx+cx+x);
   const float pixel_scaled = (pixel - sub[id]) / div[id];
 
-  write_imagef(out, (int2)(x, y), (float4)(pixel_scaled, 0.0f, 0.0f, 0.0f));
+  write_imagef(out, (int2)(x, y), pixel_scaled);
+}
+
+kernel void
+rawprepare_1f_unnormalized_gainmap(read_only image2d_t in, write_only image2d_t out,
+                           const int width, const int height,
+                           const int cx, const int cy,
+                           global const float *sub, global const float *div,
+                           const int rx, const int ry,
+                           read_only image2d_t map0, read_only image2d_t map1,
+                           read_only image2d_t map2, read_only image2d_t map3,
+                           const int2 map_size, const float2 im_to_rel,
+                           const float2 rel_to_map, const float2 map_origin)
+{
+  const int x = get_global_id(0);
+  const int y = get_global_id(1);
+
+  if(x >= width  || y >= height) return;
+
+  const float pixel = read_imagef(in, sampleri, (int2)(x + cx, y + cy)).x;
+
+  const int id = BL(ry+cy+y, rx+cx+x);
+  float pixel_scaled = (pixel - sub[id]) / div[id];
+
+  // Add 0.5 to compensate for CLK_FILTER_LINEAR subtracting 0.5 from the specified coordinates
+  const float2 map_pt = ((float2)(rx+cx+x,ry+cy+y) * im_to_rel - map_origin) * rel_to_map + (float2)(0.5, 0.5);
+  switch(id)
+  {
+    case 0:
+      pixel_scaled *= read_imagef(map0, samplerf, map_pt).x;
+      break;
+    case 1:
+      pixel_scaled *= read_imagef(map1, samplerf, map_pt).x;
+      break;
+    case 2:
+      pixel_scaled *= read_imagef(map2, samplerf, map_pt).x;
+      break;
+    case 3:
+      pixel_scaled *= read_imagef(map3, samplerf, map_pt).x;
+      break;
+  }
+
+  write_imagef(out, (int2)(x, y), pixel_scaled);
 }
 
 kernel void
@@ -79,8 +182,10 @@ rawprepare_4f(read_only image2d_t in, write_only image2d_t out,
 
   if(x >= width || y >= height) return;
 
+  const float4 black4 = (const float4)(black[0], black[1], black[2], black[3]);
+  const float4 inv4 = (const float4)(1.0f / div[0], 1.0f / div[1], 1.0f / div[2], 1.0f / div[3]);
   float4 pixel = read_imagef(in, sampleri, (int2)(x + cx, y + cy));
-  pixel.xyz = (pixel.xyz - black[0]) / div[0];
+  pixel.xyz = (pixel.xyz - black4.xyz) * inv4.xyz;
 
   write_imagef(out, (int2)(x, y), pixel);
 }
@@ -157,7 +262,7 @@ exposure (read_only image2d_t in, write_only image2d_t out, const int width, con
 
   if(x >= width || y >= height) return;
   float4 pixel = read_imagef(in, sampleri, (int2)(x, y));
-  pixel.xyz = (pixel.xyz - black)*scale;
+  pixel.xyz = ((pixel - black ) * scale).xyz;
   write_imagef (out, (int2)(x, y), pixel);
 }
 
@@ -195,6 +300,22 @@ highlights_1f_clip (read_only image2d_t in, write_only image2d_t out, const int 
   pixel = fmin(clip, pixel);
 
   write_imagef (out, (int2)(x, y), pixel);
+}
+
+kernel void
+highlights_false_color (read_only image2d_t in, write_only image2d_t out, const int width, const int height,
+                    const int rx, const int ry, const int filters, global const float *clips)
+{
+  const int x = get_global_id(0);
+  const int y = get_global_id(1);
+
+  if(x >= width || y >= height) return;
+
+  const float ival = read_imagef(in, sampleri, (int2)(x, y)).x;
+  const int c = FC(y + ry, x + rx, filters);
+  float oval = (ival < clips[c]) ? 0.2f * ival : 1.0f;
+
+  write_imagef (out, (int2)(x, y), oval);
 }
 
 #define SQRT3 1.7320508075688772935274463415058723669f
@@ -426,8 +547,791 @@ highlights_1f_lch_xtrans (read_only image2d_t in, write_only image2d_t out, cons
 #undef SQRT3
 #undef SQRT12
 
+
+kernel void
+interpolate_and_mask(read_only image2d_t input,
+                     write_only image2d_t interpolated,
+                     write_only image2d_t clipping_mask,
+                     constant float *clips,
+                     constant float *wb,
+                     const int filters,
+                     const int width, const int height)
+{
+  // Bilinear interpolation
+  const int j = get_global_id(0); // = x
+  const int i = get_global_id(1); // = y
+
+  if(j >= width || i >= height) return;
+  const float center = read_imagef(input, sampleri, (int2)(j, i)).x;
+
+  const int c = FC(i, j, filters);
+
+  float R = 0.f;
+  float G = 0.f;
+  float B = 0.f;
+
+  int R_clipped = 0;
+  int G_clipped = 0;
+  int B_clipped = 0;
+
+  if(i == 0 || j == 0 || i == height - 1 || j == width - 1)
+  {
+    // We are on the image edges. We don't need to demosaic,
+    // just set R = G = B = center and record clipping.
+    // This will introduce a marginal error close to edges, mostly irrelevant
+    // because we are dealing with local averages anyway, later on.
+    // Also we remosaic the image at the end, so only the relevant channel gets picked.
+    // Finally, it's unlikely that the borders of the image get clipped due to vignetting.
+    R = G = B = center;
+    R_clipped = G_clipped = B_clipped = (center > clips[c]);
+  }
+  else
+  {
+    // fetch neighbours and cache them for perf
+    const size_t i_prev = (i - 1);
+    const size_t i_next = (i + 1);
+    const size_t j_prev = (j - 1);
+    const size_t j_next = (j + 1);
+
+    const float north = read_imagef(input, samplerA, (int2)(j, i_prev)).x;
+    const float south = read_imagef(input, samplerA, (int2)(j, i_next)).x;
+    const float west = read_imagef(input, samplerA, (int2)(j_prev, i)).x;
+    const float east = read_imagef(input, samplerA, (int2)(j_next, i)).x;
+
+    const float north_east = read_imagef(input, samplerA, (int2)(j_next, i_prev)).x;
+    const float north_west = read_imagef(input, samplerA, (int2)(j_prev, i_prev)).x;
+    const float south_east = read_imagef(input, samplerA, (int2)(j_next, i_next)).x;
+    const float south_west = read_imagef(input, samplerA, (int2)(j_prev, i_next)).x;
+
+    if(c == GREEN) // green pixel
+    {
+      G = center;
+      G_clipped = (center > clips[GREEN]);
+    }
+    else // non-green pixel
+    {
+      // interpolate inside an X/Y cross
+      G = (north + south + east + west) / 4.f;
+      G_clipped = (north > clips[GREEN] || south > clips[GREEN] || east > clips[GREEN] || west > clips[GREEN]);
+    }
+
+    if(c == RED ) // red pixel
+    {
+      R = center;
+      R_clipped = (center > clips[RED]);
+    }
+    else // non-red pixel
+    {
+      if(FC(i - 1, j, filters) == RED && FC(i + 1, j, filters) == RED)
+      {
+        // we are on a red column, so interpolate column-wise
+        R = (north + south) / 2.f;
+        R_clipped = (north > clips[RED] || south > clips[RED]);
+      }
+      else if(FC(i, j - 1, filters) == RED && FC(i, j + 1, filters) == RED)
+      {
+        // we are on a red row, so interpolate row-wise
+        R = (west + east) / 2.f;
+        R_clipped = (west > clips[RED] || east > clips[RED]);
+      }
+      else
+      {
+        // we are on a blue row, so interpolate inside a square
+        R = (north_west + north_east + south_east + south_west) / 4.f;
+        R_clipped = (north_west > clips[RED] || north_east > clips[RED] || south_west > clips[RED]
+                      || south_east > clips[RED]);
+      }
+    }
+
+    if(c == BLUE ) // blue pixel
+    {
+      B = center;
+      B_clipped = (center > clips[BLUE]);
+    }
+    else // non-blue pixel
+    {
+      if(FC(i - 1, j, filters) == BLUE && FC(i + 1, j, filters) == BLUE)
+      {
+        // we are on a blue column, so interpolate column-wise
+        B = (north + south) / 2.f;
+        B_clipped = (north > clips[BLUE] || south > clips[BLUE]);
+      }
+      else if(FC(i, j - 1, filters) == BLUE && FC(i, j + 1, filters) == BLUE)
+      {
+        // we are on a red row, so interpolate row-wise
+        B = (west + east) / 2.f;
+        B_clipped = (west > clips[BLUE] || east > clips[BLUE]);
+      }
+      else
+      {
+        // we are on a red row, so interpolate inside a square
+        B = (north_west + north_east + south_east + south_west) / 4.f;
+
+        B_clipped = (north_west > clips[BLUE] || north_east > clips[BLUE] || south_west > clips[BLUE]
+                    || south_east > clips[BLUE]);
+      }
+    }
+  }
+
+  float4 RGB = {R, G, B, native_sqrt(R * R + G * G + B * B) };
+  float4 clipped = { R_clipped, G_clipped, B_clipped, (R_clipped || G_clipped || B_clipped) };
+  const float4 WB4 = { wb[0], wb[1], wb[2], wb[3] };
+  write_imagef(interpolated, (int2)(j, i), RGB / WB4);
+  write_imagef(clipping_mask, (int2)(j, i), clipped);
+}
+
+kernel void
+highlights_normalize_reduce_first(read_only image2d_t in, const int width, const int height,
+                                  global float4 *accu, const unsigned int filters,
+                                  const int rx, const int ry, local float4 *buffer)
+{
+  const int x = get_global_id(0);
+  const int y = get_global_id(1);
+  const int xlsz = get_local_size(0);
+  const int ylsz = get_local_size(1);
+  const int xlid = get_local_id(0);
+  const int ylid = get_local_id(1);
+  const int l = mad24(ylid, xlsz, xlid);
+
+  const float n_pixels = (float)(width * height);
+  const int inside = (x < width && y < height);
+  const int c = inside ? FC(y + ry, x + rx, filters) : -1;
+  const float pixel = inside ? read_imagef(in, sampleri, (int2)(x, y)).x / n_pixels : 0.f;
+
+  buffer[l] = (float4)(c == RED ? pixel : 0.f,
+                       c == GREEN ? pixel : 0.f,
+                       c == BLUE ? pixel : 0.f,
+                       1.f);
+
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  const int lsz = mul24(xlsz, ylsz);
+  for(int offset = lsz / 2; offset > 0; offset /= 2)
+  {
+    if(l < offset) buffer[l].xyz += buffer[l + offset].xyz;
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+
+  if(l == 0)
+  {
+    const int xgid = get_group_id(0);
+    const int ygid = get_group_id(1);
+    const int xgsz = get_num_groups(0);
+    accu[mad24(ygid, xgsz, xgid)] = buffer[0];
+  }
+}
+
+kernel void
+highlights_normalize_reduce_first_xtrans(read_only image2d_t in, const int width, const int height,
+                                         global float4 *accu, const int rx, const int ry,
+                                         global const unsigned char (*const xtrans)[6],
+                                         local float4 *buffer)
+{
+  const int x = get_global_id(0);
+  const int y = get_global_id(1);
+  const int xlsz = get_local_size(0);
+  const int ylsz = get_local_size(1);
+  const int xlid = get_local_id(0);
+  const int ylid = get_local_id(1);
+  const int l = mad24(ylid, xlsz, xlid);
+
+  const float n_pixels = (float)(width * height);
+  const int inside = (x < width && y < height);
+  const int c = inside ? FCxtrans(y + ry, x + rx, xtrans) : -1;
+  const float pixel = inside ? read_imagef(in, sampleri, (int2)(x, y)).x / n_pixels : 0.f;
+
+  buffer[l] = (float4)(c == RED ? pixel : 0.f,
+                       c == GREEN ? pixel : 0.f,
+                       c == BLUE ? pixel : 0.f,
+                       1.f);
+
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  const int lsz = mul24(xlsz, ylsz);
+  for(int offset = lsz / 2; offset > 0; offset /= 2)
+  {
+    if(l < offset) buffer[l].xyz += buffer[l + offset].xyz;
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+
+  if(l == 0)
+  {
+    const int xgid = get_group_id(0);
+    const int ygid = get_group_id(1);
+    const int xgsz = get_num_groups(0);
+    accu[mad24(ygid, xgsz, xgid)] = buffer[0];
+  }
+}
+
+kernel void
+highlights_normalize_reduce_second(const global float4 *input, global float4 *result,
+                                   const int length, local float4 *buffer)
+{
+  int x = get_global_id(0);
+  float4 sum = (float4)0.f;
+
+  while(x < length)
+  {
+    sum.xyz += input[x].xyz;
+    x += get_global_size(0);
+  }
+
+  const int lid = get_local_id(0);
+  buffer[lid] = sum;
+  barrier(CLK_LOCAL_MEM_FENCE);
+
+  for(int offset = get_local_size(0) / 2; offset > 0; offset /= 2)
+  {
+    if(lid < offset) buffer[lid].xyz += buffer[lid + offset].xyz;
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+
+  if(lid == 0)
+  {
+    const int gid = get_group_id(0);
+    buffer[0].w = 1.f;
+    result[gid] = buffer[0];
+  }
+}
+
+kernel void
+interpolate_and_mask_xtrans(read_only image2d_t input,
+                            write_only image2d_t interpolated,
+                            write_only image2d_t clipping_mask,
+                            constant float *clips,
+                            constant float *wb,
+                            const int width, const int height,
+                            const int rx, const int ry,
+                            global const unsigned char (*const xtrans)[6],
+                            global const int (*const lookup)[6][32])
+{
+  const int j = get_global_id(0);
+  const int i = get_global_id(1);
+
+  if(j >= width || i >= height) return;
+
+  const float center = read_imagef(input, sampleri, (int2)(j, i)).x;
+
+  float R = 0.f;
+  float G = 0.f;
+  float B = 0.f;
+
+  int R_clipped = 0;
+  int G_clipped = 0;
+  int B_clipped = 0;
+
+  if(i == 0 || j == 0 || i == height - 1 || j == width - 1)
+  {
+    float sum[3] = { 0.f };
+    int count[3] = { 0 };
+    int used_clipped[3] = { 0 };
+    const int f = FCxtrans(ry + i, rx + j, xtrans);
+
+    // Walk the available 3x3 neighbourhood on borders because the full support
+    // would otherwise leave the current tile.
+    for(int y = max(i - 1, 0); y <= min(i + 1, height - 1); y++)
+      for(int x = max(j - 1, 0); x <= min(j + 1, width - 1); x++)
+      {
+        const int color = FCxtrans(ry + y, rx + x, xtrans);
+        const float value = read_imagef(input, sampleri, (int2)(x, y)).x;
+        sum[color] += value;
+        count[color]++;
+        used_clipped[color] |= (value > clips[color]);
+      }
+
+    R = (f == RED   || count[RED]   == 0) ? center : sum[RED]   / count[RED];
+    G = (f == GREEN || count[GREEN] == 0) ? center : sum[GREEN] / count[GREEN];
+    B = (f == BLUE  || count[BLUE]  == 0) ? center : sum[BLUE]  / count[BLUE];
+
+    R_clipped = (f == RED   || count[RED]   == 0) ? (center > clips[RED])   : used_clipped[RED];
+    G_clipped = (f == GREEN || count[GREEN] == 0) ? (center > clips[GREEN]) : used_clipped[GREEN];
+    B_clipped = (f == BLUE  || count[BLUE]  == 0) ? (center > clips[BLUE])  : used_clipped[BLUE];
+  }
+  else
+  {
+    const global int *ip = &lookup[i % 6][j % 6][0];
+    float sum[3] = { 0.f };
+    int used_clipped[3] = { 0 };
+    const int neighbours = *ip++;
+
+    // Loop over every neighbour used by the X-Trans bilinear support so the
+    // OpenCL path matches the explicit CPU lookup.
+    for(int k = 0; k < neighbours; k++, ip += 3)
+    {
+      const int offset = ip[0];
+      const int x = (short)(offset & 0xffffu);
+      const int y = (short)(offset >> 16);
+      const int color = ip[2];
+      const float value = read_imagef(input, samplerA, (int2)(j + x, i + y)).x;
+      sum[color] += value * ip[1];
+      used_clipped[color] |= (value > clips[color]);
+    }
+
+    for(int k = 0; k < 2; k++, ip += 2)
+    {
+      const int color = ip[0];
+      const int total = ip[1];
+      if(color == RED)
+      {
+        R = (total > 0) ? sum[RED] / total : center;
+        R_clipped = used_clipped[RED];
+      }
+      else if(color == GREEN)
+      {
+        G = (total > 0) ? sum[GREEN] / total : center;
+        G_clipped = used_clipped[GREEN];
+      }
+      else
+      {
+        B = (total > 0) ? sum[BLUE] / total : center;
+        B_clipped = used_clipped[BLUE];
+      }
+    }
+
+    const int f = *ip;
+    if(f == RED)
+    {
+      R = center;
+      R_clipped = (center > clips[RED]);
+    }
+    else if(f == GREEN)
+    {
+      G = center;
+      G_clipped = (center > clips[GREEN]);
+    }
+    else
+    {
+      B = center;
+      B_clipped = (center > clips[BLUE]);
+    }
+  }
+
+  float4 RGB = { R, G, B, native_sqrt(R * R + G * G + B * B) };
+  float4 clipped = { R_clipped, G_clipped, B_clipped, (R_clipped || G_clipped || B_clipped) };
+  const float4 WB4 = { wb[0], wb[1], wb[2], wb[3] };
+  write_imagef(interpolated, (int2)(j, i), RGB / WB4);
+  write_imagef(clipping_mask, (int2)(j, i), clipped);
+}
+
+
+kernel void
+remosaic_and_replace(read_only image2d_t input,
+                     read_only image2d_t interpolated,
+                     read_only image2d_t clipping_mask,
+                     write_only image2d_t output,
+                     constant float *wb,
+                     const int filters,
+                     const int width, const int height)
+{
+  // Take RGB ratios and norm, reconstruct RGB and remosaic the image
+  const int j = get_global_id(0); // = x
+  const int i = get_global_id(1); // = y
+
+  if(j >= width || i >= height) return;
+
+  const int c = FC(i, j, filters);
+  const float4 center = read_imagef(interpolated, sampleri, (int2)(j, i));
+  float *rgb = (float *)&center;
+  const float opacity = read_imagef(clipping_mask, sampleri, (int2)(j, i)).w;
+  const float4 pix_in = read_imagef(input, sampleri, (int2)(j, i));
+  const float4 pix_out = opacity * fmax(rgb[c] * wb[c], 0.f) + (1.f - opacity) * pix_in;
+  write_imagef(output, (int2)(j, i), pix_out);
+}
+
+kernel void
+remosaic_and_replace_xtrans(read_only image2d_t input,
+                            read_only image2d_t interpolated,
+                            read_only image2d_t clipping_mask,
+                            write_only image2d_t output,
+                            constant float *wb,
+                            const int width, const int height,
+                            const int rx, const int ry,
+                            global const unsigned char (*const xtrans)[6])
+{
+  const int j = get_global_id(0);
+  const int i = get_global_id(1);
+
+  if(j >= width || i >= height) return;
+
+  const int c = FCxtrans(ry + i, rx + j, xtrans);
+  const float4 center = read_imagef(interpolated, sampleri, (int2)(j, i));
+  float *rgb = (float *)&center;
+  const float opacity = read_imagef(clipping_mask, sampleri, (int2)(j, i)).w;
+  const float4 pix_in = read_imagef(input, sampleri, (int2)(j, i));
+  const float4 pix_out = opacity * fmax(rgb[c] * wb[c], 0.f) + (1.f - opacity) * pix_in;
+  write_imagef(output, (int2)(j, i), pix_out);
+}
+
+kernel void
+box_blur_5x5(read_only image2d_t in,
+             write_only image2d_t out,
+             const int width, const int height)
+{
+  const int x = get_global_id(0);
+  const int y = get_global_id(1);
+
+  if(x >= width || y >= height) return;
+
+  float4 acc = 0.f;
+
+  for(int ii = -2; ii < 3; ++ii)
+    for(int jj = -2; jj < 3; ++jj)
+    {
+      const int row = clamp(y + ii, 0, height - 1);
+      const int col = clamp(x + jj, 0, width - 1);
+      acc += read_imagef(in, samplerA, (int2)(col, row)) / 25.f;
+    }
+
+  write_imagef(out, (int2)(x, y), acc);
+}
+
+
+kernel void
+interpolate_bilinear(read_only image2d_t in, const int width_in, const int height_in,
+                     write_only image2d_t out, const int width_out, const int height_out, const int RGBa)
+{
+  const int x = get_global_id(0);
+  const int y = get_global_id(1);
+
+  if(x >= width_out || y >= height_out) return;
+
+  // Relative coordinates of the pixel in output space
+  const float x_out = (float)x /(float)width_out;
+  const float y_out = (float)y /(float)height_out;
+
+  // Corresponding absolute coordinates of the pixel in input space
+  const float x_in = x_out * (float)width_in;
+  const float y_in = y_out * (float)height_in;
+
+  // Nearest neighbours coordinates in input space
+  int x_prev = (int)floor(x_in);
+  int x_next = x_prev + 1;
+  int y_prev = (int)floor(y_in);
+  int y_next = y_prev + 1;
+
+  x_prev = (x_prev < width_in) ? x_prev : width_in - 1;
+  x_next = (x_next < width_in) ? x_next : width_in - 1;
+  y_prev = (y_prev < height_in) ? y_prev : height_in - 1;
+  y_next = (y_next < height_in) ? y_next : height_in - 1;
+
+  // Nearest pixels in input array (nodes in grid)
+  const float4 Q_NW = read_imagef(in, samplerA, (int2)(x_prev, y_prev));
+  const float4 Q_NE = read_imagef(in, samplerA, (int2)(x_next, y_prev));
+  const float4 Q_SE = read_imagef(in, samplerA, (int2)(x_next, y_next));
+  const float4 Q_SW = read_imagef(in, samplerA, (int2)(x_prev, y_next));
+
+  // Spatial differences between nodes
+  const float Dy_next = (float)y_next - y_in;
+  const float Dy_prev = 1.f - Dy_next; // because next - prev = 1
+  const float Dx_next = (float)x_next - x_in;
+  const float Dx_prev = 1.f - Dx_next; // because next - prev = 1
+
+  // Interpolate
+  const float4 pix_out = Dy_prev * (Q_SW * Dx_next + Q_SE * Dx_prev) +
+                         Dy_next * (Q_NW * Dx_next + Q_NE * Dx_prev);
+
+  // Full RGBa copy - 4 channels
+  write_imagef(out, (int2)(x, y), pix_out);
+}
+
+
+enum wavelets_scale_t
+{
+  ANY_SCALE   = 1 << 0, // any wavelets scale   : reconstruct += HF
+  FIRST_SCALE = 1 << 1, // first wavelets scale : reconstruct = 0
+  LAST_SCALE  = 1 << 2, // last wavelets scale  : reconstruct += residual
+};
+
+constant float anisotropic_kernel_isophote[9]
+  = { 0.25f, 0.5f, 0.25f, 0.5f, -3.f, 0.5f, 0.25f, 0.5f, 0.25f };
+
+
+kernel void
+guide_laplacians(read_only image2d_t detail, read_only image2d_t LF,
+                 read_only image2d_t mask,
+                 read_only image2d_t output_r, write_only image2d_t output_w,
+                 const int width, const int height, const int mult,
+                 const float noise_level, const int salt,
+                 const unsigned char scale, const float radius_sq)
+{
+  const int x = get_global_id(0);
+  const int y = get_global_id(1);
+
+  if(x >= width || y >= height) return;
+
+  const float alpha = read_imagef(mask, samplerA, (int2)(x, y)).w;
+  const float alpha_comp = 1.f - alpha;
+  const float4 low_frequency = read_imagef(LF, samplerA, (int2)(x, y));
+  float4 high_frequency = read_imagef(detail, samplerA, (int2)(x, y)) - low_frequency;
+
+  float4 out;
+
+  if(alpha > 0.f) // reconstruct
+  {
+    // Recover the raw moments of the 3x3 support directly instead of materializing
+    // the full neighbourhood and revisiting it for variance/covariance. This keeps
+    // the same guide selection logic as the CPU path while exposing simpler scalar
+    // dataflow to the OpenCL backend.
+    const int x0 = max(x - mult, 0);
+    const int x1 = x;
+    const int x2 = min(x + mult, width - 1);
+    const int y0 = max(y - mult, 0);
+    const int y1 = y;
+    const int y2 = min(y + mult, height - 1);
+    const int x_neighbours[3] = { x0, x1, x2 };
+    const int y_neighbours[3] = { y0, y1, y2 };
+    const float inv_patch = 1.f / 9.f;
+    const float eps = 1e-12f;
+
+    float sum_r = 0.f;
+    float sum_g = 0.f;
+    float sum_b = 0.f;
+    float sum_a = 0.f;
+    float sum_rr = 0.f;
+    float sum_gg = 0.f;
+    float sum_bb = 0.f;
+    float sum_rg = 0.f;
+    float sum_rb = 0.f;
+    float sum_gb = 0.f;
+    float sum_ar = 0.f;
+    float sum_ag = 0.f;
+    float sum_ab = 0.f;
+
+    for(int jj = 0; jj < 3; ++jj)
+    {
+      const int yy = y_neighbours[jj];
+      for(int ii = 0; ii < 3; ++ii)
+      {
+        const float4 sample = read_imagef(detail, samplerA, (int2)(x_neighbours[ii], yy))
+                            - read_imagef(LF, samplerA, (int2)(x_neighbours[ii], yy));
+        const float sample_r = sample.x;
+        const float sample_g = sample.y;
+        const float sample_b = sample.z;
+        const float sample_a = sample.w;
+
+        sum_r += sample_r;
+        sum_g += sample_g;
+        sum_b += sample_b;
+        sum_a += sample_a;
+        sum_rr += sample_r * sample_r;
+        sum_gg += sample_g * sample_g;
+        sum_bb += sample_b * sample_b;
+        sum_rg += sample_r * sample_g;
+        sum_rb += sample_r * sample_b;
+        sum_gb += sample_g * sample_b;
+        sum_ar += sample_a * sample_r;
+        sum_ag += sample_a * sample_g;
+        sum_ab += sample_a * sample_b;
+      }
+    }
+
+    const float mean_r = sum_r * inv_patch;
+    const float mean_g = sum_g * inv_patch;
+    const float mean_b = sum_b * inv_patch;
+    const float mean_a = sum_a * inv_patch;
+    const float var_r = fmax(sum_rr * inv_patch - mean_r * mean_r, 0.f);
+    const float var_g = fmax(sum_gg * inv_patch - mean_g * mean_g, 0.f);
+    const float var_b = fmax(sum_bb * inv_patch - mean_b * mean_b, 0.f);
+
+    float guide_mean = mean_r;
+    float guide_variance = var_r;
+    float guide_value = high_frequency.x;
+    float cov_r = var_r;
+    float cov_g = sum_rg * inv_patch - mean_r * mean_g;
+    float cov_b = sum_rb * inv_patch - mean_r * mean_b;
+    float cov_a = sum_ar * inv_patch - mean_a * mean_r;
+
+    if(var_g > guide_variance)
+    {
+      guide_mean = mean_g;
+      guide_variance = var_g;
+      guide_value = high_frequency.y;
+      cov_r = sum_rg * inv_patch - mean_r * mean_g;
+      cov_g = var_g;
+      cov_b = sum_gb * inv_patch - mean_g * mean_b;
+      cov_a = sum_ag * inv_patch - mean_a * mean_g;
+    }
+    if(var_b > guide_variance)
+    {
+      guide_mean = mean_b;
+      guide_variance = var_b;
+      guide_value = high_frequency.z;
+      cov_r = sum_rb * inv_patch - mean_r * mean_b;
+      cov_g = sum_gb * inv_patch - mean_g * mean_b;
+      cov_b = var_b;
+      cov_a = sum_ab * inv_patch - mean_a * mean_b;
+    }
+
+    if(guide_variance > eps)
+    {
+      const float scale_multiplier = 1.f / radius_sq;
+      const float4 alpha_ch = read_imagef(mask, samplerA, (int2)(x, y));
+      const float inv_guide_variance = 1.f / guide_variance;
+      const float a_r = fmax(cov_r * inv_guide_variance, 0.f);
+      const float a_g = fmax(cov_g * inv_guide_variance, 0.f);
+      const float a_b = fmax(cov_b * inv_guide_variance, 0.f);
+      const float a_a = fmax(cov_a * inv_guide_variance, 0.f);
+      const float b_r = mean_r - a_r * guide_mean;
+      const float b_g = mean_g - a_g * guide_mean;
+      const float b_b = mean_b - a_b * guide_mean;
+      const float b_a = mean_a - a_a * guide_mean;
+
+      const float blend_r = alpha_ch.x * scale_multiplier;
+      const float blend_g = alpha_ch.y * scale_multiplier;
+      const float blend_b = alpha_ch.z * scale_multiplier;
+      const float blend_a = alpha_ch.w * scale_multiplier;
+      high_frequency.x = blend_r * (a_r * guide_value + b_r) + (1.f - blend_r) * high_frequency.x;
+      high_frequency.y = blend_g * (a_g * guide_value + b_g) + (1.f - blend_g) * high_frequency.y;
+      high_frequency.z = blend_b * (a_b * guide_value + b_b) + (1.f - blend_b) * high_frequency.z;
+      high_frequency.w = blend_a * (a_a * guide_value + b_a) + (1.f - blend_a) * high_frequency.w;
+    }
+  }
+
+  if((scale & FIRST_SCALE))
+  {
+    // out is not inited yet
+    out = high_frequency;
+  }
+  else
+  {
+    // just accumulate HF
+    out = read_imagef(output_r, samplerA, (int2)(x, y)) + high_frequency;
+  }
+
+  if((scale & LAST_SCALE))
+  {
+    // add the residual and clamp
+    out = fmax(out + low_frequency, (float4)0.f);
+  }
+
+  // Last step of RGB reconstruct : add noise
+  if((scale & LAST_SCALE) && salt && alpha > 0.f)
+  {
+    // Init random number generator
+    unsigned int state[4] = { splitmix32(x + 1), splitmix32((x + 1) * (y + 3)), splitmix32(1337), splitmix32(666) };
+    xoshiro128plus(state);
+    xoshiro128plus(state);
+    xoshiro128plus(state);
+    xoshiro128plus(state);
+
+    // Model noise on the max RGB
+    const float4 sigma = out * noise_level;
+    float4 noise = dt_noise_generator_simd(DT_NOISE_POISSONIAN, out, sigma, state);
+
+    // Ensure the noise only brightens the image, since it's clipped
+    noise = out + fabs(noise - out);
+    out = fmax(alpha * noise + alpha_comp * out, 0.f);
+  }
+
+  if((scale & LAST_SCALE))
+  {
+    // Break the RGB channels into ratios/norm for the next step of reconstruction
+    const float4 out_2 = out * out;
+    const float norm = fmax(sqrt(out_2.x + out_2.y + out_2.z), 1e-6f);
+    out /= norm;
+    out.w = norm;
+  }
+
+  write_imagef(output_w, (int2)(x, y), out);
+}
+
+kernel void
+diffuse_color(read_only image2d_t detail, read_only image2d_t LF,
+              read_only image2d_t mask,
+              read_only image2d_t output_r, write_only image2d_t output_w,
+              const int width, const int height,
+              const int mult, const unsigned char scale, const float first_order_factor)
+{
+  const int x = get_global_id(0);
+  const int y = get_global_id(1);
+
+  if(x >= width || y >= height) return;
+
+  const float4 alpha = read_imagef(mask, samplerA, (int2)(x, y));
+  const float4 low_frequency = read_imagef(LF, samplerA, (int2)(x, y));
+  float4 high_frequency = read_imagef(detail, samplerA, (int2)(x, y)) - low_frequency;
+
+  // We use 4 floats SIMD instructions but we don't want to diffuse the norm, make sure to store and restore it later.
+  // This is not much of an issue when processing image at full-res, but more harmful since
+  // we reconstruct highlights on a downscaled variant
+  const float norm_backup = high_frequency.w;
+
+  float4 out;
+
+  if(alpha.w > 0.f) // reconstruct
+  {
+    // Diffusion only updates the RGB ratios. Keep the norm channel outside the
+    // 3x3 stencil so the GPU does not carry a useless fourth lane through the
+    // anisotropic convolution.
+    const int x0 = max(x - mult, 0);
+    const int x1 = x;
+    const int x2 = min(x + mult, width - 1);
+    const int y0 = max(y - mult, 0);
+    const int y1 = y;
+    const int y2 = min(y + mult, height - 1);
+    const int x_neighbours[3] = { x0, x1, x2 };
+    const int y_neighbours[3] = { y0, y1, y2 };
+
+    float laplacian_r = 0.f;
+    float laplacian_g = 0.f;
+    float laplacian_b = 0.f;
+    int kernel_index = 0;
+
+    for(int jj = 0; jj < 3; ++jj)
+    {
+      const int yy = y_neighbours[jj];
+      for(int ii = 0; ii < 3; ++ii, ++kernel_index)
+      {
+        const float4 sample = read_imagef(detail, samplerA, (int2)(x_neighbours[ii], yy))
+                            - read_imagef(LF, samplerA, (int2)(x_neighbours[ii], yy));
+        const float weight = anisotropic_kernel_isophote[kernel_index];
+        laplacian_r += sample.x * weight;
+        laplacian_g += sample.y * weight;
+        laplacian_b += sample.z * weight;
+      }
+    }
+
+    const float multiplier = 1.f / B_SPLINE_TO_LAPLACIAN;
+    high_frequency.x += alpha.x * multiplier * (laplacian_r - first_order_factor * high_frequency.x);
+    high_frequency.y += alpha.y * multiplier * (laplacian_g - first_order_factor * high_frequency.y);
+    high_frequency.z += alpha.z * multiplier * (laplacian_b - first_order_factor * high_frequency.z);
+    high_frequency.w = norm_backup;
+  }
+
+  if((scale & FIRST_SCALE))
+  {
+    // out is not inited yet
+    out = high_frequency;
+  }
+  else
+  {
+    // just accumulate HF
+    out = read_imagef(output_r, samplerA, (int2)(x, y)) + high_frequency;
+  }
+
+  if((scale & LAST_SCALE))
+  {
+    // add the residual and clamp
+    out = fmax(out + low_frequency, (float4)0.f);
+
+    // renormalize ratios
+    if(alpha.w > 0.f)
+    {
+      const float4 out_sq = sqf(out);
+      const float norm = sqrt(out_sq.x + out_sq.y + out_sq.z);
+      if(norm > 1e-4f) out.xyz /= norm;
+    }
+
+    // Last scale : reconstruct RGB from ratios and norm - norm stays in the 4th channel
+    // we need it to evaluate the gradient
+    out.xyz *= out.w;
+  }
+
+  write_imagef(output_w, (int2)(x, y), out);
+}
+
 float
-lookup_unbounded_twosided(read_only image2d_t lut, const float x, global const float *a)
+lookup_unbounded_twosided(read_only image2d_t lut, const float x, constant float *a)
 {
   // in case the tone curve is marked as linear, return the fast
   // path to linear unbounded (does not clip x at 1)
@@ -446,7 +1350,7 @@ lookup_unbounded_twosided(read_only image2d_t lut, const float x, global const f
     {
       // two-sided extrapolation (with inverted x-axis for left side)
       const float xx = (x >= ar) ? x : 1.0f - x;
-      global const float *aa = (x >= ar) ? a : a + 3;
+      constant float *aa = (x >= ar) ? a : a + 3;
       return aa[1] * native_powr(xx*aa[0], aa[2]);
     }
   }
@@ -454,7 +1358,7 @@ lookup_unbounded_twosided(read_only image2d_t lut, const float x, global const f
 }
 
 float
-lerp_lookup_unbounded0(read_only image2d_t lut, const float x, global const float *a)
+lerp_lookup_unbounded0(read_only image2d_t lut, const float x, constant const float *a)
 {
   // in case the tone curve is marked as linear, return the fast
   // path to linear unbounded (does not clip x at 1)
@@ -465,24 +1369,31 @@ lerp_lookup_unbounded0(read_only image2d_t lut, const float x, global const floa
       const float ft = clamp(x * (float)0xffff, 0.0f, (float)0xffff);
       const int t = ft < 0xfffe ? ft : 0xfffe;
       const float f = ft - t;
-      const int2 p1 = (int2)((t & 0xff), (t >> 8));
-      const int2 p2 = (int2)(((t + 1) & 0xff), ((t + 1) >> 8));
+      const int tx = t & 0xff;
+      const int ty = t >> 8;
+
+      // Use hardware linear interpolation in the common case where t and t+1 are on the same row.
+      // At row seam (tx == 255), fallback to explicit 2-tap interpolation to preserve exact row-major indexing.
+      if(tx < 255)
+        return read_imagef(lut, samplerf, (float2)(tx + f + 0.5f, ty + 0.5f)).x;
+
+      const int2 p1 = (int2)(tx, ty);
+      const int2 p2 = (int2)(0, ty + 1);
       const float l1 = read_imagef(lut, sampleri, p1).x;
       const float l2 = read_imagef(lut, sampleri, p2).x;
-      return l1 * (1.0f - f) + l2 * f;
+      return fma(f, l2 - l1, l1);
     }
     else return a[1] * native_powr(x*a[0], a[2]);
   }
   else return x;
 }
 
-
 /* kernel for the plugin colorin: unbound processing */
 kernel void
 colorin_unbound (read_only image2d_t in, write_only image2d_t out, const int width, const int height,
-                 global float *cmat, global float *lmat,
+                 constant float4 *cmat, constant float4 *lmat,
                  read_only image2d_t lutr, read_only image2d_t lutg, read_only image2d_t lutb,
-                 const int blue_mapping, global const float (*const a)[3])
+                 const int blue_mapping, constant const float (*const a)[3])
 {
   const int x = get_global_id(0);
   const int y = get_global_id(1);
@@ -491,7 +1402,7 @@ colorin_unbound (read_only image2d_t in, write_only image2d_t out, const int wid
 
   float4 pixel = read_imagef(in, sampleri, (int2)(x, y));
 
-  float cam[3], XYZ[3];
+  float cam[3];
   cam[0] = lerp_lookup_unbounded0(lutr, pixel.x, a[0]);
   cam[1] = lerp_lookup_unbounded0(lutg, pixel.y, a[1]);
   cam[2] = lerp_lookup_unbounded0(lutb, pixel.z, a[2]);
@@ -501,7 +1412,7 @@ colorin_unbound (read_only image2d_t in, write_only image2d_t out, const int wid
     const float YY = cam[0] + cam[1] + cam[2];
     if(YY > 0.0f)
     {
-      // manual gamut mapping. these values cause trouble when converting back from Lab to sRGB:
+      // manual gamut mapping for problematic deep blues:
       const float zz = cam[2] / YY;
       // lower amount and higher bound_z make the effect smaller.
       // the effect is weakened the darker input values are, saturating at bound_Y
@@ -516,23 +1427,17 @@ colorin_unbound (read_only image2d_t in, write_only image2d_t out, const int wid
     }
   }
 
-  // now convert camera to XYZ using the color matrix
-  for(int j=0;j<3;j++)
-  {
-    XYZ[j] = 0.0f;
-    for(int i=0;i<3;i++) XYZ[j] += cmat[3*j+i] * cam[i];
-  }
-  float4 xyz = (float4)(XYZ[0], XYZ[1], XYZ[2], 0.0f);
-  pixel.xyz = XYZ_to_Lab(xyz).xyz;
+  // now convert camera to work RGB using the color matrix
+  pixel.xyz = matrix_dot_float4(cmat, (float3)(cam[0], cam[1], cam[2]));
   write_imagef (out, (int2)(x, y), pixel);
 }
 
 /* kernel for the plugin colorin: with clipping */
 kernel void
 colorin_clipping (read_only image2d_t in, write_only image2d_t out, const int width, const int height,
-                  global float *cmat, global float *lmat,
+                  constant float4 *cmat, constant float4 *lmat,
                   read_only image2d_t lutr, read_only image2d_t lutg, read_only image2d_t lutb,
-                  const int blue_mapping, global const float (*const a)[3])
+                  const int blue_mapping, constant const float (*const a)[3])
 {
   const int x = get_global_id(0);
   const int y = get_global_id(1);
@@ -541,7 +1446,7 @@ colorin_clipping (read_only image2d_t in, write_only image2d_t out, const int wi
 
   float4 pixel = read_imagef(in, sampleri, (int2)(x, y));
 
-  float cam[3], RGB[3], XYZ[3];
+  float cam[3];
   cam[0] = lerp_lookup_unbounded0(lutr, pixel.x, a[0]);
   cam[1] = lerp_lookup_unbounded0(lutg, pixel.y, a[1]);
   cam[2] = lerp_lookup_unbounded0(lutb, pixel.z, a[2]);
@@ -551,7 +1456,7 @@ colorin_clipping (read_only image2d_t in, write_only image2d_t out, const int wi
     const float YY = cam[0] + cam[1] + cam[2];
     if(YY > 0.0f)
     {
-      // manual gamut mapping. these values cause trouble when converting back from Lab to sRGB:
+      // manual gamut mapping for problematic deep blues:
       const float zz = cam[2] / YY;
       // lower amount and higher bound_z make the effect smaller.
       // the effect is weakened the darker input values are, saturating at bound_Y
@@ -567,112 +1472,17 @@ colorin_clipping (read_only image2d_t in, write_only image2d_t out, const int wi
   }
 
   // convert camera to RGB using the first color matrix
-  for(int j=0;j<3;j++)
-  {
-    RGB[j] = 0.0f;
-    for(int i=0;i<3;i++) RGB[j] += cmat[3*j+i] * cam[i];
-  }
+  float3 RGB = matrix_dot_float4(cmat, (float3)(cam[0], cam[1], cam[2]));
 
   // clamp at this stage
-  for(int i=0; i<3; i++) RGB[i] = clamp(RGB[i], 0.0f, 1.0f);
+  RGB = clamp(RGB, 0.0f, 1.0f);
 
-  // convert clipped RGB to XYZ
-  for(int j=0;j<3;j++)
-  {
-    XYZ[j] = 0.0f;
-    for(int i=0;i<3;i++) XYZ[j] += lmat[3*j+i] * RGB[i];
-  }
+  // convert clipped RGB to work RGB
+  const float3 workRGB = matrix_dot_float4(lmat, RGB);
 
-  float4 xyz = (float4)(XYZ[0], XYZ[1], XYZ[2], 0.0f);
-  pixel.xyz = XYZ_to_Lab(xyz).xyz;
+  pixel.xyz = workRGB;
   write_imagef (out, (int2)(x, y), pixel);
 }
-
-/* kernel for the tonecurve plugin. */
-kernel void
-tonecurve (read_only image2d_t in, write_only image2d_t out, const int width, const int height,
-           read_only image2d_t table_L, read_only image2d_t table_a, read_only image2d_t table_b,
-           const int autoscale_ab, const int unbound_ab, global float *coeffs_L, global float *coeffs_ab,
-           const float low_approximation, const int preserve_colors,
-           global const dt_colorspaces_iccprofile_info_cl_t *profile_info, read_only image2d_t lut)
-{
-  const int x = get_global_id(0);
-  const int y = get_global_id(1);
-
-  if(x >= width || y >= height) return;
-
-  float4 pixel = read_imagef(in, sampleri, (int2)(x, y));
-  const float L_in = pixel.x/100.0f;
-  // use lut or extrapolation:
-  const float L = lookup_unbounded(table_L, L_in, coeffs_L);
-
-  if (autoscale_ab == 0)
-  {
-    const float a_in = (pixel.y + 128.0f) / 256.0f;
-    const float b_in = (pixel.z + 128.0f) / 256.0f;
-
-    if (unbound_ab == 0)
-    {
-      pixel.y = lookup(table_a, a_in);
-      pixel.z = lookup(table_b, b_in);
-    }
-    else
-    {
-      // use lut or two-sided extrapolation
-      pixel.y = lookup_unbounded_twosided(table_a, a_in, coeffs_ab);
-      pixel.z = lookup_unbounded_twosided(table_b, b_in, coeffs_ab + 6);
-    }
-    pixel.x = L;
-  }
-  else if(autoscale_ab == 1)
-  {
-    if(L_in > 0.01f)
-    {
-      pixel.y *= L/pixel.x;
-      pixel.z *= L/pixel.x;
-    }
-    else
-    {
-      pixel.y *= low_approximation;
-      pixel.z *= low_approximation;
-    }
-    pixel.x = L;
-  }
-  else if(autoscale_ab == 2)
-  {
-    float4 xyz = Lab_to_XYZ(pixel);
-    xyz.x = lookup_unbounded(table_L, xyz.x, coeffs_L);
-    xyz.y = lookup_unbounded(table_L, xyz.y, coeffs_L);
-    xyz.z = lookup_unbounded(table_L, xyz.z, coeffs_L);
-    pixel.xyz = XYZ_to_Lab(xyz).xyz;
-  }
-  else if(autoscale_ab == 3)
-  {
-    float4 rgb = Lab_to_prophotorgb(pixel);
-
-    if (preserve_colors == DT_RGB_NORM_NONE)
-    {
-      rgb.x = lookup_unbounded(table_L, rgb.x, coeffs_L);
-      rgb.y = lookup_unbounded(table_L, rgb.y, coeffs_L);
-      rgb.z = lookup_unbounded(table_L, rgb.z, coeffs_L);
-    }
-    else
-    {
-      float ratio = 1.f;
-      float lum = dt_rgb_norm(rgb, preserve_colors, 1, profile_info, lut);
-      if(lum > 0.f)
-      {
-        const float curve_lum = lookup_unbounded(table_L, lum, coeffs_L);
-        ratio = curve_lum / lum;
-      }
-      rgb.xyz *= ratio;
-    }
-    pixel.xyz = prophotorgb_to_Lab(rgb).xyz;
-  }
-
-  write_imagef (out, (int2)(x, y), pixel);
-}
-
 
 /* kernel for the colorcorrection plugin. */
 __kernel void
@@ -759,6 +1569,7 @@ interpolation_func_lanczos(float width, float t)
 float
 sinf_fast(float t)
 {
+  /***** if you change this function, you must also change the copy in src/common/math.h *****/
   const float a = 4.0f/(M_PI_F*M_PI_F);
   const float p = 0.225f;
 
@@ -1015,7 +1826,7 @@ clip_rotate_lanczos3(read_only image2d_t in, write_only image2d_t out, const int
 kernel void
 lens_distort_bilinear (read_only image2d_t in, write_only image2d_t out, const int width, const int height,
                const int iwidth, const int iheight, const int roi_in_x, const int roi_in_y, global float *pi,
-               const int do_nan_checks)
+               const int do_nan_checks, const int monochrome)
 {
   const int x = get_global_id(0);
   const int y = get_global_id(1);
@@ -1044,18 +1855,31 @@ lens_distort_bilinear (read_only image2d_t in, write_only image2d_t out, const i
 
   rx = ppi[0] - roi_in_x;
   ry = ppi[1] - roi_in_y;
-  pixel.x = (rx >= 0 && ry >= 0 && rx <= iwidth - 1 && ry <= iheight - 1) ? read_imagef(in, samplerf, (float2)(rx, ry)).x : NAN;
+  rx = (rx >= 0) ? rx : 0;
+  ry = (ry >= 0) ? ry : 0;
+  rx = (rx <= iwidth - 1) ? rx : iwidth - 1;
+  ry = (ry <= iheight - 1) ? ry : iheight - 1;
+  pixel.x = read_imagef(in, samplerf, (float2)(rx, ry)).x;
 
   rx = ppi[2] - roi_in_x;
   ry = ppi[3] - roi_in_y;
-  pixel.yw = (rx >= 0 && ry >= 0 && rx <= iwidth - 1 && ry <= iheight - 1) ? read_imagef(in, samplerf, (float2)(rx, ry)).yw : (float2)NAN;
+  rx = (rx >= 0) ? rx : 0;
+  ry = (ry >= 0) ? ry : 0;
+  rx = (rx <= iwidth - 1) ? rx : iwidth - 1;
+  ry = (ry <= iheight - 1) ? ry : iheight - 1;
+  pixel.yw = read_imagef(in, samplerf, (float2)(rx, ry)).yw;
 
   rx = ppi[4] - roi_in_x;
   ry = ppi[5] - roi_in_y;
-  pixel.z = (rx >= 0 && ry >= 0 && rx <= iwidth - 1 && ry <= iheight - 1) ? read_imagef(in, samplerf, (float2)(rx, ry)).z : NAN;
+  rx = (rx >= 0) ? rx : 0;
+  ry = (ry >= 0) ? ry : 0;
+  rx = (rx <= iwidth - 1) ? rx : iwidth - 1;
+  ry = (ry <= iheight - 1) ? ry : iheight - 1;
+  pixel.z = read_imagef(in, samplerf, (float2)(rx, ry)).z;
 
   pixel = all(isfinite(pixel.xyz)) ? pixel : (float4)0.0f;
 
+  if(monochrome) pixel.x = pixel.z = pixel.y;
   write_imagef (out, (int2)(x, y), pixel);
 }
 
@@ -1063,7 +1887,7 @@ lens_distort_bilinear (read_only image2d_t in, write_only image2d_t out, const i
 kernel void
 lens_distort_bicubic (read_only image2d_t in, write_only image2d_t out, const int width, const int height,
                       const int iwidth, const int iheight, const int roi_in_x, const int roi_in_y, global float *pi,
-                      const int do_nan_checks)
+                      const int do_nan_checks, const int monochrome)
 {
   const int x = get_global_id(0);
   const int y = get_global_id(1);
@@ -1098,6 +1922,10 @@ lens_distort_bicubic (read_only image2d_t in, write_only image2d_t out, const in
 
   rx = ppi[0] - (float)roi_in_x;
   ry = ppi[1] - (float)roi_in_y;
+  rx = (rx >= 0) ? rx : 0;
+  ry = (ry >= 0) ? ry : 0;
+  rx = (rx <= iwidth - 1) ? rx : iwidth - 1;
+  ry = (ry <= iheight - 1) ? ry : iheight - 1;
 
   tx = rx;
   ty = ry;
@@ -1107,12 +1935,16 @@ lens_distort_bicubic (read_only image2d_t in, write_only image2d_t out, const in
   for(int jj = 1 - kwidth; jj <= kwidth; jj++)
     for(int ii= 1 - kwidth; ii <= kwidth; ii++)
   {
-    const int i = tx + ii;
-    const int j = ty + jj;
+    int i = tx + ii;
+    int j = ty + jj;
+    i = (i >= 0) ? i : 0;
+    j = (j >= 0) ? j : 0;
+    i = (i <= iwidth - 1) ? i : iwidth - 1;
+    j = (j <= iheight - 1) ? j : iheight - 1;
 
     float wx = interpolation_func_bicubic((float)i - rx);
     float wy = interpolation_func_bicubic((float)j - ry);
-    float w = (i < 0 || j < 0 || i >= iwidth || j >= iheight) ? 0.0f : wx * wy;
+    float w = wx * wy;
 
     sum += read_imagef(in, samplerc, (int2)(i, j)).x * w;
     weight += w;
@@ -1122,6 +1954,10 @@ lens_distort_bicubic (read_only image2d_t in, write_only image2d_t out, const in
 
   rx = ppi[2] - (float)roi_in_x;
   ry = ppi[3] - (float)roi_in_y;
+  rx = (rx >= 0) ? rx : 0;
+  ry = (ry >= 0) ? ry : 0;
+  rx = (rx <= iwidth - 1) ? rx : iwidth - 1;
+  ry = (ry <= iheight - 1) ? ry : iheight - 1;
 
   tx = rx;
   ty = ry;
@@ -1131,12 +1967,16 @@ lens_distort_bicubic (read_only image2d_t in, write_only image2d_t out, const in
   for(int jj = 1 - kwidth; jj <= kwidth; jj++)
     for(int ii= 1 - kwidth; ii <= kwidth; ii++)
   {
-    const int i = tx + ii;
-    const int j = ty + jj;
+    int i = tx + ii;
+    int j = ty + jj;
+    i = (i >= 0) ? i : 0;
+    j = (j >= 0) ? j : 0;
+    i = (i <= iwidth - 1) ? i : iwidth - 1;
+    j = (j <= iheight - 1) ? j : iheight - 1;
 
     float wx = interpolation_func_bicubic((float)i - rx);
     float wy = interpolation_func_bicubic((float)j - ry);
-    float w = (i < 0 || j < 0 || i >= iwidth || j >= iheight) ? 0.0f : wx * wy;
+    float w = wx * wy;
 
     sum2 += read_imagef(in, samplerc, (int2)(i, j)).yw * w;
     weight += w;
@@ -1146,6 +1986,10 @@ lens_distort_bicubic (read_only image2d_t in, write_only image2d_t out, const in
 
   rx = ppi[4] - (float)roi_in_x;
   ry = ppi[5] - (float)roi_in_y;
+  rx = (rx >= 0) ? rx : 0;
+  ry = (ry >= 0) ? ry : 0;
+  rx = (rx <= iwidth - 1) ? rx : iwidth - 1;
+  ry = (ry <= iheight - 1) ? ry : iheight - 1;
 
   tx = rx;
   ty = ry;
@@ -1155,12 +1999,16 @@ lens_distort_bicubic (read_only image2d_t in, write_only image2d_t out, const in
   for(int jj = 1 - kwidth; jj <= kwidth; jj++)
     for(int ii= 1 - kwidth; ii <= kwidth; ii++)
   {
-    const int i = tx + ii;
-    const int j = ty + jj;
+    int i = tx + ii;
+    int j = ty + jj;
+    i = (i >= 0) ? i : 0;
+    j = (j >= 0) ? j : 0;
+    i = (i <= iwidth - 1) ? i : iwidth - 1;
+    j = (j <= iheight - 1) ? j : iheight - 1;
 
     float wx = interpolation_func_bicubic((float)i - rx);
     float wy = interpolation_func_bicubic((float)j - ry);
-    float w = (i < 0 || j < 0 || i >= iwidth || j >= iheight) ? 0.0f : wx * wy;
+    float w = wx * wy;
 
     sum += read_imagef(in, samplerc, (int2)(i, j)).z * w;
     weight += w;
@@ -1168,6 +2016,7 @@ lens_distort_bicubic (read_only image2d_t in, write_only image2d_t out, const in
   pixel.z = sum/weight;
 
   pixel = all(isfinite(pixel.xyz)) ? pixel : (float4)0.0f;
+  if(monochrome) pixel.x = pixel.z = pixel.y;
 
   write_imagef (out, (int2)(x, y), pixel);
 }
@@ -1177,7 +2026,7 @@ lens_distort_bicubic (read_only image2d_t in, write_only image2d_t out, const in
 kernel void
 lens_distort_lanczos2 (read_only image2d_t in, write_only image2d_t out, const int width, const int height,
                       const int iwidth, const int iheight, const int roi_in_x, const int roi_in_y, global float *pi,
-                      const int do_nan_checks)
+                      const int do_nan_checks, const int monochrome)
 {
   const int x = get_global_id(0);
   const int y = get_global_id(1);
@@ -1212,6 +2061,10 @@ lens_distort_lanczos2 (read_only image2d_t in, write_only image2d_t out, const i
 
   rx = ppi[0] - (float)roi_in_x;
   ry = ppi[1] - (float)roi_in_y;
+  rx = (rx >= 0) ? rx : 0;
+  ry = (ry >= 0) ? ry : 0;
+  rx = (rx <= iwidth - 1) ? rx : iwidth - 1;
+  ry = (ry <= iheight - 1) ? ry : iheight - 1;
 
   tx = rx;
   ty = ry;
@@ -1221,12 +2074,16 @@ lens_distort_lanczos2 (read_only image2d_t in, write_only image2d_t out, const i
   for(int jj = 1 - kwidth; jj <= kwidth; jj++)
     for(int ii= 1 - kwidth; ii <= kwidth; ii++)
   {
-    const int i = tx + ii;
-    const int j = ty + jj;
+    int i = tx + ii;
+    int j = ty + jj;
+    i = (i >= 0) ? i : 0;
+    j = (j >= 0) ? j : 0;
+    i = (i <= iwidth - 1) ? i : iwidth - 1;
+    j = (j <= iheight - 1) ? j : iheight - 1;
 
     float wx = interpolation_func_lanczos(2, (float)i - rx);
     float wy = interpolation_func_lanczos(2, (float)j - ry);
-    float w = (i < 0 || j < 0 || i >= iwidth || j >= iheight) ? 0.0f : wx * wy;
+    float w = wx * wy;
 
     sum += read_imagef(in, samplerc, (int2)(i, j)).x * w;
     weight += w;
@@ -1236,6 +2093,10 @@ lens_distort_lanczos2 (read_only image2d_t in, write_only image2d_t out, const i
 
   rx = ppi[2] - (float)roi_in_x;
   ry = ppi[3] - (float)roi_in_y;
+  rx = (rx >= 0) ? rx : 0;
+  ry = (ry >= 0) ? ry : 0;
+  rx = (rx <= iwidth - 1) ? rx : iwidth - 1;
+  ry = (ry <= iheight - 1) ? ry : iheight - 1;
 
   tx = rx;
   ty = ry;
@@ -1245,12 +2106,16 @@ lens_distort_lanczos2 (read_only image2d_t in, write_only image2d_t out, const i
   for(int jj = 1 - kwidth; jj <= kwidth; jj++)
     for(int ii= 1 - kwidth; ii <= kwidth; ii++)
   {
-    const int i = tx + ii;
-    const int j = ty + jj;
+    int i = tx + ii;
+    int j = ty + jj;
+    i = (i >= 0) ? i : 0;
+    j = (j >= 0) ? j : 0;
+    i = (i <= iwidth - 1) ? i : iwidth - 1;
+    j = (j <= iheight - 1) ? j : iheight - 1;
 
     float wx = interpolation_func_lanczos(2, (float)i - rx);
     float wy = interpolation_func_lanczos(2, (float)j - ry);
-    float w = (i < 0 || j < 0 || i >= iwidth || j >= iheight) ? 0.0f : wx * wy;
+    float w = wx * wy;
 
     sum2 += read_imagef(in, samplerc, (int2)(i, j)).yw * w;
     weight += w;
@@ -1260,6 +2125,10 @@ lens_distort_lanczos2 (read_only image2d_t in, write_only image2d_t out, const i
 
   rx = ppi[4] - (float)roi_in_x;
   ry = ppi[5] - (float)roi_in_y;
+  rx = (rx >= 0) ? rx : 0;
+  ry = (ry >= 0) ? ry : 0;
+  rx = (rx <= iwidth - 1) ? rx : iwidth - 1;
+  ry = (ry <= iheight - 1) ? ry : iheight - 1;
 
   tx = rx;
   ty = ry;
@@ -1269,12 +2138,16 @@ lens_distort_lanczos2 (read_only image2d_t in, write_only image2d_t out, const i
   for(int jj = 1 - kwidth; jj <= kwidth; jj++)
     for(int ii= 1 - kwidth; ii <= kwidth; ii++)
   {
-    const int i = tx + ii;
-    const int j = ty + jj;
+    int i = tx + ii;
+    int j = ty + jj;
+    i = (i >= 0) ? i : 0;
+    j = (j >= 0) ? j : 0;
+    i = (i <= iwidth - 1) ? i : iwidth - 1;
+    j = (j <= iheight - 1) ? j : iheight - 1;
 
     float wx = interpolation_func_lanczos(2, (float)i - rx);
     float wy = interpolation_func_lanczos(2, (float)j - ry);
-    float w = (i < 0 || j < 0 || i >= iwidth || j >= iheight) ? 0.0f : wx * wy;
+    float w = wx * wy;
 
     sum += read_imagef(in, samplerc, (int2)(i, j)).z * w;
     weight += w;
@@ -1282,6 +2155,7 @@ lens_distort_lanczos2 (read_only image2d_t in, write_only image2d_t out, const i
   pixel.z = sum/weight;
 
   pixel = all(isfinite(pixel.xyz)) ? pixel : (float4)0.0f;
+  if(monochrome) pixel.x = pixel.z = pixel.y;
 
   write_imagef (out, (int2)(x, y), pixel);
 }
@@ -1291,7 +2165,7 @@ lens_distort_lanczos2 (read_only image2d_t in, write_only image2d_t out, const i
 kernel void
 lens_distort_lanczos3 (read_only image2d_t in, write_only image2d_t out, const int width, const int height,
                       const int iwidth, const int iheight, const int roi_in_x, const int roi_in_y, global float *pi,
-                      const int do_nan_checks)
+                      const int do_nan_checks, const int monochrome)
 {
   const int x = get_global_id(0);
   const int y = get_global_id(1);
@@ -1325,6 +2199,10 @@ lens_distort_lanczos3 (read_only image2d_t in, write_only image2d_t out, const i
 
   rx = ppi[0] - (float)roi_in_x;
   ry = ppi[1] - (float)roi_in_y;
+  rx = (rx >= 0) ? rx : 0;
+  ry = (ry >= 0) ? ry : 0;
+  rx = (rx <= iwidth - 1) ? rx : iwidth - 1;
+  ry = (ry <= iheight - 1) ? ry : iheight - 1;
 
   tx = rx;
   ty = ry;
@@ -1334,12 +2212,16 @@ lens_distort_lanczos3 (read_only image2d_t in, write_only image2d_t out, const i
   for(int jj = 1 - kwidth; jj <= kwidth; jj++)
     for(int ii= 1 - kwidth; ii <= kwidth; ii++)
   {
-    const int i = tx + ii;
-    const int j = ty + jj;
+    int i = tx + ii;
+    int j = ty + jj;
+    i = (i >= 0) ? i : 0;
+    j = (j >= 0) ? j : 0;
+    i = (i <= iwidth - 1) ? i : iwidth - 1;
+    j = (j <= iheight - 1) ? j : iheight - 1;
 
     float wx = interpolation_func_lanczos(3, (float)i - rx);
     float wy = interpolation_func_lanczos(3, (float)j - ry);
-    float w = (i < 0 || j < 0 || i >= iwidth || j >= iheight) ? 0.0f : wx * wy;
+    float w = wx * wy;
 
     sum += read_imagef(in, samplerc, (int2)(i, j)).x * w;
     weight += w;
@@ -1349,6 +2231,10 @@ lens_distort_lanczos3 (read_only image2d_t in, write_only image2d_t out, const i
 
   rx = ppi[2] - (float)roi_in_x;
   ry = ppi[3] - (float)roi_in_y;
+  rx = (rx >= 0) ? rx : 0;
+  ry = (ry >= 0) ? ry : 0;
+  rx = (rx <= iwidth - 1) ? rx : iwidth - 1;
+  ry = (ry <= iheight - 1) ? ry : iheight - 1;
 
   tx = rx;
   ty = ry;
@@ -1358,12 +2244,16 @@ lens_distort_lanczos3 (read_only image2d_t in, write_only image2d_t out, const i
   for(int jj = 1 - kwidth; jj <= kwidth; jj++)
     for(int ii= 1 - kwidth; ii <= kwidth; ii++)
   {
-    const int i = tx + ii;
-    const int j = ty + jj;
+    int i = tx + ii;
+    int j = ty + jj;
+    i = (i >= 0) ? i : 0;
+    j = (j >= 0) ? j : 0;
+    i = (i <= iwidth - 1) ? i : iwidth - 1;
+    j = (j <= iheight - 1) ? j : iheight - 1;
 
     float wx = interpolation_func_lanczos(3, (float)i - rx);
     float wy = interpolation_func_lanczos(3, (float)j - ry);
-    float w = (i < 0 || j < 0 || i >= iwidth || j >= iheight) ? 0.0f : wx * wy;
+    float w = wx * wy;
 
     sum2 += read_imagef(in, samplerc, (int2)(i, j)).yw * w;
     weight += w;
@@ -1373,6 +2263,10 @@ lens_distort_lanczos3 (read_only image2d_t in, write_only image2d_t out, const i
 
   rx = ppi[4] - (float)roi_in_x;
   ry = ppi[5] - (float)roi_in_y;
+  rx = (rx >= 0) ? rx : 0;
+  ry = (ry >= 0) ? ry : 0;
+  rx = (rx <= iwidth - 1) ? rx : iwidth - 1;
+  ry = (ry <= iheight - 1) ? ry : iheight - 1;
 
   tx = rx;
   ty = ry;
@@ -1382,12 +2276,16 @@ lens_distort_lanczos3 (read_only image2d_t in, write_only image2d_t out, const i
   for(int jj = 1 - kwidth; jj <= kwidth; jj++)
     for(int ii= 1 - kwidth; ii <= kwidth; ii++)
   {
-    const int i = tx + ii;
-    const int j = ty + jj;
+    int i = tx + ii;
+    int j = ty + jj;
+    i = (i >= 0) ? i : 0;
+    j = (j >= 0) ? j : 0;
+    i = (i <= iwidth - 1) ? i : iwidth - 1;
+    j = (j <= iheight - 1) ? j : iheight - 1;
 
     float wx = interpolation_func_lanczos(3, (float)i - rx);
     float wy = interpolation_func_lanczos(3, (float)j - ry);
-    float w = (i < 0 || j < 0 || i >= iwidth || j >= iheight) ? 0.0f : wx * wy;
+    float w = wx * wy;
 
     sum += read_imagef(in, samplerc, (int2)(i, j)).z * w;
     weight += w;
@@ -1395,6 +2293,7 @@ lens_distort_lanczos3 (read_only image2d_t in, write_only image2d_t out, const i
   pixel.z = sum/weight;
 
   pixel = all(isfinite(pixel.xyz)) ? pixel : (float4)0.0f;
+  if(monochrome) pixel.x = pixel.z = pixel.y;
 
   write_imagef (out, (int2)(x, y), pixel);
 }
@@ -1731,62 +2630,11 @@ envelope(const float L)
   }
 }
 
-/* kernel for monochrome */
-kernel void
-monochrome_filter(
-    read_only image2d_t in,
-    write_only image2d_t out,
-    const int width,
-    const int height,
-    const float a,
-    const float b,
-    const float size)
-{
-  const int x = get_global_id(0);
-  const int y = get_global_id(1);
-
-  if(x >= width || y >= height) return;
-
-  float4 pixel = read_imagef (in,   sampleri, (int2)(x, y));
-  // TODO: this could be a native_expf, or exp2f, need to evaluate comparisons with cpu though:
-  pixel.x = 100.0f*fast_expf(-clamp(((pixel.y - a)*(pixel.y - a) + (pixel.z - b)*(pixel.z - b))/(2.0f * size), 0.0f, 1.0f));
-  write_imagef (out, (int2)(x, y), pixel);
-}
-
-kernel void
-monochrome(
-    read_only image2d_t in,
-    read_only image2d_t base,
-    write_only image2d_t out,
-    const int width,
-    const int height,
-    const float a,
-    const float b,
-    const float size,
-    float highlights)
-{
-  const int x = get_global_id(0);
-  const int y = get_global_id(1);
-
-  if(x >= width || y >= height) return;
-
-  float4 pixel = read_imagef (in,   sampleri, (int2)(x, y));
-  float4 basep = read_imagef (base, sampleri, (int2)(x, y));
-  float filter  = fast_expf(-clamp(((pixel.y - a)*(pixel.y - a) + (pixel.z - b)*(pixel.z - b))/(2.0f * size), 0.0f, 1.0f));
-  float tt = envelope(pixel.x);
-  float t  = tt + (1.0f-tt)*(1.0f-highlights);
-  pixel.x = mix(pixel.x, pixel.x*basep.x/100.0f, t);
-  pixel.y = pixel.z = 0.0f;
-  write_imagef (out, (int2)(x, y), pixel);
-}
-
-
-
 /* kernel for the plugin colorout, fast matrix + shaper path only */
 kernel void
 colorout (read_only image2d_t in, write_only image2d_t out, const int width, const int height,
-          global float *mat, read_only image2d_t lutr, read_only image2d_t lutg, read_only image2d_t lutb,
-          global const float (*const a)[3])
+          constant float4 *mat, read_only image2d_t lutr, read_only image2d_t lutg, read_only image2d_t lutb,
+          constant const float (*const a)[3])
 {
   const int x = get_global_id(0);
   const int y = get_global_id(1);
@@ -1794,63 +2642,10 @@ colorout (read_only image2d_t in, write_only image2d_t out, const int width, con
   if(x >= width || y >= height) return;
 
   float4 pixel = read_imagef(in, sampleri, (int2)(x, y));
-  float XYZ[3], rgb[3];
-  float4 xyz = Lab_to_XYZ(pixel);
-  XYZ[0] = xyz.x;
-  XYZ[1] = xyz.y;
-  XYZ[2] = xyz.z;
-  for(int i=0;i<3;i++)
-  {
-    rgb[i] = 0.0f;
-    for(int j=0;j<3;j++) rgb[i] += mat[3*i+j]*XYZ[j];
-  }
-  pixel.x = lerp_lookup_unbounded0(lutr, rgb[0], a[0]);
-  pixel.y = lerp_lookup_unbounded0(lutg, rgb[1], a[1]);
-  pixel.z = lerp_lookup_unbounded0(lutb, rgb[2], a[2]);
-  write_imagef (out, (int2)(x, y), pixel);
-}
-
-
-/* kernel for the levels plugin */
-kernel void
-levels (read_only image2d_t in, write_only image2d_t out, const int width, const int height,
-        read_only image2d_t lut, const float in_low, const float in_high, const float in_inv_gamma)
-{
-  const int x = get_global_id(0);
-  const int y = get_global_id(1);
-
-  if(x >= width || y >= height) return;
-
-  float4 pixel = read_imagef(in, sampleri, (int2)(x, y));
-  const float L = pixel.x;
-  const float L_in = pixel.x/100.0f;
-
-  if(L_in <= in_low)
-  {
-    pixel.x = 0.0f;
-  }
-  else if(L_in >= in_high)
-  {
-    float percentage = (L_in - in_low) / (in_high - in_low);
-    pixel.x = 100.0f * pow(percentage, in_inv_gamma);
-  }
-  else
-  {
-    float percentage = (L_in - in_low) / (in_high - in_low);
-    pixel.x = lookup(lut, percentage);
-  }
-
-  if(L_in > 0.01f)
-  {
-    pixel.y *= pixel.x/L;
-    pixel.z *= pixel.x/L;
-  }
-  else
-  {
-    pixel.y *= pixel.x;
-    pixel.z *= pixel.x;
-  }
-
+  const float3 rgb = matrix_dot_float4(mat, pixel.xyz);
+  pixel.x = lerp_lookup_unbounded0(lutr, rgb.x, a[0]);
+  pixel.y = lerp_lookup_unbounded0(lutg, rgb.y, a[1]);
+  pixel.z = lerp_lookup_unbounded0(lutb, rgb.z, a[2]);
   write_imagef (out, (int2)(x, y), pixel);
 }
 
@@ -1953,30 +2748,6 @@ colorzones (read_only image2d_t in, write_only image2d_t out, const int width, c
 }
 
 
-/* kernel for the zonesystem plugin */
-kernel void
-zonesystem (read_only image2d_t in, write_only image2d_t out, const int width, const int height, const int size,
-            global float *zonemap_offset, global float *zonemap_scale)
-{
-  const int x = get_global_id(0);
-  const int y = get_global_id(1);
-
-  if(x >= width || y >= height) return;
-
-  float4 pixel = read_imagef(in, sampleri, (int2)(x, y));
-
-  const float rzscale = (float)(size-1)/100.0f;
-  const int rz = clamp((int)(pixel.x*rzscale), 0, size-2);
-  const float zs = ((rz > 0) ? (zonemap_offset[rz]/pixel.x) : 0) + zonemap_scale[rz];
-
-  pixel.xyz *= zs;
-
-  write_imagef (out, (int2)(x, y), pixel);
-}
-
-
-
-
 /* kernel to fill an image with a color (for the borders plugin). */
 kernel void
 borders_fill (write_only image2d_t out, const int left, const int top, const int width, const int height, const float4 color)
@@ -1992,9 +2763,19 @@ borders_fill (write_only image2d_t out, const int left, const int top, const int
 
 
 /* kernel for the overexposed plugin. */
+typedef enum dt_clipping_preview_mode_t
+{
+  DT_CLIPPING_PREVIEW_GAMUT = 0,
+  DT_CLIPPING_PREVIEW_ANYRGB = 1,
+  DT_CLIPPING_PREVIEW_LUMINANCE = 2,
+  DT_CLIPPING_PREVIEW_SATURATION = 3
+} dt_clipping_preview_mode_t;
+
 kernel void
-overexposed (read_only image2d_t in, write_only image2d_t out, read_only image2d_t tmp, const int width, const int height,
-             const float lower, const float upper, const float4 lower_color, const float4 upper_color)
+overexposed (read_only image2d_t in, write_only image2d_t out, const int width, const int height,
+             const float lower, const float upper, const float4 lower_color, const float4 upper_color,
+             constant dt_colorspaces_iccprofile_info_cl_t *profile_info,
+            read_only image2d_t lut, const int use_work_profile, dt_clipping_preview_mode_t mode)
 {
   const int x = get_global_id(0);
   const int y = get_global_id(1);
@@ -2002,15 +2783,69 @@ overexposed (read_only image2d_t in, write_only image2d_t out, read_only image2d
   if(x >= width || y >= height) return;
 
   float4 pixel = read_imagef(in, sampleri, (int2)(x, y));
-  float4 pixel_tmp = read_imagef(tmp, sampleri, (int2)(x, y));
 
-  if(pixel_tmp.x >= upper || pixel_tmp.y >= upper || pixel_tmp.z >= upper)
+  if(mode == DT_CLIPPING_PREVIEW_ANYRGB)
   {
-    pixel.xyz = upper_color.xyz;
+    if(pixel.x >= upper || pixel.y >= upper || pixel.z >= upper)
+      pixel.xyz = upper_color.xyz;
+
+    else if(pixel.x <= lower && pixel.y <= lower && pixel.z <= lower)
+      pixel.xyz = lower_color.xyz;
+
   }
-  else if(pixel_tmp.x <= lower && pixel_tmp.y <= lower && pixel_tmp.z <= lower)
+  else if(mode == DT_CLIPPING_PREVIEW_GAMUT && use_work_profile)
   {
-    pixel.xyz = lower_color.xyz;
+    const float luminance = get_rgb_matrix_luminance(pixel, profile_info, profile_info->matrix_in, lut);
+
+    if(luminance >= upper)
+    {
+      pixel.xyz = upper_color.xyz;
+    }
+    else if(luminance <= lower)
+    {
+      pixel.xyz = lower_color.xyz;
+    }
+    else
+    {
+      float4 saturation = { 0.f, 0.f, 0.f, 0.f};
+      saturation = pixel - (float4)luminance;
+      saturation = native_sqrt(saturation * saturation / ((float4)(luminance * luminance) + pixel * pixel));
+
+      if(saturation.x > upper || saturation.y > upper || saturation.z > upper ||
+         pixel.x >= upper || pixel.y >= upper || pixel.z >= upper)
+        pixel.xyz = upper_color.xyz;
+
+      else if(pixel.x <= lower && pixel.y <= lower && pixel.z <= lower)
+        pixel.xyz = lower_color.xyz;
+    }
+  }
+  else if(mode == DT_CLIPPING_PREVIEW_LUMINANCE && use_work_profile)
+  {
+    const float luminance = get_rgb_matrix_luminance(pixel, profile_info, profile_info->matrix_in, lut);
+
+    if(luminance >= upper)
+      pixel.xyz = upper_color.xyz;
+
+    else if(luminance <= lower)
+      pixel.xyz = lower_color.xyz;
+  }
+  else if(mode == DT_CLIPPING_PREVIEW_SATURATION && use_work_profile)
+  {
+    const float luminance = get_rgb_matrix_luminance(pixel, profile_info, profile_info->matrix_in, lut);
+
+    if(luminance < upper && luminance > lower)
+    {
+      float4 saturation = { 0.f, 0.f, 0.f, 0.f};
+      saturation = pixel - (float4)luminance;
+      saturation = native_sqrt(saturation * saturation / ((float4)(luminance * luminance) + pixel * pixel));
+
+      if(saturation.x > upper || saturation.y > upper || saturation.z > upper ||
+         pixel.x >= upper || pixel.y >= upper || pixel.z >= upper)
+        pixel.xyz = upper_color.xyz;
+
+      else if(pixel.x <= lower && pixel.y <= lower && pixel.z <= lower)
+        pixel.xyz = lower_color.xyz;
+    }
   }
 
   write_imagef (out, (int2)(x, y), pixel);
@@ -2130,122 +2965,6 @@ rawoverexposed_falsecolor (
   write_imagef (out, (int2)(x, y), pixel);
 }
 
-
-/* kernel for the lowlight plugin. */
-kernel void
-lowlight (read_only image2d_t in, write_only image2d_t out, const int width, const int height,
-          const float4 XYZ_sw, read_only image2d_t lut)
-{
-  const int x = get_global_id(0);
-  const int y = get_global_id(1);
-
-  if(x >= width || y >= height) return;
-
-  const float c = 0.5f;
-  const float threshold = 0.01f;
-
-  float V;
-  float w;
-
-  float4 pixel = read_imagef(in, sampleri, (int2)(x, y));
-
-  float4 XYZ = Lab_to_XYZ(pixel);
-
-  // calculate scotopic luminance
-  if (XYZ.x > threshold)
-  {
-    // normal flow
-    V = XYZ.y * ( 1.33f * ( 1.0f + (XYZ.y+XYZ.z)/XYZ.x) - 1.68f );
-  }
-  else
-  {
-    // low red flow, avoids "snow" on dark noisy areas
-    V = XYZ.y * ( 1.33f * ( 1.0f + (XYZ.y+XYZ.z)/threshold) - 1.68f );
-  }
-
-  // scale using empiric coefficient and fit inside limits
-  V = clamp(c*V, 0.0f, 1.0f);
-
-  // blending coefficient from curve
-  w = lookup(lut, pixel.x/100.0f);
-
-  XYZ = w * XYZ + (1.0f - w) * V * XYZ_sw;
-
-  pixel = XYZ_to_Lab(XYZ);
-
-  write_imagef (out, (int2)(x, y), pixel);
-}
-
-
-/* kernel for the contrast lightness saturation module */
-kernel void
-colisa (read_only image2d_t in, write_only image2d_t out, unsigned int width, unsigned int height, const float saturation,
-        read_only image2d_t ctable, global const float *ca, read_only image2d_t ltable, global const float *la)
-{
-  const unsigned int x = get_global_id(0);
-  const unsigned int y = get_global_id(1);
-
-  if(x >= width || y >= height) return;
-
-  float4 i = read_imagef(in, sampleri, (int2)(x, y));
-  float4 o;
-
-  o.x = lookup_unbounded(ctable, i.x/100.0f, ca);
-  o.x = lookup_unbounded(ltable, o.x/100.0f, la);
-  o.y = i.y*saturation;
-  o.z = i.z*saturation;
-  o.w = i.w;
-
-  write_imagef(out, (int2)(x, y), o);
-}
-
-/* kernel for the unbreak input profile module - gamma version */
-
-kernel void
-profilegamma (read_only image2d_t in, write_only image2d_t out, int width, int height,
-        read_only image2d_t table, global const float *ta)
-{
-  const unsigned int x = get_global_id(0);
-  const unsigned int y = get_global_id(1);
-
-  if(x >= width || y >= height) return;
-
-  float4 i = read_imagef(in, sampleri, (int2)(x, y));
-  float4 o;
-
-  o.x = lookup_unbounded(table, i.x, ta);
-  o.y = lookup_unbounded(table, i.y, ta);
-  o.z = lookup_unbounded(table, i.z, ta);
-  o.w = i.w;
-
-  write_imagef(out, (int2)(x, y), o);
-}
-
-/* kernel for the unbreak input profile module - log version */
-kernel void
-profilegamma_log (read_only image2d_t in, write_only image2d_t out, int width, int height, const float dynamic_range, const float shadows_range, const float grey)
-{
-  const unsigned int x = get_global_id(0);
-  const unsigned int y = get_global_id(1);
-
-  if(x >= width || y >= height) return;
-
-  float4 i = read_imagef(in, sampleri, (int2)(x, y));
-  const float4 noise = pow((float4)2.0f, (float4)-16.0f);
-  const float4 dynamic4 = dynamic_range;
-  const float4 shadows4 = shadows_range;
-  const float4 grey4 = grey;
-
-  float4 o;
-
-  o = (i < noise) ? noise : i / grey4;
-  o = (log2(o) - shadows4) / dynamic4;
-  o = (o < noise) ? noise : o;
-  i.xyz = o.xyz;
-
-  write_imagef(out, (int2)(x, y), i);
-}
-
 /* kernel for the interpolation resample helper */
 kernel void
 interpolation_resample (read_only image2d_t in, write_only image2d_t out, const int width, const int height,
@@ -2325,6 +3044,8 @@ interpolation_resample (read_only image2d_t in, write_only image2d_t out, const 
   // store final result
   if (iy == 0 && x < width && y < height)
   {
-    write_imagef (out, (int2)(x, y), buffer[ylid]);
+    // Clip negative RGB that may be produced by Lanczos undershooting
+    // Negative RGB are invalid values no matter the RGB space (light is positive)
+    write_imagef (out, (int2)(x, y), fmax(buffer[ylid], 0.f));
   }
 }

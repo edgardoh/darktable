@@ -1,18 +1,32 @@
-// This file is part of darktable
-// Copyright (c) 2010 Tobias Ellinghaus <houz@gmx.de>.
-
-// darktable is free software: you can redistribute it and/or modify
-// it under the terms of the GNU General Public License as published by
-// the Free Software Foundation, either version 3 of the License, or
-// (at your option) any later version.
-//
-// darktable is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-// GNU General Public License for more details.
-//
-// You should have received a copy of the GNU General Public License
-// along with darktable.  If not, see <http://www.gnu.org/licenses/>.
+/*
+    This file is part of darktable,
+    Copyright (C) 2010 Henrik Andersson.
+    Copyright (C) 2010, 2013-2014, 2016 Tobias Ellinghaus.
+    Copyright (C) 2011 Antony Dovgal.
+    Copyright (C) 2011-2012 johannes hanika.
+    Copyright (C) 2012 Michal Babej.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2014, 2016 Roman Lebedev.
+    Copyright (C) 2020 Diederik Ter Rahe.
+    Copyright (C) 2020 Heiko Bauke.
+    Copyright (C) 2020 Pascal Obry.
+    Copyright (C) 2022 Aurélien PIERRE.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 Miloš Komarčević.
+    
+    darktable is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+    
+    darktable is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+    
+    You should have received a copy of the GNU General Public License
+    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
+*/
 
 // This file contains code taken from
 // http://src.chromium.org/viewvc/chrome/trunk/src/chrome/browser/password_manager/native_backend_kwallet_x.cc?revision=50034&view=markup
@@ -55,6 +69,7 @@
 // http://websvn.kde.org/trunk/KDE/kdelibs/kdeui/util/kwallet.cpp?revision=1107541&view=markup
 
 #ifdef HAVE_CONFIG_H
+#include "common/darktable.h"
 #include "config.h"
 #endif
 
@@ -63,8 +78,8 @@
 
 #include <string.h>
 
-static const gchar *app_id = "darktable";
-static const gchar *kwallet_folder = "darktable credentials";
+static const gchar *app_id = "ansel";
+static const gchar *kwallet_folder = "ansel credentials";
 
 static const gchar *kwallet_service_name = "org.kde.kwalletd";
 static const gchar *kwallet_path = "/modules/kwalletd";
@@ -88,6 +103,7 @@ static gchar *char2qstring(const gchar *in, gsize *size)
   if(error)
   {
     dt_print(DT_DEBUG_PWSTORAGE, "[pwstorage_kwallet] ERROR: error converting string: %s\n", error->message);
+    dt_free(out);
     g_error_free(error);
     return NULL;
   }
@@ -106,7 +122,7 @@ static gchar *char2qstring(const gchar *in, gsize *size)
   memcpy(result, &BE_bytes, sizeof(guint));
   memcpy(result + sizeof(guint), out, bytes);
 
-  g_free(out);
+  dt_free(out);
   return result;
 }
 
@@ -118,7 +134,6 @@ static gboolean check_error(GError *error)
     dt_print(DT_DEBUG_PWSTORAGE, "[pwstorage_kwallet] ERROR: failed to complete kwallet call: %s\n",
              error->message);
     g_error_free(error);
-    error = NULL;
     return TRUE;
   }
   return FALSE;
@@ -152,7 +167,6 @@ static gboolean start_kwallet(backend_kwallet_context_t *context)
 
   if(check_error(error))
   {
-    g_variant_unref(ret);
     return FALSE;
   }
 
@@ -164,11 +178,11 @@ static gboolean start_kwallet(backend_kwallet_context_t *context)
   if(error_string && error_string[0] != '\0')
   {
     dt_print(DT_DEBUG_PWSTORAGE, "[pwstorage_kwallet] ERROR: error launching kwalletd: %s\n", error_string);
-    g_free(error_string);
+    dt_free(error_string);
     return FALSE;
   }
 
-  g_free(error_string);
+  dt_free(error_string);
 
   return TRUE;
 }
@@ -194,7 +208,7 @@ static gboolean init_kwallet(backend_kwallet_context_t *context)
   GVariant *ret
       = g_dbus_proxy_call_sync(context->proxy, "isEnabled", NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, &error);
 
-  if(!ret) return FALSE;
+  if(IS_NULL_PTR(ret)) return FALSE;
   GVariant *child = g_variant_get_child_value(ret, 0);
   gboolean is_enabled = g_variant_get_boolean(child);
   g_variant_unref(child);
@@ -203,7 +217,7 @@ static gboolean init_kwallet(backend_kwallet_context_t *context)
   if(check_error(error) || !is_enabled) return FALSE;
 
   // Get the wallet name.
-  g_free(context->wallet_name);
+  dt_free(context->wallet_name);
 
   ret = g_dbus_proxy_call_sync(context->proxy, "networkWallet", NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL,
                                &error);
@@ -231,7 +245,7 @@ const backend_kwallet_context_t *dt_pwstorage_kwallet_new()
   context->connection = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &error);
   if(check_error(error))
   {
-    g_free(context);
+    dt_free(context);
     return NULL;
   }
 
@@ -241,7 +255,7 @@ const backend_kwallet_context_t *dt_pwstorage_kwallet_new()
     if(!start_kwallet(context) || !init_kwallet(context))
     {
       g_object_unref(context->connection);
-      g_free(context);
+      dt_free(context);
       return NULL;
     }
   }
@@ -255,8 +269,8 @@ void dt_pwstorage_kwallet_destroy(const backend_kwallet_context_t *context)
   backend_kwallet_context_t *c = (backend_kwallet_context_t *)context;
   g_object_unref(c->connection);
   g_object_unref(c->proxy);
-  g_free(c->wallet_name);
-  g_free(c);
+  dt_free(c->wallet_name);
+  dt_free(c);
 }
 
 // get the handle for connections to KWallet
@@ -374,22 +388,24 @@ gboolean dt_pwstorage_kwallet_set(const backend_kwallet_context_t *context, cons
     dt_print(DT_DEBUG_PWSTORAGE, "[pwstorage_kwallet_set] storing (%s, %s)\n", (gchar *)key, (gchar *)value);
     gsize length;
     gchar *new_key = char2qstring(key, &length);
-    if(new_key == NULL)
+    if(IS_NULL_PTR(new_key))
     {
-      g_free(g_array_free(byte_array, FALSE));
+      gchar *byte_array_data = g_array_free(byte_array, FALSE);
+      dt_free(byte_array_data);
       return FALSE;
     }
     g_array_append_vals(byte_array, new_key, length);
-    g_free(new_key);
+    dt_free(new_key);
 
     gchar *new_value = char2qstring(value, &length);
-    if(new_value == NULL)
+    if(IS_NULL_PTR(new_value))
     {
-      g_free(g_array_free(byte_array, FALSE));
+      gchar *byte_array_data = g_array_free(byte_array, FALSE);
+      dt_free(byte_array_data);
       return FALSE;
     }
     g_array_append_vals(byte_array, new_value, length);
-    g_free(new_value);
+    dt_free(new_value);
   }
 
   int wallet_handle = get_wallet_handle(context);
@@ -452,7 +468,7 @@ static gchar *array2string(const gchar *pos, guint *length)
   GError *error = NULL;
   gchar *out = g_utf16_to_utf8(tmp_string, *length / sizeof(gunichar2), &read, &written, &error);
 
-  free(tmp_string);
+  dt_free(tmp_string);
 
   if(error)
   {
@@ -468,7 +484,7 @@ static gchar *array2string(const gchar *pos, guint *length)
 // Get the (key,value) pairs back from KWallet.
 GHashTable *dt_pwstorage_kwallet_get(const backend_kwallet_context_t *context, const gchar *slot)
 {
-  GHashTable *table = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+  GHashTable *table = g_hash_table_new_full(g_str_hash, g_str_equal, dt_free_gpointer, dt_free_gpointer);
   GError *error = NULL;
 
   // Is there an entry in the wallet?
@@ -570,6 +586,8 @@ GHashTable *dt_pwstorage_kwallet_get(const backend_kwallet_context_t *context, c
 
   return table;
 }
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

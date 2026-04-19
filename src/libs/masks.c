@@ -1,17 +1,40 @@
 /*
     This file is part of darktable,
-    copyright (c) 2012 aldric renaudin.
-
+    Copyright (C) 2013, 2016, 2022 Aldric Renaudin.
+    Copyright (C) 2013-2016 Roman Lebedev.
+    Copyright (C) 2013 Simon Spannagel.
+    Copyright (C) 2013-2018 Tobias Ellinghaus.
+    Copyright (C) 2013, 2015-2016 Ulrich Pegelow.
+    Copyright (C) 2014 parafin.
+    Copyright (C) 2017-2018 Edgardo Hoszowski.
+    Copyright (C) 2018 luzpaz.
+    Copyright (C) 2018 Maurizio Paglia.
+    Copyright (C) 2018 rawfiner.
+    Copyright (C) 2019 Ari.
+    Copyright (C) 2019, 2022-2023, 2025-2026 Aurélien PIERRE.
+    Copyright (C) 2019-2021 Pascal Obry.
+    Copyright (C) 2020, 2022 Chris Elston.
+    Copyright (C) 2020, 2022 Diederik Ter Rahe.
+    Copyright (C) 2020 Hanno Schwalm.
+    Copyright (C) 2020 Hubert Kowalski.
+    Copyright (C) 2020 Marco.
+    Copyright (C) 2021 Philipp Lutz.
+    Copyright (C) 2021 Philippe Weyland.
+    Copyright (C) 2021 Ralf Brown.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 Victor Forsiuk.
+    Copyright (C) 2025-2026 Guillaume Stutin.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -22,6 +45,7 @@
 #include "common/styles.h"
 #include "control/conf.h"
 #include "control/control.h"
+#include "develop/blend.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
 #include "dtgtk/button.h"
@@ -41,19 +65,21 @@ static void _lib_masks_update_list(dt_lib_module_t *self);
 typedef struct dt_lib_masks_t
 {
   /* vbox with managed history items */
+  GtkWidget *blending_box;
   GtkWidget *hbox;
   GtkWidget *bt_circle, *bt_path, *bt_gradient, *bt_ellipse, *bt_brush;
   GtkWidget *treeview;
-  GtkWidget *scroll_window;
+  dt_iop_module_t *active_module;
+  dt_iop_module_t *hosted_module;
 
-  GdkPixbuf *ic_inverse, *ic_union, *ic_intersection, *ic_difference, *ic_exclusion, *ic_used;
+  GdkPixbuf *ic_inverse, *ic_union, *ic_intersection, *ic_difference, *ic_exclusion, *ic_wired;
   int gui_reset;
 } dt_lib_masks_t;
 
 
-const char *name(dt_lib_module_t *self)
+const char *name(struct dt_lib_module_t *self)
 {
-  return _("mask manager");
+  return _("Masking & Blending");
 }
 
 const char **views(dt_lib_module_t *self)
@@ -69,7 +95,7 @@ uint32_t container(dt_lib_module_t *self)
 
 int position()
 {
-  return 10;
+  return 850;
 }
 
 typedef enum dt_masks_tree_cols_t
@@ -89,6 +115,37 @@ typedef enum dt_masks_tree_cols_t
   TREE_COUNT
 } dt_masks_tree_cols_t;
 
+static void _lib_masks_get_values(GtkTreeModel *model, GtkTreeIter *iter,
+                                  dt_iop_module_t **module, int *groupid, int *formid)
+{
+  // returns module & groupid & formid if requested
+
+  if(module)
+  {
+    GValue gv = { 0, };
+    gtk_tree_model_get_value(model, iter, TREE_MODULE, &gv);
+    *module = NULL;
+    if(G_VALUE_TYPE(&gv) == G_TYPE_POINTER)
+      *module = (dt_iop_module_t *)g_value_get_pointer(&gv);
+    g_value_unset(&gv);
+  }
+
+  if(groupid)
+  {
+    GValue gv = { 0, };
+    gtk_tree_model_get_value(model, iter, TREE_GROUPID, &gv);
+    *groupid = g_value_get_int(&gv);
+    g_value_unset(&gv);
+  }
+
+  if(formid)
+  {
+    GValue gv = { 0,};
+    gtk_tree_model_get_value(model, iter, TREE_FORMID, &gv);
+    *formid = g_value_get_int(&gv);
+    g_value_unset(&gv);
+  }
+}
 
 static void _lib_masks_inactivate_icons(dt_lib_module_t *self)
 {
@@ -102,17 +159,135 @@ static void _lib_masks_inactivate_icons(dt_lib_module_t *self)
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(lm->bt_brush), FALSE);
 }
 
+static gboolean _lib_masks_module_is_current(const dt_iop_module_t *module)
+{
+  return darktable.develop && module && g_list_find(darktable.develop->iop, (gpointer)module);
+}
+
+static void _lib_masks_clear_blending_box(dt_lib_masks_t *lm)
+{
+  if(IS_NULL_PTR(lm) || !lm->blending_box) return;
+
+  GList *children = gtk_container_get_children(GTK_CONTAINER(lm->blending_box));
+  for(GList *iter = children; iter; iter = g_list_next(iter))
+    gtk_widget_destroy(GTK_WIDGET(iter->data));
+  g_list_free(children);
+  children = NULL;
+}
+
+static gboolean _lib_masks_can_host_blending(const dt_iop_module_t *module)
+{
+  if(!_lib_masks_module_is_current(module) || !module->flags
+     || !(module->flags() & IOP_FLAGS_SUPPORTS_BLENDING) || !module->blend_data)
+    return FALSE;
+
+  return TRUE;
+}
+
+static void _lib_masks_release_blending(dt_lib_masks_t *lm)
+{
+  if(IS_NULL_PTR(lm)) return;
+
+  dt_iop_module_t *hosted_module = lm->hosted_module;
+  lm->hosted_module = NULL;
+
+  if(_lib_masks_can_host_blending(hosted_module))
+    dt_iop_gui_cleanup_blending_body(hosted_module);
+  else
+    _lib_masks_clear_blending_box(lm);
+}
+
+static void _lib_masks_show_blending_message(dt_lib_masks_t *lm, gchar *markup)
+{
+  if(IS_NULL_PTR(lm) || !lm->blending_box || IS_NULL_PTR(markup)) return;
+
+  GtkWidget *label = gtk_label_new(NULL);
+  gtk_label_set_markup(GTK_LABEL(label), markup);
+  gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+  gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
+  gtk_widget_set_margin_top(label, DT_PIXEL_APPLY_DPI(16));
+  gtk_widget_set_margin_bottom(label, DT_PIXEL_APPLY_DPI(16));
+  gtk_widget_set_sensitive(label, FALSE);
+  gtk_box_pack_start(GTK_BOX(lm->blending_box), label, FALSE, FALSE, 0);
+  gtk_widget_show_all(lm->blending_box);
+}
+
+/*
+static void _lib_masks_reveal(dt_lib_module_t *self)
+{
+  if(!dt_ui_panel_visible(darktable.gui->ui, DT_UI_PANEL_LEFT))
+    dt_ui_panel_show(darktable.gui->ui, DT_UI_PANEL_LEFT, TRUE, TRUE);
+
+  if(self->expander && !dt_lib_gui_get_expanded(self))
+    dt_lib_gui_set_expanded(self, TRUE);
+
+  if(self->expander)
+  {
+    darktable.gui->scroll_to[0] = self->expander;
+    gtk_widget_grab_focus(self->expander);
+  }
+}
+*/
+
+static void _lib_masks_blending_gui_changed_callback(gpointer instance, dt_lib_module_t *self)
+{
+  if(IS_NULL_PTR(self) || IS_NULL_PTR(self->data)) return;
+
+  dt_lib_masks_t *lm = (dt_lib_masks_t *)self->data;
+  dt_iop_module_t *module = darktable.develop ? darktable.develop->gui_module : NULL;
+
+  if(IS_NULL_PTR(darktable.develop) || !darktable.develop->history || !module)
+  {
+    _lib_masks_release_blending(lm);
+    _lib_masks_clear_blending_box(lm);
+
+    gchar *markup = g_markup_printf_escaped(_("<i>Select a module to edit its blending settings.</i>"));
+
+    _lib_masks_show_blending_message(lm, markup);
+    g_free(markup);
+  
+    return;
+  }
+
+  if(!_lib_masks_can_host_blending(module))
+  {
+    _lib_masks_release_blending(lm);
+    _lib_masks_clear_blending_box(lm);
+
+    gchar *module_label = dt_history_item_get_name(module);
+    gchar *markup = g_markup_printf_escaped(_("<i>Blending is not available for the <b>%s</b> module.</i>"), module_label);
+
+    _lib_masks_show_blending_message(lm, markup);
+    g_free(markup);
+    dt_free(module_label);
+  
+    return;
+  }
+
+  const gboolean module_changed = (lm->active_module != module);
+  lm->active_module = module;
+
+  if(module_changed) _lib_masks_release_blending(lm);
+
+  if(!lm->hosted_module) _lib_masks_clear_blending_box(lm);
+
+  dt_iop_gui_init_blending_body(GTK_BOX(lm->blending_box), module);
+  lm->hosted_module = module;
+  gtk_widget_show(lm->blending_box);
+
+  dt_iop_gui_update_blending(module);
+
+  //if(module_changed) _lib_masks_reveal(self);
+}
 
 static void _tree_add_circle(GtkButton *button, dt_iop_module_t *module)
 {
   // we create the new form
-  dt_masks_form_t *spot = dt_masks_create(DT_MASKS_CIRCLE);
-  dt_masks_change_form_gui(spot);
-  darktable.develop->form_gui->creation = TRUE;
-  darktable.develop->form_gui->creation_module = module;
+  dt_masks_creation_mode(module, DT_MASKS_CIRCLE);
   darktable.develop->form_gui->group_selected = 0;
   dt_control_queue_redraw_center();
 }
+
 static void _bt_add_circle(GtkWidget *widget, GdkEventButton *event, dt_lib_module_t *self)
 {
   if(darktable.gui->reset) return;
@@ -125,16 +300,15 @@ static void _bt_add_circle(GtkWidget *widget, GdkEventButton *event, dt_lib_modu
     _tree_add_circle(NULL, NULL);
   }
 }
+
 static void _tree_add_ellipse(GtkButton *button, dt_iop_module_t *module)
 {
   // we create the new form
-  dt_masks_form_t *spot = dt_masks_create(DT_MASKS_ELLIPSE);
-  dt_masks_change_form_gui(spot);
-  darktable.develop->form_gui->creation = TRUE;
-  darktable.develop->form_gui->creation_module = module;
+  dt_masks_creation_mode(module, DT_MASKS_ELLIPSE);
   darktable.develop->form_gui->group_selected = 0;
   dt_control_queue_redraw_center();
 }
+
 static void _bt_add_ellipse(GtkWidget *widget, GdkEventButton *event, dt_lib_module_t *self)
 {
   if(darktable.gui->reset) return;
@@ -147,16 +321,15 @@ static void _bt_add_ellipse(GtkWidget *widget, GdkEventButton *event, dt_lib_mod
     _tree_add_ellipse(NULL, NULL);
   }
 }
-static void _tree_add_path(GtkButton *button, dt_iop_module_t *module)
+
+static void _tree_add_polygon(GtkButton *button, dt_iop_module_t *module)
 {
   // we create the new form
-  dt_masks_form_t *spot = dt_masks_create(DT_MASKS_PATH);
-  dt_masks_change_form_gui(spot);
-  darktable.develop->form_gui->creation = TRUE;
-  darktable.develop->form_gui->creation_module = module;
+  dt_masks_creation_mode(module, DT_MASKS_POLYGON);
   darktable.develop->form_gui->group_selected = 0;
   dt_control_queue_redraw_center();
 }
+
 static void _bt_add_path(GtkWidget *widget, GdkEventButton *event, dt_lib_module_t *self)
 {
   if(darktable.gui->reset) return;
@@ -166,19 +339,18 @@ static void _bt_add_path(GtkWidget *widget, GdkEventButton *event, dt_lib_module
     // we unset the creation mode
     dt_masks_change_form_gui(NULL);
     _lib_masks_inactivate_icons(self);
-    _tree_add_path(NULL, NULL);
+    _tree_add_polygon(NULL, NULL);
   }
 }
+
 static void _tree_add_gradient(GtkButton *button, dt_iop_module_t *module)
 {
   // we create the new form
-  dt_masks_form_t *spot = dt_masks_create(DT_MASKS_GRADIENT);
-  dt_masks_change_form_gui(spot);
-  darktable.develop->form_gui->creation = TRUE;
-  darktable.develop->form_gui->creation_module = module;
+  dt_masks_creation_mode(module, DT_MASKS_GRADIENT);
   darktable.develop->form_gui->group_selected = 0;
   dt_control_queue_redraw_center();
 }
+
 static void _bt_add_gradient(GtkWidget *widget, GdkEventButton *event, dt_lib_module_t *self)
 {
   if(darktable.gui->reset) return;
@@ -194,10 +366,7 @@ static void _bt_add_gradient(GtkWidget *widget, GdkEventButton *event, dt_lib_mo
 static void _tree_add_brush(GtkButton *button, dt_iop_module_t *module)
 {
   // we create the new form
-  dt_masks_form_t *spot = dt_masks_create(DT_MASKS_BRUSH);
-  dt_masks_change_form_gui(spot);
-  darktable.develop->form_gui->creation = TRUE;
-  darktable.develop->form_gui->creation_module = module;
+  dt_masks_creation_mode(module, DT_MASKS_BRUSH);
   darktable.develop->form_gui->group_selected = 0;
   dt_control_queue_redraw_center();
 }
@@ -214,23 +383,24 @@ static void _bt_add_brush(GtkWidget *widget, GdkEventButton *event, dt_lib_modul
   }
 }
 
-
 static void _tree_add_exist(GtkButton *button, dt_masks_form_t *grp)
 {
-  if(!grp || !(grp->type & DT_MASKS_GROUP)) return;
+  if(IS_NULL_PTR(grp) || !(grp->type & DT_MASKS_GROUP)) return;
   // we get the new formid
-  int id = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "formid"));
+  const int id = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "formid"));
+  dt_iop_module_t *module = g_object_get_data(G_OBJECT(button), "module");
 
   // we add the form in this group
   dt_masks_form_t *form = dt_masks_get_from_id(darktable.develop, id);
   if(form && dt_masks_group_add_form(grp, form))
   {
     // we save the group
-    dt_dev_add_masks_history_item(darktable.develop, NULL, FALSE);
+    dt_dev_add_history_item(darktable.develop, NULL, FALSE, TRUE);
 
     // and we apply the change
-    dt_masks_update_image(darktable.develop);
-    dt_dev_masks_selection_change(darktable.develop, grp->formid, TRUE);
+
+    dt_masks_iop_update(module);
+    dt_dev_masks_selection_change(darktable.develop, NULL, grp->formid, TRUE);
   }
 }
 
@@ -238,55 +408,87 @@ static void _tree_group(GtkButton *button, dt_lib_module_t *self)
 {
   dt_lib_masks_t *lm = (dt_lib_masks_t *)self->data;
   // we create the new group
-  dt_masks_form_t *grp = dt_masks_create(DT_MASKS_GROUP);
-  snprintf(grp->name, sizeof(grp->name), _("group #%d"), g_list_length(darktable.develop->forms));
+  dt_masks_form_t *mask = dt_masks_create(DT_MASKS_GROUP);
+  snprintf(mask->name, sizeof(mask->name), _("Mask #%d"), g_list_length(darktable.develop->forms));
 
   // we add all selected forms to this group
   GtkTreeModel *model = gtk_tree_view_get_model(GTK_TREE_VIEW(lm->treeview));
   GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(lm->treeview));
 
-  GList *items = g_list_first(gtk_tree_selection_get_selected_rows(selection, NULL));
-  int pos = 0;
-  while(items)
+  GList *items = gtk_tree_selection_get_selected_rows(selection, NULL);
+  for(GList *items_iter = items; items_iter; items_iter = g_list_next(items_iter))
   {
-    GtkTreePath *item = (GtkTreePath *)items->data;
+    GtkTreePath *item = (GtkTreePath *)items_iter->data;
     GtkTreeIter iter;
     if(gtk_tree_model_get_iter(model, &iter, item))
     {
-      GValue gv = {
-        0,
-      };
-      gtk_tree_model_get_value(model, &iter, TREE_FORMID, &gv);
-      int id = g_value_get_int(&gv);
-      g_value_unset(&gv);
+      int id = -1;
+      _lib_masks_get_values(model, &iter, NULL, NULL, &id);
+
       if(id > 0)
       {
-        dt_masks_point_group_t *fpt = (dt_masks_point_group_t *)malloc(sizeof(dt_masks_point_group_t));
+        dt_masks_form_group_t *fpt = (dt_masks_form_group_t *)malloc(sizeof(dt_masks_form_group_t));
         fpt->formid = id;
-        fpt->parentid = grp->formid;
+        fpt->parentid = mask->formid;
         fpt->opacity = 1.0f;
-        fpt->state = DT_MASKS_STATE_USE;
-        if(pos > 0) fpt->state |= DT_MASKS_STATE_UNION;
-        grp->points = g_list_append(grp->points, fpt);
-        pos++;
+        fpt->state = DT_MASKS_STATE_USE | DT_MASKS_STATE_UNION;
+        mask->points = g_list_append(mask->points, fpt);
       }
     }
-    items = g_list_next(items);
   }
+  g_list_free_full(items, (GDestroyNotify)gtk_tree_path_free);
+  items = NULL;
 
   // we add this group to the general list
-  darktable.develop->forms = g_list_append(darktable.develop->forms, grp);
+  darktable.develop->forms = g_list_append(darktable.develop->forms, mask);
 
   // add we save
-  dt_dev_add_masks_history_item(darktable.develop, NULL, FALSE);
+  dt_dev_add_history_item(darktable.develop, NULL, FALSE, TRUE);
   _lib_masks_recreate_list(self);
   // dt_masks_change_form_gui(grp);
 }
 
-static void _set_iter_name(dt_lib_masks_t *lm, dt_masks_form_t *form, int state, float opacity,
-                           GtkTreeModel *model, GtkTreeIter *iter)
+static int _tree_format_form_usage_label(char *str, const size_t str_size,
+                                         const dt_masks_form_t *form, const dt_iop_module_t *module)
 {
-  if(!form) return;
+  if(IS_NULL_PTR(str) || IS_NULL_PTR(form)) return -1;
+
+  str[0] = '\0';
+  g_strlcat(str, form->name, str_size);
+
+  int nbuse = 0;
+  // we search were this form is used
+  for(const GList *modules = darktable.develop->iop; modules; modules = g_list_next(modules))
+  {
+    dt_iop_module_t *m = (dt_iop_module_t *)modules->data;
+    dt_masks_form_t *grp = dt_masks_get_from_id(m->dev, m->blend_params->mask_id);
+    if(grp && (grp->type & DT_MASKS_GROUP))
+    {
+      for(const GList *pts = grp->points; pts; pts = g_list_next(pts))
+      {
+        dt_masks_form_group_t *pt = (dt_masks_form_group_t *)pts->data;
+        if(pt->formid == form->formid)
+        {
+          if(m == module) return -1;
+          if(nbuse == 0) g_strlcat(str, " (", str_size);
+          g_strlcat(str, " ", str_size);
+          gchar *module_label = dt_history_item_get_name(m);
+          g_strlcat(str, module_label, str_size);
+          dt_free(module_label);
+          nbuse++;
+        }
+      }
+    }
+  }
+
+  if(nbuse > 0) g_strlcat(str, " )", str_size);
+  return nbuse;
+}
+
+static void _set_iter_name(dt_lib_masks_t *lm, dt_masks_form_t *form, int state, float opacity,
+                           GtkTreeModel *model, GtkTreeIter *iter, int index)
+{
+  if(IS_NULL_PTR(form)) return;
 
   char str[256] = "";
   g_strlcat(str, form->name, sizeof(str));
@@ -300,18 +502,21 @@ static void _set_iter_name(dt_lib_masks_t *lm, dt_masks_form_t *form, int state,
 
   GdkPixbuf *icop = NULL;
   GdkPixbuf *icinv = NULL;
-  if(state & DT_MASKS_STATE_UNION)
-    icop = lm->ic_union;
-  else if(state & DT_MASKS_STATE_INTERSECTION)
-    icop = lm->ic_intersection;
-  else if(state & DT_MASKS_STATE_DIFFERENCE)
-    icop = lm->ic_difference;
-  else if(state & DT_MASKS_STATE_EXCLUSION)
-    icop = lm->ic_exclusion;
+  if(index != 0)
+  {
+    if(state & DT_MASKS_STATE_UNION)
+      icop = lm->ic_union;
+    else if(state & DT_MASKS_STATE_INTERSECTION)
+      icop = lm->ic_intersection;
+    else if(state & DT_MASKS_STATE_DIFFERENCE)
+      icop = lm->ic_difference;
+    else if(state & DT_MASKS_STATE_EXCLUSION)
+      icop = lm->ic_exclusion;
+  }
   if(state & DT_MASKS_STATE_INVERSE) icinv = lm->ic_inverse;
 
   gtk_tree_store_set(GTK_TREE_STORE(model), iter, TREE_TEXT, str, TREE_IC_OP, icop, TREE_IC_OP_VISIBLE,
-                     (icop != NULL), TREE_IC_INVERSE, icinv, TREE_IC_INVERSE_VISIBLE, (icinv != NULL), -1);
+                     (!IS_NULL_PTR(icop)), TREE_IC_INVERSE, icinv, TREE_IC_INVERSE_VISIBLE, (!IS_NULL_PTR(icinv)), -1);
 }
 
 static void _tree_cleanup(GtkButton *button, dt_lib_module_t *self)
@@ -319,6 +524,15 @@ static void _tree_cleanup(GtkButton *button, dt_lib_module_t *self)
   dt_masks_cleanup_unused(darktable.develop);
   _lib_masks_recreate_list(self);
 }
+
+static void _add_masks_history_item(dt_lib_masks_t *lm)
+{
+  const int reset = lm->gui_reset;
+  lm->gui_reset = 1;
+  dt_dev_add_history_item(darktable.develop, NULL, FALSE, TRUE);
+  lm->gui_reset = reset;
+}
+
 
 static void _tree_inverse(GtkButton *button, dt_lib_module_t *self)
 {
@@ -328,55 +542,49 @@ static void _tree_inverse(GtkButton *button, dt_lib_module_t *self)
   GtkTreeModel *model = gtk_tree_view_get_model(GTK_TREE_VIEW(lm->treeview));
   GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(lm->treeview));
   int change = 0;
-  GList *items = g_list_first(gtk_tree_selection_get_selected_rows(selection, NULL));
-  while(items)
+  GList *items = gtk_tree_selection_get_selected_rows(selection, NULL);
+  for(const GList *items_iter = items; items_iter; items_iter = g_list_next(items_iter))
   {
-    GtkTreePath *item = (GtkTreePath *)items->data;
+    GtkTreePath *item = (GtkTreePath *)items_iter->data;
     GtkTreeIter iter;
     if(gtk_tree_model_get_iter(model, &iter, item))
     {
-      GValue gv = {
-        0,
-      };
-      gtk_tree_model_get_value(model, &iter, TREE_GROUPID, &gv);
-      int grid = g_value_get_int(&gv);
-      g_value_unset(&gv);
-      GValue gv3 = {
-        0,
-      };
-      gtk_tree_model_get_value(model, &iter, TREE_FORMID, &gv3);
-      int id = g_value_get_int(&gv3);
-      g_value_unset(&gv3);
+      int grid = -1;
+      int id = -1;
+      _lib_masks_get_values(model, &iter, NULL, &grid, &id);
+
       dt_masks_form_t *grp = dt_masks_get_from_id(darktable.develop, grid);
       if(grp && (grp->type & DT_MASKS_GROUP))
       {
+        int i = 0;
         // we search the entry to inverse
-        GList *pts = g_list_first(grp->points);
-        while(pts)
+        for(const GList *pts = grp->points; pts; pts = g_list_next(pts))
         {
-          dt_masks_point_group_t *pt = (dt_masks_point_group_t *)pts->data;
+          dt_masks_form_group_t *pt = (dt_masks_form_group_t *)pts->data;
           if(pt->formid == id)
           {
-            if(pt->state & DT_MASKS_STATE_INVERSE)
-              pt->state &= ~DT_MASKS_STATE_INVERSE;
-            else
-              pt->state |= DT_MASKS_STATE_INVERSE;
-            _set_iter_name(lm, dt_masks_get_from_id(darktable.develop, id), pt->state, pt->opacity, model,
-                           &iter);
-            change = 1;
+            const int old_state = pt->state;
+            apply_operation(pt, DT_MASKS_STATE_INVERSE);
+            if(pt->state != old_state)
+            {
+              _set_iter_name(lm, dt_masks_get_from_id(darktable.develop, id), pt->state, pt->opacity, model,
+                             &iter, i);
+              change = 1;
+            }
             break;
           }
-          pts = g_list_next(pts);
+          i++;
         }
       }
     }
-    items = g_list_next(items);
   }
+  g_list_free_full(items, (GDestroyNotify)gtk_tree_path_free);
+  items = NULL;
 
   if(change)
   {
-    dt_dev_add_masks_history_item(darktable.develop, NULL, FALSE);
-    dt_masks_update_image(darktable.develop);
+    _add_masks_history_item(lm);
+
     dt_control_queue_redraw_center();
   }
 }
@@ -389,61 +597,49 @@ static void _tree_intersection(GtkButton *button, dt_lib_module_t *self)
   GtkTreeModel *model = gtk_tree_view_get_model(GTK_TREE_VIEW(lm->treeview));
   GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(lm->treeview));
   int change = 0;
-  GList *items = g_list_first(gtk_tree_selection_get_selected_rows(selection, NULL));
-  while(items)
+  GList *items = gtk_tree_selection_get_selected_rows(selection, NULL);
+  for(const GList *items_iter = items; items_iter; items_iter = g_list_next(items_iter))
   {
-    GtkTreePath *item = (GtkTreePath *)items->data;
+    GtkTreePath *item = (GtkTreePath *)items_iter->data;
     GtkTreeIter iter;
     if(gtk_tree_model_get_iter(model, &iter, item))
     {
-      GValue gv = {
-        0,
-      };
-      gtk_tree_model_get_value(model, &iter, TREE_GROUPID, &gv);
-      int grid = g_value_get_int(&gv);
-      g_value_unset(&gv);
-      GValue gv3 = {
-        0,
-      };
-      gtk_tree_model_get_value(model, &iter, TREE_FORMID, &gv3);
-      int id = g_value_get_int(&gv3);
-      g_value_unset(&gv3);
+      int grid = -1;
+      int id = -1;
+      _lib_masks_get_values(model, &iter, NULL, &grid, &id);
+
       dt_masks_form_t *grp = dt_masks_get_from_id(darktable.develop, grid);
       if(grp && (grp->type & DT_MASKS_GROUP))
       {
+        int i = 0;
         // we search the entry to inverse
-        GList *pts = g_list_first(grp->points);
-        while(pts)
+        for(const GList *pts = grp->points; pts; pts = g_list_next(pts))
         {
-          dt_masks_point_group_t *pt = (dt_masks_point_group_t *)pts->data;
+          dt_masks_form_group_t *pt = (dt_masks_form_group_t *)pts->data;
           if(pt->formid == id)
           {
-            if(!(pt->state & DT_MASKS_STATE_INTERSECTION))
+            const int old_state = pt->state;
+            apply_operation(pt, DT_MASKS_STATE_INTERSECTION);
+            if(pt->state != old_state)
             {
-              if(pt->state & DT_MASKS_STATE_DIFFERENCE)
-                pt->state &= ~DT_MASKS_STATE_DIFFERENCE;
-              else if(pt->state & DT_MASKS_STATE_UNION)
-                pt->state &= ~DT_MASKS_STATE_UNION;
-              else if(pt->state & DT_MASKS_STATE_EXCLUSION)
-                pt->state &= ~DT_MASKS_STATE_EXCLUSION;
-              pt->state |= DT_MASKS_STATE_INTERSECTION;
               _set_iter_name(lm, dt_masks_get_from_id(darktable.develop, id), pt->state, pt->opacity, model,
-                             &iter);
+                             &iter, i);
               change = 1;
             }
             break;
           }
-          pts = g_list_next(pts);
+          i++;
         }
       }
     }
-    items = g_list_next(items);
   }
+  g_list_free_full(items, (GDestroyNotify)gtk_tree_path_free);
+  items = NULL;
 
   if(change)
   {
-    dt_dev_add_masks_history_item(darktable.develop, NULL, FALSE);
-    dt_masks_update_image(darktable.develop);
+    _add_masks_history_item(lm);
+
     dt_control_queue_redraw_center();
   }
 }
@@ -456,61 +652,49 @@ static void _tree_difference(GtkButton *button, dt_lib_module_t *self)
   GtkTreeModel *model = gtk_tree_view_get_model(GTK_TREE_VIEW(lm->treeview));
   GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(lm->treeview));
   int change = 0;
-  GList *items = g_list_first(gtk_tree_selection_get_selected_rows(selection, NULL));
-  while(items)
+  GList *items = gtk_tree_selection_get_selected_rows(selection, NULL);
+  for(const GList *items_iter = items; items_iter; items_iter = g_list_next(items_iter))
   {
-    GtkTreePath *item = (GtkTreePath *)items->data;
+    GtkTreePath *item = (GtkTreePath *)items_iter->data;
     GtkTreeIter iter;
     if(gtk_tree_model_get_iter(model, &iter, item))
     {
-      GValue gv = {
-        0,
-      };
-      gtk_tree_model_get_value(model, &iter, TREE_GROUPID, &gv);
-      int grid = g_value_get_int(&gv);
-      g_value_unset(&gv);
-      GValue gv3 = {
-        0,
-      };
-      gtk_tree_model_get_value(model, &iter, TREE_FORMID, &gv3);
-      int id = g_value_get_int(&gv3);
-      g_value_unset(&gv3);
+      int grid = -1;
+      int id = -1;
+      _lib_masks_get_values(model, &iter, NULL, &grid, &id);
+
       dt_masks_form_t *grp = dt_masks_get_from_id(darktable.develop, grid);
       if(grp && (grp->type & DT_MASKS_GROUP))
       {
+        int i = 0;
         // we search the entry to inverse
-        GList *pts = g_list_first(grp->points);
-        while(pts)
+        for(const GList *pts = grp->points; pts; pts = g_list_next(pts))
         {
-          dt_masks_point_group_t *pt = (dt_masks_point_group_t *)pts->data;
+          dt_masks_form_group_t *pt = (dt_masks_form_group_t *)pts->data;
           if(pt->formid == id)
           {
-            if(!(pt->state & DT_MASKS_STATE_DIFFERENCE))
+            const int old_state = pt->state;
+            apply_operation(pt, DT_MASKS_STATE_DIFFERENCE);
+            if(pt->state != old_state)
             {
-              if(pt->state & DT_MASKS_STATE_UNION)
-                pt->state &= ~DT_MASKS_STATE_UNION;
-              else if(pt->state & DT_MASKS_STATE_INTERSECTION)
-                pt->state &= ~DT_MASKS_STATE_INTERSECTION;
-              else if(pt->state & DT_MASKS_STATE_EXCLUSION)
-                pt->state &= ~DT_MASKS_STATE_EXCLUSION;
-              pt->state |= DT_MASKS_STATE_DIFFERENCE;
               _set_iter_name(lm, dt_masks_get_from_id(darktable.develop, id), pt->state, pt->opacity, model,
-                             &iter);
+                             &iter, i);
               change = 1;
             }
             break;
           }
-          pts = g_list_next(pts);
+          i++;
         }
       }
     }
-    items = g_list_next(items);
   }
+  g_list_free_full(items, (GDestroyNotify)gtk_tree_path_free);
+  items = NULL;
 
   if(change)
   {
-    dt_dev_add_masks_history_item(darktable.develop, NULL, FALSE);
-    dt_masks_update_image(darktable.develop);
+    _add_masks_history_item(lm);
+
     dt_control_queue_redraw_center();
   }
 }
@@ -523,61 +707,49 @@ static void _tree_exclusion(GtkButton *button, dt_lib_module_t *self)
   GtkTreeModel *model = gtk_tree_view_get_model(GTK_TREE_VIEW(lm->treeview));
   GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(lm->treeview));
   int change = 0;
-  GList *items = g_list_first(gtk_tree_selection_get_selected_rows(selection, NULL));
-  while(items)
+  GList *items = gtk_tree_selection_get_selected_rows(selection, NULL);
+  for(const GList *items_iter = items; items_iter; items_iter = g_list_next(items_iter))
   {
-    GtkTreePath *item = (GtkTreePath *)items->data;
+    GtkTreePath *item = (GtkTreePath *)items_iter->data;
     GtkTreeIter iter;
     if(gtk_tree_model_get_iter(model, &iter, item))
     {
-      GValue gv = {
-        0,
-      };
-      gtk_tree_model_get_value(model, &iter, TREE_GROUPID, &gv);
-      int grid = g_value_get_int(&gv);
-      g_value_unset(&gv);
-      GValue gv3 = {
-        0,
-      };
-      gtk_tree_model_get_value(model, &iter, TREE_FORMID, &gv3);
-      int id = g_value_get_int(&gv3);
-      g_value_unset(&gv3);
+      int grid = -1;
+      int id = -1;
+      _lib_masks_get_values(model, &iter, NULL, &grid, &id);
+
       dt_masks_form_t *grp = dt_masks_get_from_id(darktable.develop, grid);
       if(grp && (grp->type & DT_MASKS_GROUP))
       {
+        int i = 0;
         // we search the entry to inverse
-        GList *pts = g_list_first(grp->points);
-        while(pts)
+        for(const GList *pts = grp->points; pts; pts = g_list_next(pts))
         {
-          dt_masks_point_group_t *pt = (dt_masks_point_group_t *)pts->data;
+          dt_masks_form_group_t *pt = (dt_masks_form_group_t *)pts->data;
           if(pt->formid == id)
           {
-            if(!(pt->state & DT_MASKS_STATE_EXCLUSION))
+            const int old_state = pt->state;
+            apply_operation(pt, DT_MASKS_STATE_EXCLUSION);
+            if(pt->state != old_state)
             {
-              if(pt->state & DT_MASKS_STATE_DIFFERENCE)
-                pt->state &= ~DT_MASKS_STATE_DIFFERENCE;
-              else if(pt->state & DT_MASKS_STATE_INTERSECTION)
-                pt->state &= ~DT_MASKS_STATE_INTERSECTION;
-              else if(pt->state & DT_MASKS_STATE_UNION)
-                pt->state &= ~DT_MASKS_STATE_UNION;
-              pt->state |= DT_MASKS_STATE_EXCLUSION;
               _set_iter_name(lm, dt_masks_get_from_id(darktable.develop, id), pt->state, pt->opacity, model,
-                             &iter);
+                             &iter, i);
               change = 1;
             }
             break;
           }
-          pts = g_list_next(pts);
+          i++;
         }
       }
     }
-    items = g_list_next(items);
   }
+  g_list_free_full(items, (GDestroyNotify)gtk_tree_path_free);
+  items = NULL;
 
   if(change)
   {
-    dt_dev_add_masks_history_item(darktable.develop, NULL, FALSE);
-    dt_masks_update_image(darktable.develop);
+    _add_masks_history_item(lm);
+
     dt_control_queue_redraw_center();
   }
 }
@@ -590,61 +762,49 @@ static void _tree_union(GtkButton *button, dt_lib_module_t *self)
   GtkTreeModel *model = gtk_tree_view_get_model(GTK_TREE_VIEW(lm->treeview));
   GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(lm->treeview));
   int change = 0;
-  GList *items = g_list_first(gtk_tree_selection_get_selected_rows(selection, NULL));
-  while(items)
+  GList *items = gtk_tree_selection_get_selected_rows(selection, NULL);
+  for(const GList *items_iter = items; items_iter; items_iter = g_list_next(items_iter))
   {
-    GtkTreePath *item = (GtkTreePath *)items->data;
+    GtkTreePath *item = (GtkTreePath *)items_iter->data;
     GtkTreeIter iter;
     if(gtk_tree_model_get_iter(model, &iter, item))
     {
-      GValue gv = {
-        0,
-      };
-      gtk_tree_model_get_value(model, &iter, TREE_GROUPID, &gv);
-      int grid = g_value_get_int(&gv);
-      g_value_unset(&gv);
-      GValue gv3 = {
-        0,
-      };
-      gtk_tree_model_get_value(model, &iter, TREE_FORMID, &gv3);
-      int id = g_value_get_int(&gv3);
-      g_value_unset(&gv3);
+      int grid = -1;
+      int id = -1;
+      _lib_masks_get_values(model, &iter, NULL, &grid, &id);
+
       dt_masks_form_t *grp = dt_masks_get_from_id(darktable.develop, grid);
       if(grp && (grp->type & DT_MASKS_GROUP))
       {
+        int i = 0;
         // we search the entry to inverse
-        GList *pts = g_list_first(grp->points);
-        while(pts)
+        for(const GList *pts = grp->points; pts; pts = g_list_next(pts))
         {
-          dt_masks_point_group_t *pt = (dt_masks_point_group_t *)pts->data;
+          dt_masks_form_group_t *pt = (dt_masks_form_group_t *)pts->data;
           if(pt->formid == id)
           {
-            if(!(pt->state & DT_MASKS_STATE_UNION))
+            const int old_state = pt->state;
+            apply_operation(pt, DT_MASKS_STATE_UNION);
+            if(pt->state != old_state)
             {
-              if(pt->state & DT_MASKS_STATE_DIFFERENCE)
-                pt->state &= ~DT_MASKS_STATE_DIFFERENCE;
-              else if(pt->state & DT_MASKS_STATE_INTERSECTION)
-                pt->state &= ~DT_MASKS_STATE_INTERSECTION;
-              else if(pt->state & DT_MASKS_STATE_EXCLUSION)
-                pt->state &= ~DT_MASKS_STATE_EXCLUSION;
-              pt->state |= DT_MASKS_STATE_UNION;
               _set_iter_name(lm, dt_masks_get_from_id(darktable.develop, id), pt->state, pt->opacity, model,
-                             &iter);
+                             &iter, i);
               change = 1;
             }
             break;
           }
-          pts = g_list_next(pts);
+          i++;
         }
       }
     }
-    items = g_list_next(items);
   }
+  g_list_free_full(items, (GDestroyNotify)gtk_tree_path_free);
+  items = NULL;
 
   if(change)
   {
-    dt_dev_add_masks_history_item(darktable.develop, NULL, FALSE);
-    dt_masks_update_image(darktable.develop);
+    _add_masks_history_item(lm);
+
     dt_control_queue_redraw_center();
   }
 }
@@ -660,33 +820,26 @@ static void _tree_moveup(GtkButton *button, dt_lib_module_t *self)
   GtkTreeModel *model = gtk_tree_view_get_model(GTK_TREE_VIEW(lm->treeview));
   GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(lm->treeview));
   lm->gui_reset = 1;
-  GList *items = g_list_first(gtk_tree_selection_get_selected_rows(selection, NULL));
-  while(items)
+  GList *items = gtk_tree_selection_get_selected_rows(selection, NULL);
+  for(const GList *items_iter = items; items_iter; items_iter = g_list_next(items_iter))
   {
-    GtkTreePath *item = (GtkTreePath *)items->data;
+    GtkTreePath *item = (GtkTreePath *)items_iter->data;
     GtkTreeIter iter;
     if(gtk_tree_model_get_iter(model, &iter, item))
     {
-      GValue gv = {
-        0,
-      };
-      gtk_tree_model_get_value(model, &iter, TREE_GROUPID, &gv);
-      int grid = g_value_get_int(&gv);
-      g_value_unset(&gv);
-      GValue gv3 = {
-        0,
-      };
-      gtk_tree_model_get_value(model, &iter, TREE_FORMID, &gv3);
-      int id = g_value_get_int(&gv3);
-      g_value_unset(&gv3);
+      int grid = -1;
+      int id = -1;
+      _lib_masks_get_values(model, &iter, NULL, &grid, &id);
 
-      dt_masks_form_move(dt_masks_get_from_id(darktable.develop, grid), id, 1);
+      dt_masks_form_move(dt_masks_get_from_id(darktable.develop, grid), id, 0);
     }
-    items = g_list_next(items);
   }
+  g_list_free_full(items, (GDestroyNotify)gtk_tree_path_free);
+  items = NULL;
+
   lm->gui_reset = 0;
   _lib_masks_recreate_list(self);
-  dt_masks_update_image(darktable.develop);
+
 }
 
 static void _tree_movedown(GtkButton *button, dt_lib_module_t *self)
@@ -700,34 +853,28 @@ static void _tree_movedown(GtkButton *button, dt_lib_module_t *self)
   GtkTreeModel *model = gtk_tree_view_get_model(GTK_TREE_VIEW(lm->treeview));
   GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(lm->treeview));
   lm->gui_reset = 1;
-  GList *items = g_list_first(gtk_tree_selection_get_selected_rows(selection, NULL));
-  while(items)
+  GList *items = gtk_tree_selection_get_selected_rows(selection, NULL);
+  for(const GList *items_iter = items; items_iter; items_iter = g_list_next(items_iter))
   {
-    GtkTreePath *item = (GtkTreePath *)items->data;
+    GtkTreePath *item = (GtkTreePath *)items_iter->data;
     GtkTreeIter iter;
     if(gtk_tree_model_get_iter(model, &iter, item))
     {
-      GValue gv = {
-        0,
-      };
-      gtk_tree_model_get_value(model, &iter, TREE_GROUPID, &gv);
-      int grid = g_value_get_int(&gv);
-      g_value_unset(&gv);
-      GValue gv3 = {
-        0,
-      };
-      gtk_tree_model_get_value(model, &iter, TREE_FORMID, &gv3);
-      int id = g_value_get_int(&gv3);
-      g_value_unset(&gv3);
+      int grid = -1;
+      int id = -1;
+      _lib_masks_get_values(model, &iter, NULL, &grid, &id);
 
-      dt_masks_form_move(dt_masks_get_from_id(darktable.develop, grid), id, 0);
+      dt_masks_form_move(dt_masks_get_from_id(darktable.develop, grid), id, 1);
     }
-    items = g_list_next(items);
   }
+  g_list_free_full(items, (GDestroyNotify)gtk_tree_path_free);
+  items = NULL;
+
   lm->gui_reset = 0;
   _lib_masks_recreate_list(self);
-  dt_masks_update_image(darktable.develop);
+
 }
+
 static void _tree_delete_shape(GtkButton *button, dt_lib_module_t *self)
 {
   dt_lib_masks_t *lm = (dt_lib_masks_t *)self->data;
@@ -740,41 +887,28 @@ static void _tree_delete_shape(GtkButton *button, dt_lib_module_t *self)
   GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(lm->treeview));
   dt_iop_module_t *module = NULL;
   lm->gui_reset = 1;
-  GList *items = g_list_first(gtk_tree_selection_get_selected_rows(selection, NULL));
-  while(items)
+  GList *items = gtk_tree_selection_get_selected_rows(selection, NULL);
+  for(const GList *items_iter = items; items_iter; items_iter = g_list_next(items_iter))
   {
-    GtkTreePath *item = (GtkTreePath *)items->data;
+    GtkTreePath *item = (GtkTreePath *)items_iter->data;
     GtkTreeIter iter;
     if(gtk_tree_model_get_iter(model, &iter, item))
     {
-      GValue gv = {
-        0,
-      };
-      gtk_tree_model_get_value(model, &iter, TREE_GROUPID, &gv);
-      int grid = g_value_get_int(&gv);
-      g_value_unset(&gv);
-      GValue gv3 = {
-        0,
-      };
-      gtk_tree_model_get_value(model, &iter, TREE_FORMID, &gv3);
-      int id = g_value_get_int(&gv3);
-      g_value_unset(&gv3);
-      GValue gv2 = {
-        0,
-      };
-      gtk_tree_model_get_value(model, &iter, TREE_MODULE, &gv2);
-      module = NULL;
-      if(G_VALUE_TYPE(&gv2) == G_TYPE_POINTER) module = (dt_iop_module_t *)g_value_get_pointer(&gv2);
-      g_value_unset(&gv2);
+      int grid = -1;
+      int id = -1;
+      _lib_masks_get_values(model, &iter, &module, &grid, &id);
 
-      dt_masks_form_remove(module, dt_masks_get_from_id(darktable.develop, grid),
+      dt_masks_form_delete(module, dt_masks_get_from_id(darktable.develop, grid),
                            dt_masks_get_from_id(darktable.develop, id));
     }
-    items = g_list_next(items);
   }
+  g_list_free_full(items, (GDestroyNotify)gtk_tree_path_free);
+  items = NULL;
+
   lm->gui_reset = 0;
   _lib_masks_recreate_list(self);
 }
+
 static void _tree_duplicate_shape(GtkButton *button, dt_lib_module_t *self)
 {
   dt_lib_masks_t *lm = (dt_lib_masks_t *)self->data;
@@ -782,46 +916,38 @@ static void _tree_duplicate_shape(GtkButton *button, dt_lib_module_t *self)
   // we get the selected node
   GtkTreeModel *model = gtk_tree_view_get_model(GTK_TREE_VIEW(lm->treeview));
   GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(lm->treeview));
-  GList *items = g_list_first(gtk_tree_selection_get_selected_rows(selection, NULL));
-  if(!items) return;
+  GList *items = gtk_tree_selection_get_selected_rows(selection, NULL);
+  if(IS_NULL_PTR(items)) return;
   GtkTreePath *item = (GtkTreePath *)items->data;
   GtkTreeIter iter;
   if(gtk_tree_model_get_iter(model, &iter, item))
   {
-    GValue gv3 = {
-      0,
-    };
-    gtk_tree_model_get_value(model, &iter, TREE_FORMID, &gv3);
-    int id = g_value_get_int(&gv3);
-    g_value_unset(&gv3);
+    int id = -1;
+    _lib_masks_get_values(model, &iter, NULL, NULL, &id);
 
-    int nid = dt_masks_form_duplicate(darktable.develop, id);
-    if(nid <= 0) return;
-    dt_dev_masks_selection_change(darktable.develop, nid, TRUE);
-    //_lib_masks_recreate_list(self);
+    const int nid = dt_masks_form_duplicate(darktable.develop, id);
+    if(nid > 0)
+    {
+      dt_dev_masks_selection_change(darktable.develop, NULL, nid, TRUE);
+      //_lib_masks_recreate_list(self);
+    }
   }
+  g_list_free_full(items, (GDestroyNotify)gtk_tree_path_free);
+  items = NULL;
 }
-static void _tree_cell_editing_started(GtkCellRenderer *cell, GtkCellEditable *editable, const gchar *path,
-                                       gpointer data)
-{
-  dt_control_key_accelerators_off(darktable.control);
-}
+
 static void _tree_cell_edited(GtkCellRendererText *cell, gchar *path_string, gchar *new_text,
                               dt_lib_module_t *self)
 {
-  dt_control_key_accelerators_on(darktable.control);
   dt_lib_masks_t *lm = (dt_lib_masks_t *)self->data;
   GtkTreeModel *model = gtk_tree_view_get_model(GTK_TREE_VIEW(lm->treeview));
   GtkTreeIter iter;
   if(!gtk_tree_model_get_iter_from_string(model, &iter, path_string)) return;
-  GValue gv3 = {
-    0,
-  };
-  gtk_tree_model_get_value(model, &iter, TREE_FORMID, &gv3);
-  int id = g_value_get_int(&gv3);
-  g_value_unset(&gv3);
+
+  int id = -1;
+  _lib_masks_get_values(model, &iter, NULL, NULL, &id);
   dt_masks_form_t *form = dt_masks_get_from_id(darktable.develop, id);
-  if(!form) return;
+  if(IS_NULL_PTR(form)) return;
 
   // we want to make sure that the new name is not an empty string. else this would convert
   // in the xmp file into "<rdf:li/>" which produces problems. we use a single whitespace
@@ -831,10 +957,7 @@ static void _tree_cell_edited(GtkCellRendererText *cell, gchar *path_string, gch
   // first, we need to update the mask name
 
   g_strlcpy(form->name, text, sizeof(form->name));
-  dt_dev_add_masks_history_item(darktable.develop, NULL, FALSE);
-
-  // and we update the cell text
-  _set_iter_name(lm, form, 0, 1.0f, model, &iter);
+  dt_dev_add_history_item(darktable.develop, NULL, FALSE, TRUE);
 }
 
 static void _tree_selection_change(GtkTreeSelection *selection, dt_lib_masks_t *self)
@@ -844,7 +967,7 @@ static void _tree_selection_change(GtkTreeSelection *selection, dt_lib_masks_t *
   dt_masks_reset_show_masks_icons();
 
   // if selection empty, we hide all
-  int nb = gtk_tree_selection_count_selected_rows(selection);
+  const int nb = gtk_tree_selection_count_selected_rows(selection);
   if(nb == 0)
   {
     dt_masks_change_form_gui(NULL);
@@ -855,29 +978,21 @@ static void _tree_selection_change(GtkTreeSelection *selection, dt_lib_masks_t *
   // else, we create a new form group with the selection and display it
   GtkTreeModel *model = gtk_tree_view_get_model(GTK_TREE_VIEW(self->treeview));
   dt_masks_form_t *grp = dt_masks_create(DT_MASKS_GROUP);
-  GList *items = g_list_first(gtk_tree_selection_get_selected_rows(selection, NULL));
-  while(items)
+  GList *items = gtk_tree_selection_get_selected_rows(selection, NULL);
+  for(const GList *items_iter = items; items_iter; items_iter = g_list_next(items_iter))
   {
-    GtkTreePath *item = (GtkTreePath *)items->data;
+    GtkTreePath *item = (GtkTreePath *)items_iter->data;
     GtkTreeIter iter;
     if(gtk_tree_model_get_iter(model, &iter, item))
     {
-      GValue gv = {
-        0,
-      };
-      gtk_tree_model_get_value(model, &iter, TREE_GROUPID, &gv);
-      int grid = g_value_get_int(&gv);
-      g_value_unset(&gv);
-      GValue gv2 = {
-        0,
-      };
-      gtk_tree_model_get_value(model, &iter, TREE_FORMID, &gv2);
-      int id = g_value_get_int(&gv2);
-      g_value_unset(&gv2);
+      int grid = -1;
+      int id = -1;
+      _lib_masks_get_values(model, &iter, NULL, &grid, &id);
+
       dt_masks_form_t *form = dt_masks_get_from_id(darktable.develop, id);
       if(form)
       {
-        dt_masks_point_group_t *fpt = (dt_masks_point_group_t *)malloc(sizeof(dt_masks_point_group_t));
+        dt_masks_form_group_t *fpt = (dt_masks_form_group_t *)malloc(sizeof(dt_masks_form_group_t));
         fpt->formid = id;
         fpt->parentid = grid;
         fpt->state = DT_MASKS_STATE_USE;
@@ -886,13 +1001,11 @@ static void _tree_selection_change(GtkTreeSelection *selection, dt_lib_masks_t *
         // we eventually set the "show masks" icon of iops
         if(nb == 1 && (form->type & DT_MASKS_GROUP))
         {
-          GValue gv2 = {
-            0,
-          };
-          gtk_tree_model_get_value(model, &iter, TREE_MODULE, &gv2);
-          dt_iop_module_t *module = g_value_peek_pointer(&gv2);
-          g_value_unset(&gv2);
-          if(module && (module->flags() & IOP_FLAGS_SUPPORTS_BLENDING)
+          dt_iop_module_t *module = NULL;
+          _lib_masks_get_values(model, &iter, &module, NULL, NULL);
+
+          if(module && module->blend_data
+             && (module->flags() & IOP_FLAGS_SUPPORTS_BLENDING)
              && !(module->flags() & IOP_FLAGS_NO_MASKS))
           {
             dt_iop_gui_blend_data_t *bd = (dt_iop_gui_blend_data_t *)module->blend_data;
@@ -903,8 +1016,10 @@ static void _tree_selection_change(GtkTreeSelection *selection, dt_lib_masks_t *
         }
       }
     }
-    items = g_list_next(items);
   }
+  g_list_free_full(items, (GDestroyNotify)gtk_tree_path_free);
+  items = NULL;
+
   dt_masks_form_t *grp2 = dt_masks_create(DT_MASKS_GROUP);
   grp2->formid = 0;
   dt_masks_group_ungroup(grp2, grp);
@@ -913,9 +1028,206 @@ static void _tree_selection_change(GtkTreeSelection *selection, dt_lib_masks_t *
   dt_control_queue_redraw_center();
 }
 
+static GtkWidget *_tree_context_menu(GtkTreeSelection *selection, GtkTreeModel *model,
+                                     dt_lib_module_t *self, dt_iop_module_t *module)
+{
+  GtkTreeIter iter;
+  GtkMenuShell *menu = GTK_MENU_SHELL(gtk_menu_new());
+  GtkWidget *item;
+
+  // we get all infos from selection
+  const int nb = gtk_tree_selection_count_selected_rows(selection);
+  int from_group = 0;
+
+  int grpid = 0;
+  int depth = 0;
+
+  if(nb > 0)
+  {
+    GList *selected = gtk_tree_selection_get_selected_rows(selection, NULL);
+    GtkTreePath *it0 = (GtkTreePath *)selected->data;
+    depth = gtk_tree_path_get_depth(it0);
+    if(nb == 1)
+    {
+      // before freeing the list of selected rows, we check if the form is a group or not
+      if(gtk_tree_model_get_iter(model, &iter, it0))
+      {
+        _lib_masks_get_values(model, &iter, NULL, NULL, &grpid);
+      }
+    }
+    g_list_free_full(selected, (GDestroyNotify)gtk_tree_path_free);
+    selected = NULL;
+  }
+  if(depth > 1) from_group = 1;
+
+  if(nb == 0)
+  {
+    GtkWidget *add_menu = gtk_menu_new();
+    GtkWidget *add_item = gtk_menu_item_new_with_label(_("Add new shape ..."));
+    gtk_menu_item_set_submenu(GTK_MENU_ITEM(add_item), add_menu);
+    gtk_menu_shell_append(menu, add_item);
+
+    item = gtk_menu_item_new_with_label(_("add circle"));
+    g_signal_connect(item, "activate", (GCallback)_tree_add_circle, module);
+    gtk_menu_shell_append(GTK_MENU_SHELL(add_menu), item);
+
+    item = gtk_menu_item_new_with_label(_("add ellipse"));
+    g_signal_connect(item, "activate", (GCallback)_tree_add_ellipse, module);
+    gtk_menu_shell_append(GTK_MENU_SHELL(add_menu), item);
+
+    item = gtk_menu_item_new_with_label(_("add path"));
+    g_signal_connect(item, "activate", (GCallback)_tree_add_polygon, module);
+    gtk_menu_shell_append(GTK_MENU_SHELL(add_menu), item);
+
+    item = gtk_menu_item_new_with_label(_("add gradient"));
+    g_signal_connect(item, "activate", (GCallback)_tree_add_gradient, module);
+    gtk_menu_shell_append(GTK_MENU_SHELL(add_menu), item);
+
+    gtk_menu_shell_append(menu, gtk_separator_menu_item_new());
+  }
+
+  if(nb == 1)
+  {
+    dt_masks_form_t *grp = dt_masks_get_from_id(darktable.develop, grpid);
+    if(grp && (grp->type & DT_MASKS_GROUP))
+    {
+      GtkWidget *add_menu = gtk_menu_new();
+      GtkWidget *add_item = gtk_menu_item_new_with_label(_("Add new shape ..."));
+      gtk_menu_item_set_submenu(GTK_MENU_ITEM(add_item), add_menu);
+      gtk_menu_shell_append(menu, add_item);
+
+      item = gtk_menu_item_new_with_label(_("Add brush"));
+      g_signal_connect(item, "activate", (GCallback)_tree_add_brush, module);
+      gtk_menu_shell_append(GTK_MENU_SHELL(add_menu), item);
+
+      item = gtk_menu_item_new_with_label(_("Add circle"));
+      g_signal_connect(item, "activate", (GCallback)_tree_add_circle, module);
+      gtk_menu_shell_append(GTK_MENU_SHELL(add_menu), item);
+
+      item = gtk_menu_item_new_with_label(_("Add ellipse"));
+      g_signal_connect(item, "activate", (GCallback)_tree_add_ellipse, module);
+      gtk_menu_shell_append(GTK_MENU_SHELL(add_menu), item);
+
+      item = gtk_menu_item_new_with_label(_("Add polygon"));
+      g_signal_connect(item, "activate", (GCallback)_tree_add_polygon, module);
+      gtk_menu_shell_append(GTK_MENU_SHELL(add_menu), item);
+
+      item = gtk_menu_item_new_with_label(_("Add gradient"));
+      g_signal_connect(item, "activate", (GCallback)_tree_add_gradient, module);
+      gtk_menu_shell_append(GTK_MENU_SHELL(add_menu), item);
+
+      // existing forms
+      gboolean has_unused_shapes = FALSE;
+      GtkWidget *menu0 = gtk_menu_new();
+      for(GList *forms = darktable.develop->forms; forms; forms = g_list_next(forms))
+      {
+        dt_masks_form_t *form = (dt_masks_form_t *)forms->data;
+        if((form->type & (DT_MASKS_CLONE|DT_MASKS_NON_CLONE)) || form->formid == grpid)
+        {
+          continue;
+        }
+        char str[10000] = "";
+        const int nbuse = _tree_format_form_usage_label(str, sizeof(str), form, module);
+        if(nbuse == -1) continue;
+
+        // we add the menu entry
+        item = gtk_menu_item_new_with_label(str);
+        g_object_set_data(G_OBJECT(item), "formid", GUINT_TO_POINTER(form->formid));
+        g_object_set_data(G_OBJECT(item), "module", module);
+        g_signal_connect(G_OBJECT(item), "activate", G_CALLBACK(_tree_add_exist), grp);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu0), item);
+        has_unused_shapes = TRUE;
+      }
+
+      if(has_unused_shapes)
+      {
+        item = gtk_menu_item_new_with_label(_("Add shape ..."));
+        gtk_menu_item_set_submenu(GTK_MENU_ITEM(item), menu0);
+        gtk_menu_shell_append(menu, item);
+      }
+    }
+  }
+
+  if(nb > 1 && !from_group)
+  {
+    gtk_menu_shell_append(menu, gtk_separator_menu_item_new());
+    item = gtk_menu_item_new_with_label(_("Group the forms"));
+    g_signal_connect(item, "activate", (GCallback)_tree_group, self);
+    gtk_menu_shell_append(menu, item);
+  }
+
+  if(from_group && depth < 3)
+  {
+    gtk_menu_shell_append(menu, gtk_separator_menu_item_new());
+    item = gtk_menu_item_new_with_label(_("Invert shape"));
+    g_signal_connect(item, "activate", (GCallback)_tree_inverse, self);
+    gtk_menu_shell_append(menu, item);
+    if(nb == 1)
+    {
+      gtk_menu_shell_append(menu, gtk_separator_menu_item_new());
+      item = gtk_menu_item_new_with_label(_("Union"));
+      g_signal_connect(item, "activate", (GCallback)_tree_union, self);
+      gtk_menu_shell_append(menu, item);
+      item = gtk_menu_item_new_with_label(_("Intersection"));
+      g_signal_connect(item, "activate", (GCallback)_tree_intersection, self);
+      gtk_menu_shell_append(menu, item);
+      item = gtk_menu_item_new_with_label(_("Difference"));
+      g_signal_connect(item, "activate", (GCallback)_tree_difference, self);
+      gtk_menu_shell_append(menu, item);
+      item = gtk_menu_item_new_with_label(_("Exclusion"));
+      g_signal_connect(item, "activate", (GCallback)_tree_exclusion, self);
+      gtk_menu_shell_append(menu, item);
+    }
+    gtk_menu_shell_append(menu, gtk_separator_menu_item_new());
+    item = gtk_menu_item_new_with_label(_("Move up"));
+    g_signal_connect(item, "activate", (GCallback)_tree_moveup, self);
+    gtk_menu_shell_append(menu, item);
+    item = gtk_menu_item_new_with_label(_("Move down"));
+    g_signal_connect(item, "activate", (GCallback)_tree_movedown, self);
+    gtk_menu_shell_append(menu, item);
+    gtk_menu_shell_append(menu, gtk_separator_menu_item_new());
+  }
+
+  dt_masks_form_t *grp = dt_masks_get_from_id(darktable.develop, grpid);
+  if(!from_group && !(grp && (grp->type & DT_MASKS_GROUP)) && nb == 1)
+  {
+    item = gtk_menu_item_new_with_label(_("Duplicate shape"));
+    g_signal_connect(item, "activate", (GCallback)_tree_duplicate_shape, self);
+    gtk_menu_shell_append(menu, item);
+    gtk_menu_shell_append(menu, gtk_separator_menu_item_new());
+  }
+  
+  if(!from_group && nb > 0)
+  {
+    if(!(grp && (grp->type & DT_MASKS_GROUP)))
+    {
+      item = gtk_menu_item_new_with_label(_("Delete shape"));
+      g_signal_connect(item, "activate", (GCallback)_tree_delete_shape, self);
+      gtk_menu_shell_append(menu, item);
+    }
+    else
+    {
+      item = gtk_menu_item_new_with_label(_("Delete mask"));
+      g_signal_connect(item, "activate", (GCallback)_tree_delete_shape, self);
+      gtk_menu_shell_append(menu, item);
+    }
+  }
+  else if(nb > 0 && depth < 3)
+  {
+    item = gtk_menu_item_new_with_label(_("Remove shape from mask"));
+    g_signal_connect(item, "activate", (GCallback)_tree_delete_shape, self);
+    gtk_menu_shell_append(menu, item);
+  }
+
+  item = gtk_menu_item_new_with_label(_("Cleanup unused shapes"));
+  g_signal_connect(item, "activate", (GCallback)_tree_cleanup, self);
+  gtk_menu_shell_append(menu, item);
+  
+  return GTK_WIDGET(menu);
+}
+
 static int _tree_button_pressed(GtkWidget *treeview, GdkEventButton *event, dt_lib_module_t *self)
 {
-  // dt_lib_masks_t *lm = (dt_lib_masks_t *)self->data;
   // we first need to adjust selection
   GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(treeview));
   GtkTreeModel *model = gtk_tree_view_get_model(GTK_TREE_VIEW(treeview));
@@ -931,12 +1243,7 @@ static int _tree_button_pressed(GtkWidget *treeview, GdkEventButton *event, dt_l
     // we retrieve the iter and module from path
     if(gtk_tree_model_get_iter(model, &iter, mouse_path))
     {
-      GValue gv = {
-        0,
-      };
-      gtk_tree_model_get_value(model, &iter, TREE_MODULE, &gv);
-      module = g_value_peek_pointer(&gv);
-      g_value_unset(&gv);
+      _lib_masks_get_values(model, &iter, &module, NULL, NULL);
     }
   }
   /* single click with the right mouse button? */
@@ -953,223 +1260,17 @@ static int _tree_button_pressed(GtkWidget *treeview, GdkEventButton *event, dt_l
     // if we are already inside the selection, no change
     if(on_row && !gtk_tree_selection_path_is_selected(selection, mouse_path))
     {
-      if(!(event->state & GDK_CONTROL_MASK)) gtk_tree_selection_unselect_all(selection);
+      if(!dt_modifier_is(event->state, GDK_CONTROL_MASK)) gtk_tree_selection_unselect_all(selection);
       gtk_tree_selection_select_path(selection, mouse_path);
       gtk_tree_path_free(mouse_path);
     }
 
     // and we display the context-menu
-    GtkMenuShell *menu;
-    GtkWidget *item;
-    menu = GTK_MENU_SHELL(gtk_menu_new());
+    GtkWidget *menu = _tree_context_menu(selection, model, self, module);
 
-    // we get all infos from selection
-    int nb = gtk_tree_selection_count_selected_rows(selection);
-    int from_group = 0;
+    gtk_widget_show_all(menu);
 
-    GtkTreePath *it0 = NULL;
-    int depth = 0;
-    if(nb > 0)
-    {
-      it0 = (GtkTreePath *)g_list_nth_data(gtk_tree_selection_get_selected_rows(selection, NULL), 0);
-      depth = gtk_tree_path_get_depth(it0);
-    }
-    if(depth > 1) from_group = 1;
-
-    if(nb == 0)
-    {
-      item = gtk_menu_item_new_with_label(_("add circle"));
-      g_signal_connect(item, "activate", (GCallback)_tree_add_circle, module);
-      gtk_menu_shell_append(menu, item);
-
-      item = gtk_menu_item_new_with_label(_("add ellipse"));
-      g_signal_connect(item, "activate", (GCallback)_tree_add_ellipse, module);
-      gtk_menu_shell_append(menu, item);
-
-      item = gtk_menu_item_new_with_label(_("add path"));
-      g_signal_connect(item, "activate", (GCallback)_tree_add_path, module);
-      gtk_menu_shell_append(menu, item);
-
-      item = gtk_menu_item_new_with_label(_("add gradient"));
-      g_signal_connect(item, "activate", (GCallback)_tree_add_gradient, module);
-      gtk_menu_shell_append(menu, item);
-
-      gtk_menu_shell_append(menu, gtk_separator_menu_item_new());
-    }
-
-    if(nb == 1)
-    {
-      // we check if the form is a group or not
-      int grpid = 0;
-      if(gtk_tree_model_get_iter(model, &iter, it0))
-      {
-        GValue gv = {
-          0,
-        };
-        gtk_tree_model_get_value(model, &iter, TREE_FORMID, &gv);
-        grpid = g_value_get_int(&gv);
-        g_value_unset(&gv);
-      }
-      dt_masks_form_t *grp = dt_masks_get_from_id(darktable.develop, grpid);
-      if(grp && (grp->type & DT_MASKS_GROUP))
-      {
-        item = gtk_menu_item_new_with_label(_("add brush"));
-        g_signal_connect(item, "activate", (GCallback)_tree_add_brush, module);
-        gtk_menu_shell_append(menu, item);
-
-        item = gtk_menu_item_new_with_label(_("add circle"));
-        g_signal_connect(item, "activate", (GCallback)_tree_add_circle, module);
-        gtk_menu_shell_append(menu, item);
-
-        item = gtk_menu_item_new_with_label(_("add ellipse"));
-        g_signal_connect(item, "activate", (GCallback)_tree_add_ellipse, module);
-        gtk_menu_shell_append(menu, item);
-
-        item = gtk_menu_item_new_with_label(_("add path"));
-        g_signal_connect(item, "activate", (GCallback)_tree_add_path, module);
-        gtk_menu_shell_append(menu, item);
-
-        item = gtk_menu_item_new_with_label(_("add gradient"));
-        g_signal_connect(item, "activate", (GCallback)_tree_add_gradient, module);
-        gtk_menu_shell_append(menu, item);
-
-        item = gtk_menu_item_new_with_label(_("add existing shape"));
-        gtk_menu_shell_append(menu, item);
-        gtk_menu_shell_append(menu, gtk_separator_menu_item_new());
-        // existing forms
-        GtkWidget *menu0 = gtk_menu_new();
-        gtk_menu_item_set_submenu(GTK_MENU_ITEM(item), menu0);
-        GList *forms = g_list_first(darktable.develop->forms);
-        while(forms)
-        {
-          dt_masks_form_t *form = (dt_masks_form_t *)forms->data;
-          if((form->type & (DT_MASKS_CLONE|DT_MASKS_NON_CLONE)) || form->formid == grpid)
-          {
-            forms = g_list_next(forms);
-            continue;
-          }
-          char str[10000] = "";
-          g_strlcat(str, form->name, sizeof(str));
-          int nbuse = 0;
-
-          // we search were this form is used
-          GList *modules = g_list_first(darktable.develop->iop);
-          while(modules)
-          {
-            dt_iop_module_t *m = (dt_iop_module_t *)modules->data;
-            dt_masks_form_t *grp = dt_masks_get_from_id(m->dev, m->blend_params->mask_id);
-            if(grp && (grp->type & DT_MASKS_GROUP))
-            {
-              GList *pts = g_list_first(grp->points);
-              while(pts)
-              {
-                dt_masks_point_group_t *pt = (dt_masks_point_group_t *)pts->data;
-                if(pt->formid == form->formid)
-                {
-                  if(m == module)
-                  {
-                    nbuse = -1;
-                    break;
-                  }
-                  if(nbuse == 0) g_strlcat(str, " (", sizeof(str));
-                  g_strlcat(str, " ", sizeof(str));
-                  gchar *module_label = dt_history_item_get_name(m);
-                  g_strlcat(str, module_label, sizeof(str));
-                  g_free(module_label);
-                  nbuse++;
-                }
-                pts = g_list_next(pts);
-              }
-            }
-            modules = g_list_next(modules);
-          }
-          if(nbuse != -1)
-          {
-            if(nbuse > 0) g_strlcat(str, " )", sizeof(str));
-
-            // we add the menu entry
-            item = gtk_menu_item_new_with_label(str);
-            g_object_set_data(G_OBJECT(item), "formid", GUINT_TO_POINTER(form->formid));
-            g_signal_connect(G_OBJECT(item), "activate", G_CALLBACK(_tree_add_exist), grp);
-            gtk_menu_shell_append(menu, item);
-          }
-
-          forms = g_list_next(forms);
-        }
-      }
-    }
-
-    if(!from_group && nb > 0)
-    {
-      if(nb == 1)
-      {
-        item = gtk_menu_item_new_with_label(_("duplicate this shape"));
-        g_signal_connect(item, "activate", (GCallback)_tree_duplicate_shape, self);
-        gtk_menu_shell_append(menu, item);
-      }
-      item = gtk_menu_item_new_with_label(_("delete this shape"));
-      g_signal_connect(item, "activate", (GCallback)_tree_delete_shape, self);
-      gtk_menu_shell_append(menu, item);
-    }
-    else if(nb > 0 && depth < 3)
-    {
-      item = gtk_menu_item_new_with_label(_("remove from group"));
-      g_signal_connect(item, "activate", (GCallback)_tree_delete_shape, self);
-      gtk_menu_shell_append(menu, item);
-    }
-
-    if(nb > 1 && !from_group)
-    {
-      gtk_menu_shell_append(menu, gtk_separator_menu_item_new());
-      item = gtk_menu_item_new_with_label(_("group the forms"));
-      g_signal_connect(item, "activate", (GCallback)_tree_group, self);
-      gtk_menu_shell_append(menu, item);
-    }
-
-
-    if(from_group && depth < 3)
-    {
-      gtk_menu_shell_append(menu, gtk_separator_menu_item_new());
-      item = gtk_menu_item_new_with_label(_("use inversed shape"));
-      g_signal_connect(item, "activate", (GCallback)_tree_inverse, self);
-      gtk_menu_shell_append(menu, item);
-      if(nb == 1)
-      {
-        gtk_menu_shell_append(menu, gtk_separator_menu_item_new());
-        item = gtk_menu_item_new_with_label(_("mode : union"));
-        g_signal_connect(item, "activate", (GCallback)_tree_union, self);
-        gtk_menu_shell_append(menu, item);
-        item = gtk_menu_item_new_with_label(_("mode : intersection"));
-        g_signal_connect(item, "activate", (GCallback)_tree_intersection, self);
-        gtk_menu_shell_append(menu, item);
-        item = gtk_menu_item_new_with_label(_("mode : difference"));
-        g_signal_connect(item, "activate", (GCallback)_tree_difference, self);
-        gtk_menu_shell_append(menu, item);
-        item = gtk_menu_item_new_with_label(_("mode : exclusion"));
-        g_signal_connect(item, "activate", (GCallback)_tree_exclusion, self);
-        gtk_menu_shell_append(menu, item);
-      }
-      gtk_menu_shell_append(menu, gtk_separator_menu_item_new());
-      item = gtk_menu_item_new_with_label(_("move up"));
-      g_signal_connect(item, "activate", (GCallback)_tree_moveup, self);
-      gtk_menu_shell_append(menu, item);
-      item = gtk_menu_item_new_with_label(_("move down"));
-      g_signal_connect(item, "activate", (GCallback)_tree_movedown, self);
-      gtk_menu_shell_append(menu, item);
-    }
-
-    gtk_menu_shell_append(menu, gtk_separator_menu_item_new());
-    item = gtk_menu_item_new_with_label(_("cleanup unused shapes"));
-    g_signal_connect(item, "activate", (GCallback)_tree_cleanup, self);
-    gtk_menu_shell_append(menu, item);
-
-    gtk_widget_show_all(GTK_WIDGET(menu));
-
-#if GTK_CHECK_VERSION(3, 22, 0)
     gtk_menu_popup_at_pointer(GTK_MENU(menu), (GdkEvent *)event);
-#else
-    gtk_menu_popup(GTK_MENU(menu), NULL, NULL, NULL, NULL, 0, gdk_event_get_time((GdkEvent *)event));
-#endif
 
     return 1;
   }
@@ -1194,10 +1295,11 @@ static gboolean _tree_restrict_select(GtkTreeSelection *selection, GtkTreeModel 
   int *indices = gtk_tree_path_get_indices(path);
   int depth = gtk_tree_path_get_depth(path);
 
-  GList *items = g_list_first(gtk_tree_selection_get_selected_rows(selection, NULL));
-  while(items)
+  GList *items = gtk_tree_selection_get_selected_rows(selection, NULL);
+  GList *items_iter = items;
+  while(items_iter)
   {
-    GtkTreePath *item = (GtkTreePath *)items->data;
+    GtkTreePath *item = (GtkTreePath *)items_iter->data;
     int dd = gtk_tree_path_get_depth(item);
     int *ii = gtk_tree_path_get_indices(item);
     int ok = 1;
@@ -1210,11 +1312,15 @@ static gboolean _tree_restrict_select(GtkTreeSelection *selection, GtkTreeModel 
     if(!ok)
     {
       gtk_tree_selection_unselect_path(selection, item);
-      items = g_list_first(gtk_tree_selection_get_selected_rows(selection, NULL));
+      g_list_free_full(items, (GDestroyNotify)gtk_tree_path_free);
+      items = NULL;
+      items_iter = items = gtk_tree_selection_get_selected_rows(selection, NULL);
       continue;
     }
-    items = g_list_next(items);
+    items_iter = g_list_next(items_iter);
   }
+  g_list_free_full(items, (GDestroyNotify)gtk_tree_path_free);
+  items = NULL;
   return TRUE;
 }
 
@@ -1225,66 +1331,57 @@ static gboolean _tree_query_tooltip(GtkWidget *widget, gint x, gint y, gboolean 
   GtkTreeView *tree_view = GTK_TREE_VIEW(widget);
   GtkTreeModel *model = gtk_tree_view_get_model(tree_view);
   GtkTreePath *path = NULL;
-  gchar *tmp;
-  gboolean show;
-
-  char buffer[512];
+  gchar *tmp = NULL;
+  gboolean show = FALSE;
 
   if(!gtk_tree_view_get_tooltip_context(tree_view, &x, &y, keyboard_tip, &model, &path, &iter)) return FALSE;
 
   gtk_tree_model_get(model, &iter, TREE_IC_USED_VISIBLE, &show, TREE_USED_TEXT, &tmp, -1);
-  if(!show) return FALSE;
-
-  g_strlcpy(buffer, tmp, sizeof(buffer));
-  gtk_tooltip_set_markup(tooltip, buffer);
-
-  gtk_tree_view_set_tooltip_row(tree_view, tooltip, path);
+  if(show)
+  {
+    gtk_tooltip_set_markup(tooltip, tmp);
+    gtk_tree_view_set_tooltip_row(tree_view, tooltip, path);
+  }
 
   gtk_tree_path_free(path);
-  g_free(tmp);
+  dt_free(tmp);
 
-  return TRUE;
+  return show;
 }
 
-static int _is_form_used(int formid, dt_masks_form_t *grp, char *text, size_t text_length)
+static void _is_form_used(int formid, dt_masks_form_t *grp, char *text, size_t text_length, int *nb)
 {
-  int nb = 0;
-  if(!grp)
+  if(IS_NULL_PTR(grp))
   {
-    GList *forms = g_list_first(darktable.develop->forms);
-    while(forms)
+    for(const GList *forms = darktable.develop->forms; forms; forms = g_list_next(forms))
     {
       dt_masks_form_t *form = (dt_masks_form_t *)forms->data;
-      if(form->type & DT_MASKS_GROUP) nb += _is_form_used(formid, form, text, text_length);
-      forms = g_list_next(forms);
+      if(form->type & DT_MASKS_GROUP) _is_form_used(formid, form, text, text_length, nb);
     }
   }
   else if(grp->type & DT_MASKS_GROUP)
   {
-    GList *points = g_list_first(grp->points);
-    while(points)
+    for(const GList *points = grp->points; points; points = g_list_next(points))
     {
-      dt_masks_point_group_t *point = (dt_masks_point_group_t *)points->data;
+      dt_masks_form_group_t *point = (dt_masks_form_group_t *)points->data;
       dt_masks_form_t *form = dt_masks_get_from_id(darktable.develop, point->formid);
       if(form)
       {
         if(point->formid == formid)
         {
-          nb++;
-          if(nb > 1) g_strlcat(text, "\n", text_length);
+          (*nb)++;
+          if(*nb > 1) g_strlcat(text, "\n", text_length);
           g_strlcat(text, grp->name, text_length);
         }
-        if(form->type & DT_MASKS_GROUP) nb += _is_form_used(formid, form, text, text_length);
+        if(form->type & DT_MASKS_GROUP) _is_form_used(formid, form, text, text_length, nb);
       }
-      points = g_list_next(points);
     }
   }
-  return nb;
 }
 
 static void _lib_masks_list_recurs(GtkTreeStore *treestore, GtkTreeIter *toplevel, dt_masks_form_t *form,
                                    int grp_id, dt_iop_module_t *module, int gstate, float opacity,
-                                   dt_lib_masks_t *lm)
+                                   dt_lib_masks_t *lm, int index)
 {
   if(form->type & (DT_MASKS_CLONE|DT_MASKS_NON_CLONE)) return;
   // we create the text entry
@@ -1307,8 +1404,8 @@ static void _lib_masks_list_recurs(GtkTreeStore *treestore, GtkTreeIter *topleve
   int nbuse = 0;
   if(grp_id == 0)
   {
-    nbuse = _is_form_used(form->formid, NULL, str2, sizeof(str2));
-    if(nbuse > 0) icuse = lm->ic_used;
+    _is_form_used(form->formid, NULL, str2, sizeof(str2), &nbuse);
+    if(nbuse > 0) icuse = lm->ic_wired;
   }
 
   if(!(form->type & DT_MASKS_GROUP))
@@ -1318,18 +1415,17 @@ static void _lib_masks_list_recurs(GtkTreeStore *treestore, GtkTreeIter *topleve
     gtk_tree_store_append(treestore, &child, toplevel);
     gtk_tree_store_set(treestore, &child, TREE_TEXT, str, TREE_MODULE, module, TREE_GROUPID, grp_id,
                        TREE_FORMID, form->formid, TREE_EDITABLE, (grp_id == 0), TREE_IC_OP, icop,
-                       TREE_IC_OP_VISIBLE, (icop != NULL), TREE_IC_INVERSE, icinv, TREE_IC_INVERSE_VISIBLE,
-                       (icinv != NULL), TREE_IC_USED, icuse, TREE_IC_USED_VISIBLE, (nbuse > 0),
+                       TREE_IC_OP_VISIBLE, (!IS_NULL_PTR(icop)), TREE_IC_INVERSE, icinv, TREE_IC_INVERSE_VISIBLE,
+                       (!IS_NULL_PTR(icinv)), TREE_IC_USED, icuse, TREE_IC_USED_VISIBLE, (nbuse > 0),
                        TREE_USED_TEXT, str2, -1);
-    _set_iter_name(lm, form, gstate, opacity, GTK_TREE_MODEL(treestore), &child);
+    _set_iter_name(lm, form, gstate, opacity, GTK_TREE_MODEL(treestore), &child, index);
   }
   else
   {
     // we first check if it's a "module" group or not
     if(grp_id == 0 && !module)
     {
-      GList *iops = g_list_first(darktable.develop->iop);
-      while(iops)
+      for(const GList *iops = darktable.develop->iop; iops; iops = g_list_next(iops))
       {
         dt_iop_module_t *iop = (dt_iop_module_t *)iops->data;
         if((iop->flags() & IOP_FLAGS_SUPPORTS_BLENDING) && !(iop->flags() & IOP_FLAGS_NO_MASKS)
@@ -1338,7 +1434,6 @@ static void _lib_masks_list_recurs(GtkTreeStore *treestore, GtkTreeIter *topleve
           module = iop;
           break;
         }
-        iops = g_list_next(iops);
       }
     }
 
@@ -1347,33 +1442,104 @@ static void _lib_masks_list_recurs(GtkTreeStore *treestore, GtkTreeIter *topleve
     gtk_tree_store_append(treestore, &child, toplevel);
     gtk_tree_store_set(treestore, &child, TREE_TEXT, str, TREE_MODULE, module, TREE_GROUPID, grp_id,
                        TREE_FORMID, form->formid, TREE_EDITABLE, (grp_id == 0), TREE_IC_OP, icop,
-                       TREE_IC_OP_VISIBLE, (icop != NULL), TREE_IC_INVERSE, icinv, TREE_IC_INVERSE_VISIBLE,
-                       (icinv != NULL), TREE_IC_USED, icuse, TREE_IC_USED_VISIBLE, (nbuse > 0),
+                       TREE_IC_OP_VISIBLE, (!IS_NULL_PTR(icop)), TREE_IC_INVERSE, icinv, TREE_IC_INVERSE_VISIBLE,
+                       (!IS_NULL_PTR(icinv)), TREE_IC_USED, icuse, TREE_IC_USED_VISIBLE, (nbuse > 0),
                        TREE_USED_TEXT, str2, -1);
-    _set_iter_name(lm, form, gstate, opacity, GTK_TREE_MODEL(treestore), &child);
+    _set_iter_name(lm, form, gstate, opacity, GTK_TREE_MODEL(treestore), &child, index);
+
+    index = 0;
     // we add all nodes to the tree
-    GList *forms = g_list_first(form->points);
-    while(forms)
+    for(const GList *forms = form->points; forms; forms = g_list_next(forms))
     {
-      dt_masks_point_group_t *grpt = (dt_masks_point_group_t *)forms->data;
+      dt_masks_form_group_t *grpt = (dt_masks_form_group_t *)forms->data;
       dt_masks_form_t *f = dt_masks_get_from_id(darktable.develop, grpt->formid);
       if(f)
-        _lib_masks_list_recurs(treestore, &child, f, form->formid, module, grpt->state, grpt->opacity, lm);
-      forms = g_list_next(forms);
+        _lib_masks_list_recurs(treestore, &child, f, form->formid, module, grpt->state, grpt->opacity, lm, index);
+      index++;
     }
   }
+}
+
+gboolean _find_mask_iter_by_values(GtkTreeModel *model, GtkTreeIter *iter,
+                                   const dt_iop_module_t *module, const int formid, const int level)
+{
+  gboolean found = FALSE;
+  do
+  {
+    int fid = -1;
+    dt_iop_module_t *mod;
+    _lib_masks_get_values(model, iter, &mod, NULL, &fid);
+    found = (fid == formid)
+      && ((level == 1)
+          || (IS_NULL_PTR(module) || (mod && (!g_strcmp0(module->op, mod->op)))));
+    if(found) return found;
+    GtkTreeIter child, parent = *iter;
+    if(gtk_tree_model_iter_children(model, &child, &parent))
+    {
+      found = _find_mask_iter_by_values(model, &child, module, formid, level + 1);
+      if(found)
+      {
+        *iter = child;
+        return found;
+      }
+    }
+  } while(gtk_tree_model_iter_next(model, iter));
+  return found;
+}
+
+GList *_lib_masks_get_selected(dt_lib_module_t *self)
+{
+  GList *res = NULL;
+  dt_lib_masks_t *lm = (dt_lib_masks_t *)self->data;
+
+  GtkTreeModel *model = gtk_tree_view_get_model(GTK_TREE_VIEW(lm->treeview));
+
+  GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(lm->treeview));
+
+  GList *items = gtk_tree_selection_get_selected_rows(selection, &model);
+
+  for(GList *items_iter = items; items_iter; items_iter = g_list_next(items_iter))
+  {
+    GtkTreePath *item = (GtkTreePath *)items_iter->data;
+    GtkTreeIter iter;
+    if(gtk_tree_model_get_iter(model, &iter, item))
+    {
+      int fid = -1;
+      int gid = -1;
+      dt_iop_module_t *mod;
+      _lib_masks_get_values(model, &iter, &mod, &gid, &fid);
+      res = g_list_prepend(res, GINT_TO_POINTER(fid));
+      res = g_list_prepend(res, GINT_TO_POINTER(gid));
+      res = g_list_prepend(res, (void *)(mod));
+    }
+  }
+
+  g_list_foreach(items, (GFunc)gtk_tree_path_free, NULL);
+  g_list_free(items);
+  items = NULL;
+
+  return res;
 }
 
 static void _lib_masks_recreate_list(dt_lib_module_t *self)
 {
   /* first destroy all buttons in list */
   dt_lib_masks_t *lm = (dt_lib_masks_t *)self->data;
-  if(!lm) return;
+  if(IS_NULL_PTR(lm)) return;
   if(lm->gui_reset) return;
 
   const int gui_reset = lm->gui_reset;
   lm->gui_reset = 1;
   // if (lm->treeview) gtk_widget_destroy(lm->treeview);
+
+  // if a treeview is already present, let's get the currently selected items
+  // as we are going to recreate the tree.
+  GList *selectids = NULL;
+
+  if(lm->treeview)
+  {
+    selectids = _lib_masks_get_selected(self);
+  }
 
   _lib_masks_inactivate_icons(self);
 
@@ -1384,76 +1550,129 @@ static void _lib_masks_recreate_list(dt_lib_module_t *self)
                                  G_TYPE_BOOLEAN, GDK_TYPE_PIXBUF, G_TYPE_BOOLEAN, G_TYPE_STRING);
 
   // we first add all groups
-  GList *forms = g_list_first(darktable.develop->forms);
-  while(forms)
+  for(const GList *forms = darktable.develop->forms; forms; forms = g_list_next(forms))
   {
     dt_masks_form_t *form = (dt_masks_form_t *)forms->data;
-    if(form->type & DT_MASKS_GROUP) _lib_masks_list_recurs(treestore, NULL, form, 0, NULL, 0, 1.0, lm);
-    forms = g_list_next(forms);
+    if(form->type & DT_MASKS_GROUP) _lib_masks_list_recurs(treestore, NULL, form, 0, NULL, 0, 1.0, lm, 0);
   }
 
   // and we add all forms
-  forms = g_list_first(darktable.develop->forms);
-  while(forms)
+  for(const GList *forms = darktable.develop->forms; forms; forms = g_list_next(forms))
   {
     dt_masks_form_t *form = (dt_masks_form_t *)forms->data;
-    if(!(form->type & DT_MASKS_GROUP)) _lib_masks_list_recurs(treestore, NULL, form, 0, NULL, 0, 1.0, lm);
-    forms = g_list_next(forms);
+    if(!(form->type & DT_MASKS_GROUP)) _lib_masks_list_recurs(treestore, NULL, form, 0, NULL, 0, 1.0, lm, 0);
   }
 
   gtk_tree_view_set_model(GTK_TREE_VIEW(lm->treeview), GTK_TREE_MODEL(treestore));
-  g_object_unref(treestore);
   
+  // select the images as selected in the previous tree
+  if(selectids)
+  {
+    GList *ids = selectids;
+    while(ids)
+    {
+      GtkTreeModel *model = GTK_TREE_MODEL(treestore);
+      dt_iop_module_t *mod = (dt_iop_module_t *)ids->data;
+      ids = g_list_next(ids);
+      // const int gid = GPOINTER_TO_INT(ids->data); // not needed, skip it
+      ids = g_list_next(ids);
+      const int fid = GPOINTER_TO_INT(ids->data);
+      ids = g_list_next(ids);
+
+      GtkTreeIter iter;
+      gtk_tree_model_get_iter_first(model, &iter);
+      // get formid in group for the given module
+      const gboolean found = _find_mask_iter_by_values(model, &iter, mod, fid, 1);
+
+      if(found)
+      {
+        GtkTreePath *path = gtk_tree_model_get_path(model, &iter);
+        gtk_tree_view_expand_to_path(GTK_TREE_VIEW(lm->treeview), path);
+        gtk_tree_view_scroll_to_cell(GTK_TREE_VIEW(lm->treeview), path, NULL, TRUE, 0.5, 0.5);
+        gtk_tree_path_free(path);
+        GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(lm->treeview));
+        gtk_tree_selection_select_iter(selection, &iter);
+      }
+    }
+    g_list_free(selectids);
+    selectids = NULL;
+  }
+
+  g_object_unref(treestore);
+
   lm->gui_reset = gui_reset;
+}
+
+static void _lib_masks_update_item(dt_lib_module_t *self, int formid, int parentid, dt_lib_masks_t *lm, GtkTreeModel *model, GtkTreeIter *iter)
+{
+  // we retrieve the forms
+  dt_masks_form_t *form = dt_masks_get_from_id(darktable.develop, formid);
+  if(IS_NULL_PTR(form)) return;
+  dt_masks_form_t *grp = dt_masks_get_from_id(darktable.develop, parentid);
+
+  // and the values
+  int state = 0;
+  float opacity = 1.0f;
+
+  int index = 0;
+  if(grp && (grp->type & DT_MASKS_GROUP))
+  {
+    for(const GList *pts = grp->points; pts; pts = g_list_next(pts))
+    {
+      dt_masks_form_group_t *pt = (dt_masks_form_group_t *)pts->data;
+      if(pt->formid == formid)
+      {
+        state = pt->state;
+        opacity = pt->opacity;
+        break;
+      }
+      index++;
+    }
+  }
+
+  _set_iter_name(lm, form, state, opacity, model, iter, index);
+  return;
 }
 
 static gboolean _update_foreach(GtkTreeModel *model, GtkTreePath *path, GtkTreeIter *iter, gpointer data)
 {
-  if(!iter) return 0;
+  if(IS_NULL_PTR(iter)) return 0;
 
   // we retrieve the ids
-  GValue gv = {
-    0,
-  };
-  gtk_tree_model_get_value(model, iter, TREE_GROUPID, &gv);
-  int grid = g_value_get_int(&gv);
-  g_value_unset(&gv);
-  GValue gv3 = {
-    0,
-  };
-  gtk_tree_model_get_value(model, iter, TREE_FORMID, &gv3);
-  int id = g_value_get_int(&gv3);
-  g_value_unset(&gv3);
+  int grid = -1;
+  int id = -1;
+  _lib_masks_get_values(model, iter, NULL, &grid, &id);
 
   // we retrieve the forms
   dt_masks_form_t *form = dt_masks_get_from_id(darktable.develop, id);
-  if(!form) return 0;
+  if(IS_NULL_PTR(form)) return 0;
   dt_masks_form_t *grp = dt_masks_get_from_id(darktable.develop, grid);
 
   // and the values
   int state = 0;
   float opacity = 1.0f;
 
+  int index = 0;
   if(grp && (grp->type & DT_MASKS_GROUP))
   {
-    GList *pts = g_list_first(grp->points);
-    while(pts)
+    for(const GList *pts = grp->points; pts; pts = g_list_next(pts))
     {
-      dt_masks_point_group_t *pt = (dt_masks_point_group_t *)pts->data;
+      dt_masks_form_group_t *pt = (dt_masks_form_group_t *)pts->data;
       if(pt->formid == id)
       {
         state = pt->state;
         opacity = pt->opacity;
         break;
       }
-      pts = g_list_next(pts);
+      index++;
     }
   }
 
-  _set_iter_name(data, form, state, opacity, model, iter);
+  _set_iter_name(data, form, state, opacity, model, iter, index);
   return 0;
 }
 
+// Update each item of the list
 static void _lib_masks_update_list(dt_lib_module_t *self)
 {
   dt_lib_masks_t *lm = (dt_lib_masks_t *)self->data;
@@ -1464,24 +1683,14 @@ static void _lib_masks_update_list(dt_lib_module_t *self)
 
 static gboolean _remove_foreach(GtkTreeModel *model, GtkTreePath *path, GtkTreeIter *iter, gpointer data)
 {
-  if(!iter) return 0;
+  if(IS_NULL_PTR(iter)) return 0;
   GList **rl = (GList **)data;
-  int refid = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(model), "formid"));
-  int refgid = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(model), "groupid"));
+  const int refid = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(model), "formid"));
+  const int refgid = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(model), "groupid"));
 
-  // we retrieve the id
-  GValue gv = {
-    0,
-  };
-  gtk_tree_model_get_value(model, iter, TREE_GROUPID, &gv);
-  int grid = g_value_get_int(&gv);
-  g_value_unset(&gv);
-  GValue gv3 = {
-    0,
-  };
-  gtk_tree_model_get_value(model, iter, TREE_FORMID, &gv3);
-  int id = g_value_get_int(&gv3);
-  g_value_unset(&gv3);
+  int grid = -1;
+  int id = -1;
+  _lib_masks_get_values(model, iter, NULL, &grid, &id);
 
   if(grid == refgid && id == refid)
   {
@@ -1501,10 +1710,11 @@ static void _lib_masks_remove_item(dt_lib_module_t *self, int formid, int parent
   g_object_set_data(G_OBJECT(model), "groupid", GUINT_TO_POINTER(parentid));
   gtk_tree_model_foreach(model, _remove_foreach, &rl);
 
-  GList *rlt = g_list_first(rl);
-  while(rlt)
+  for(const GList *rlt = rl; rlt; rlt = g_list_next(rlt))
   {
-    GtkTreePath *path = gtk_tree_row_reference_get_path((GtkTreeRowReference *)rlt->data);
+    GtkTreeRowReference *rowref = (GtkTreeRowReference *)rlt->data;
+    GtkTreePath *path = gtk_tree_row_reference_get_path(rowref);
+    gtk_tree_row_reference_free(rowref);
     if(path)
     {
       GtkTreeIter iter;
@@ -1512,21 +1722,54 @@ static void _lib_masks_remove_item(dt_lib_module_t *self, int formid, int parent
       {
         gtk_tree_store_remove(GTK_TREE_STORE(model), &iter);
       }
+      gtk_tree_path_free(path);
     }
-    rlt = g_list_next(rlt);
   }
+  g_list_free(rl);
+  rl = NULL;
 }
 
-static void _lib_history_change_callback(gpointer instance, gpointer user_data)
+static gboolean _lib_masks_selection_change_r(GtkTreeModel *model, GtkTreeSelection *selection,
+                                              GtkTreeIter *iter, struct dt_iop_module_t *module,
+                                              const int selectid, int throw_event, const int level)
 {
-  // dt_lib_module_t *self = (dt_lib_module_t *)user_data;
-  //_lib_masks_recreate_list(self);
+  gboolean found = FALSE;
+
+  GtkTreeIter i = *iter;
+  do
+  {
+    int id = -1;
+    dt_iop_module_t *mod;
+    _lib_masks_get_values(model, &i, &mod, NULL, &id);
+
+    if((id == selectid)
+       && ((level == 1)
+           || (IS_NULL_PTR(module) || (mod && (!g_strcmp0(module->op, mod->op))))))
+    {
+      gtk_tree_selection_select_iter(selection, &i);
+      found = TRUE;
+      break;
+    }
+
+    // check for children if any
+    GtkTreeIter child, parent = i;
+    if(gtk_tree_model_iter_children(model, &child, &parent))
+    {
+      found = _lib_masks_selection_change_r(model, selection, &child, module, selectid, throw_event, level + 1);
+      if(found)
+      {
+        break;
+      }
+    }
+  } while(gtk_tree_model_iter_next(model, &i) == TRUE);
+
+  return found;
 }
 
-static void _lib_masks_selection_change(dt_lib_module_t *self, int selectid, int throw_event)
+static void _lib_masks_selection_change(dt_lib_module_t *self, struct dt_iop_module_t *module, const int selectid, const int throw_event)
 {
   dt_lib_masks_t *lm = (dt_lib_masks_t *)self->data;
-  if(!lm->treeview) return;
+  if(IS_NULL_PTR(lm->treeview)) return;
 
   // we first unselect all
   GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(lm->treeview));
@@ -1538,144 +1781,197 @@ static void _lib_masks_selection_change(dt_lib_module_t *self, int selectid, int
   lm->gui_reset = 1 - throw_event;
   GtkTreeIter iter;
   GtkTreeModel *model = gtk_tree_view_get_model(GTK_TREE_VIEW(lm->treeview));
-  gboolean valid = gtk_tree_model_get_iter_first(model, &iter);
-  while(valid)
+  if(!GTK_IS_TREE_MODEL(model))
   {
-    // we get the formid from the iter
-    GValue gv = {
-      0,
-    };
-    gtk_tree_model_get_value(model, &iter, TREE_FORMID, &gv);
-    int id = g_value_get_int(&gv);
-    g_value_unset(&gv);
-    if(id == selectid)
+    lm->gui_reset = 0;
+    return;
+  }
+  gboolean valid = gtk_tree_model_get_iter_first(model, &iter);
+
+  if(valid)
+  {
+    gtk_tree_view_expand_all(GTK_TREE_VIEW(lm->treeview));
+    const gboolean found = _lib_masks_selection_change_r(model, selection, &iter, module, selectid, throw_event, 1);
+    if(!found) gtk_tree_view_collapse_all(GTK_TREE_VIEW(lm->treeview));
+  }
+
+  lm->gui_reset = 0;
+}
+
+static gboolean _find_child_iter_by_formid(GtkTreeModel *model, GtkTreeIter *parent_iter, int formid, GtkTreeIter *child_iter)
+{
+  GtkTreeIter iter;
+  gboolean found = FALSE;
+
+  // Obtenir le premier enfant du parent
+  if(gtk_tree_model_iter_children(model, &iter, parent_iter))
+  {
+    do
     {
-      gtk_tree_selection_select_iter(selection, &iter);
+      int current_formid = -1;
+      gtk_tree_model_get(model, &iter, TREE_FORMID, &current_formid, -1);
+
+      if(current_formid == formid)
+      {
+        *child_iter = iter;
+        found = TRUE;
+        break;
+      }
+    } while(gtk_tree_model_iter_next(model, &iter));
+  }
+
+  return found;
+}
+
+static gboolean _find_iter_by_parentid_and_formid(GtkTreeModel *model, int parentid, int formid, GtkTreeIter *iter)
+{
+  gboolean found = FALSE;
+
+  // Obtenir le premier itérateur du modèle
+  do
+  {
+    int current_parentid = -1;
+    gtk_tree_model_get(model, iter, TREE_FORMID, &current_parentid, -1);
+
+    if(current_parentid == parentid)
+    {
+      // Rechercher le formid dans les enfants du parent
+      found = _find_child_iter_by_formid(model, iter, formid, iter);
+      if(found)
+      {
+        break;
+      }
+    }
+  } while(gtk_tree_model_iter_next(model, iter));
+
+  return found;
+}
+
+static void _lib_masks_handler_callback(gpointer instance, const int formid, const int parentid, const dt_masks_event_t event, dt_lib_module_t *self)
+{
+  if(IS_NULL_PTR(self)) return;
+
+  dt_lib_masks_t *lm = (dt_lib_masks_t *)self->data;
+  if(IS_NULL_PTR(lm)) return;
+  GtkTreeModel *model = gtk_tree_view_get_model(GTK_TREE_VIEW(lm->treeview));
+  if(!GTK_IS_TREE_MODEL(model)) return;
+  GtkTreeIter iter;
+  gboolean found_iter = gtk_tree_model_get_iter_first(model, &iter);
+
+  if(found_iter && _find_iter_by_parentid_and_formid(model, parentid, formid, &iter))
+  {
+    switch(event)
+    {
+      case DT_MASKS_EVENT_UPDATE :
+      {
+        _lib_masks_update_item(self, formid, parentid, lm, model, &iter);
+      }
+      break;
+
+      case DT_MASKS_EVENT_CHANGE :
+      {
+        _lib_masks_recreate_list(self);
+      }
+      break;
+
+      case DT_MASKS_EVENT_DELETE :
+      {
+        _lib_masks_recreate_list(self);
+      }
+      break;
+
+      case DT_MASKS_EVENT_REMOVE :
+      {
+        _lib_masks_recreate_list(self);
+        //_lib_masks_remove_item(self, formid, parentid);
+      }
+      break;
+
+      case DT_MASKS_EVENT_NONE :
+      default:
+      {
+        dt_print(DT_DEBUG_MASKS, "[_lib_masks_handler_callback] Mask event cannot be found.");
+      }
       break;
     }
-    valid = gtk_tree_model_iter_next(model, &iter);
   }
-  lm->gui_reset = 0;
+  
+  else if(event == DT_MASKS_EVENT_RESET)
+  {
+    _lib_masks_recreate_list(self);
+  }
+
+  else if(event == DT_MASKS_EVENT_ADD)
+  {
+    _lib_masks_recreate_list(self);
+    dt_masks_set_visible_form(darktable.develop, dt_masks_get_from_id(darktable.develop, parentid));
+  }
+
+  dt_control_queue_redraw_center();
 }
 
 void gui_init(dt_lib_module_t *self)
 {
-  const int bs2 = DT_PIXEL_APPLY_DPI(13);
-
   /* initialize ui widgets */
   dt_lib_masks_t *d = (dt_lib_masks_t *)g_malloc0(sizeof(dt_lib_masks_t));
   self->data = (void *)d;
   d->gui_reset = 0;
 
-  // initialise all masks icons
-  guchar *data = NULL;
-  cairo_surface_t *inverse_cst = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, bs2, bs2);
-  cairo_t *inverse_cr = cairo_create(inverse_cst);
-  cairo_set_source_rgb(inverse_cr, 0.7, 0.7, 0.7);
-  dtgtk_cairo_paint_masks_inverse(inverse_cr, 0, 0, bs2, bs2, 0, NULL);
-  cairo_destroy(inverse_cr);
-  data = cairo_image_surface_get_data(inverse_cst);
-  dt_draw_cairo_to_gdk_pixbuf(data, bs2, bs2);
-  d->ic_inverse = gdk_pixbuf_new_from_data(data, GDK_COLORSPACE_RGB, TRUE, 8, bs2, bs2,
-                                           cairo_image_surface_get_stride(inverse_cst), NULL, NULL);
-
-  cairo_surface_t *union_cst = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, bs2, bs2);
-  cairo_t *union_cr = cairo_create(union_cst);
-  cairo_set_source_rgb(union_cr, 0.7, 0.7, 0.7);
-  dtgtk_cairo_paint_masks_union(union_cr, 0, 0, bs2, bs2, 0, NULL);
-  cairo_destroy(union_cr);
-  data = cairo_image_surface_get_data(union_cst);
-  dt_draw_cairo_to_gdk_pixbuf(data, bs2, bs2);
-  d->ic_union = gdk_pixbuf_new_from_data(data, GDK_COLORSPACE_RGB, TRUE, 8, bs2, bs2,
-                                         cairo_image_surface_get_stride(union_cst), NULL, NULL);
-
-  cairo_surface_t *intersection_cst = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, bs2, bs2);
-  cairo_t *intersection_cr = cairo_create(intersection_cst);
-  cairo_set_source_rgb(intersection_cr, 0.7, 0.7, 0.7);
-  dtgtk_cairo_paint_masks_intersection(intersection_cr, 0, 0, bs2, bs2, 0, NULL);
-  cairo_destroy(intersection_cr);
-  data = cairo_image_surface_get_data(intersection_cst);
-  dt_draw_cairo_to_gdk_pixbuf(data, bs2, bs2);
-  d->ic_intersection = gdk_pixbuf_new_from_data(data, GDK_COLORSPACE_RGB, TRUE, 8, bs2, bs2,
-                                                cairo_image_surface_get_stride(intersection_cst), NULL, NULL);
-
-  cairo_surface_t *difference_cst = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, bs2, bs2);
-  cairo_t *difference_cr = cairo_create(difference_cst);
-  cairo_set_source_rgb(difference_cr, 0.7, 0.7, 0.7);
-  dtgtk_cairo_paint_masks_difference(difference_cr, 0, 0, bs2, bs2, 0, NULL);
-  cairo_destroy(difference_cr);
-  data = cairo_image_surface_get_data(difference_cst);
-  dt_draw_cairo_to_gdk_pixbuf(data, bs2, bs2);
-  d->ic_difference = gdk_pixbuf_new_from_data(data, GDK_COLORSPACE_RGB, TRUE, 8, bs2, bs2,
-                                              cairo_image_surface_get_stride(difference_cst), NULL, NULL);
-
-  cairo_surface_t *exclusion_cst = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, bs2, bs2);
-  cairo_t *exclusion_cr = cairo_create(exclusion_cst);
-  cairo_set_source_rgb(exclusion_cr, 0.7, 0.7, 0.7);
-  dtgtk_cairo_paint_masks_exclusion(exclusion_cr, 0, 0, bs2, bs2, 0, NULL);
-  cairo_destroy(exclusion_cr);
-  data = cairo_image_surface_get_data(exclusion_cst);
-  dt_draw_cairo_to_gdk_pixbuf(data, bs2, bs2);
-  d->ic_exclusion = gdk_pixbuf_new_from_data(data, GDK_COLORSPACE_RGB, TRUE, 8, bs2, bs2,
-                                             cairo_image_surface_get_stride(exclusion_cst), NULL, NULL);
-
-  cairo_surface_t *used_cst = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, bs2, bs2);
-  cairo_t *used_cr = cairo_create(used_cst);
-  cairo_set_source_rgb(used_cr, 0.7, 0.7, 0.7);
-  dtgtk_cairo_paint_masks_used(used_cr, 0, 0, bs2, bs2, 0, NULL);
-  cairo_destroy(used_cr);
-  data = cairo_image_surface_get_data(used_cst);
-  dt_draw_cairo_to_gdk_pixbuf(data, bs2, bs2);
-  d->ic_used = gdk_pixbuf_new_from_data(data, GDK_COLORSPACE_RGB, TRUE, 8, bs2, bs2,
-                                        cairo_image_surface_get_stride(used_cst), NULL, NULL);
+  // initialise all masks pixbuf. This is needed for the "automatic" cell renderer of the treeview
+  const int bs2 = DT_PIXEL_APPLY_DPI(13);
+  d->ic_inverse = dt_draw_get_pixbuf_from_cairo(dtgtk_cairo_paint_masks_inverse, bs2, bs2);
+  d->ic_wired = dt_draw_get_pixbuf_from_cairo(dtgtk_cairo_paint_link_chain, bs2, bs2);
+  d->ic_union = dt_draw_get_pixbuf_from_cairo(dtgtk_cairo_paint_masks_union, bs2 * 2, bs2);
+  d->ic_intersection = dt_draw_get_pixbuf_from_cairo(dtgtk_cairo_paint_masks_intersection, bs2 * 2, bs2);
+  d->ic_difference = dt_draw_get_pixbuf_from_cairo(dtgtk_cairo_paint_masks_difference, bs2 * 2, bs2);
+  d->ic_exclusion = dt_draw_get_pixbuf_from_cairo(dtgtk_cairo_paint_masks_exclusion, bs2 * 2, bs2);
 
   // initialise widgets
   self->widget = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-  dt_gui_add_help_link(self->widget, dt_get_help_url(self->plugin_name));
   GtkWidget *hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
 
+  dt_gui_collapsible_section_t *shape_manager_expander = malloc(sizeof(dt_gui_collapsible_section_t));
+
+  dt_gui_new_collapsible_section(shape_manager_expander, "plugins/darkroom/shape_manager/expanded",
+                                 _("Shape manager"), GTK_BOX(self->widget), GTK_PACK_START);
+  GtkWidget *shape_manager_box = GTK_WIDGET(shape_manager_expander->container); // gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  //gtk_box_pack_start(GTK_BOX(shape_manager_expander->container), shape_manager_box, TRUE, TRUE, 0);
+
   GtkWidget *label = gtk_label_new(_("created shapes"));
+  gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
   gtk_box_pack_start(GTK_BOX(hbox), label, FALSE, TRUE, 0);
 
-  d->bt_gradient
-      = dtgtk_togglebutton_new(dtgtk_cairo_paint_masks_gradient, CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
+  d->bt_gradient = dtgtk_togglebutton_new(dtgtk_cairo_paint_masks_gradient, 0, NULL);
   g_signal_connect(G_OBJECT(d->bt_gradient), "button-press-event", G_CALLBACK(_bt_add_gradient), self);
   gtk_widget_set_tooltip_text(d->bt_gradient, _("add gradient"));
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(d->bt_gradient), FALSE);
   gtk_box_pack_end(GTK_BOX(hbox), d->bt_gradient, FALSE, FALSE, 0);
 
-  d->bt_path = dtgtk_togglebutton_new(dtgtk_cairo_paint_masks_path, CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
+  d->bt_path = dtgtk_togglebutton_new(dtgtk_cairo_paint_masks_polygon, 0, NULL);
   g_signal_connect(G_OBJECT(d->bt_path), "button-press-event", G_CALLBACK(_bt_add_path), self);
   gtk_widget_set_tooltip_text(d->bt_path, _("add path"));
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(d->bt_path), FALSE);
   gtk_box_pack_end(GTK_BOX(hbox), d->bt_path, FALSE, FALSE, 0);
 
-  d->bt_ellipse
-      = dtgtk_togglebutton_new(dtgtk_cairo_paint_masks_ellipse, CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
+  d->bt_ellipse = dtgtk_togglebutton_new(dtgtk_cairo_paint_masks_ellipse, 0, NULL);
   g_signal_connect(G_OBJECT(d->bt_ellipse), "button-press-event", G_CALLBACK(_bt_add_ellipse), self);
   gtk_widget_set_tooltip_text(d->bt_ellipse, _("add ellipse"));
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(d->bt_ellipse), FALSE);
   gtk_box_pack_end(GTK_BOX(hbox), d->bt_ellipse, FALSE, FALSE, 0);
 
-  d->bt_circle
-      = dtgtk_togglebutton_new(dtgtk_cairo_paint_masks_circle, CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
+  d->bt_circle = dtgtk_togglebutton_new(dtgtk_cairo_paint_masks_circle, 0, NULL);
   g_signal_connect(G_OBJECT(d->bt_circle), "button-press-event", G_CALLBACK(_bt_add_circle), self);
   gtk_widget_set_tooltip_text(d->bt_circle, _("add circle"));
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(d->bt_circle), FALSE);
   gtk_box_pack_end(GTK_BOX(hbox), d->bt_circle, FALSE, FALSE, 0);
 
-  d->bt_brush = dtgtk_togglebutton_new(dtgtk_cairo_paint_masks_brush, CPF_STYLE_FLAT | CPF_DO_NOT_USE_BORDER, NULL);
+  d->bt_brush = dtgtk_togglebutton_new(dtgtk_cairo_paint_masks_brush, 0, NULL);
   g_signal_connect(G_OBJECT(d->bt_brush), "button-press-event", G_CALLBACK(_bt_add_brush), self);
   gtk_widget_set_tooltip_text(d->bt_brush, _("add brush"));
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(d->bt_brush), FALSE);
   gtk_box_pack_end(GTK_BOX(hbox), d->bt_brush, FALSE, FALSE, 0);
 
-  gtk_box_pack_start(GTK_BOX(self->widget), hbox, TRUE, TRUE, 0);
-
-  d->scroll_window = gtk_scrolled_window_new(NULL, NULL);
-  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(d->scroll_window), GTK_POLICY_AUTOMATIC,
-                                 GTK_POLICY_AUTOMATIC);
-  gtk_box_pack_start(GTK_BOX(self->widget), d->scroll_window, TRUE, TRUE, 0);
+  gtk_box_pack_start(GTK_BOX(shape_manager_box), hbox, TRUE, TRUE, 0);
 
   d->treeview = gtk_tree_view_new();
   GtkTreeViewColumn *col = gtk_tree_view_column_new();
@@ -1694,7 +1990,6 @@ void gui_init(dt_lib_module_t *self)
   gtk_tree_view_column_pack_start(col, renderer, TRUE);
   gtk_tree_view_column_add_attribute(col, renderer, "text", TREE_TEXT);
   gtk_tree_view_column_add_attribute(col, renderer, "editable", TREE_EDITABLE);
-  g_signal_connect(renderer, "editing-started", (GCallback)_tree_cell_editing_started, self);
   g_signal_connect(renderer, "edited", (GCallback)_tree_cell_edited, self);
   renderer = gtk_cell_renderer_pixbuf_new();
   gtk_tree_view_column_pack_end(col, renderer, FALSE);
@@ -1705,20 +2000,30 @@ void gui_init(dt_lib_module_t *self)
   gtk_tree_selection_set_mode(selection, GTK_SELECTION_MULTIPLE);
   gtk_tree_selection_set_select_function(selection, _tree_restrict_select, d, NULL);
   gtk_tree_view_set_headers_visible(GTK_TREE_VIEW(d->treeview), FALSE);
-  gtk_widget_set_size_request(d->scroll_window, -1, DT_PIXEL_APPLY_DPI(300));
-  gtk_container_add(GTK_CONTAINER(d->scroll_window), d->treeview);
   // gtk_tree_view_set_tooltip_column(GTK_TREE_VIEW(d->treeview),TREE_USED_TEXT);
   g_object_set(d->treeview, "has-tooltip", TRUE, (gchar *)0);
   g_signal_connect(d->treeview, "query-tooltip", G_CALLBACK(_tree_query_tooltip), NULL);
-
   g_signal_connect(selection, "changed", G_CALLBACK(_tree_selection_change), d);
   g_signal_connect(d->treeview, "button-press-event", (GCallback)_tree_button_pressed, self);
 
-  gtk_widget_show_all(self->widget);
+  gtk_box_pack_start(GTK_BOX(shape_manager_box), d->treeview, TRUE, TRUE, 0);
+  dt_gui_widget_init_auto_height(d->treeview, TREE_LIST_MIN_ROWS, TREE_LIST_MAX_ROWS);
 
-  /* connect to history change signal for updating the history view */
-  dt_control_signal_connect(darktable.signals, DT_SIGNAL_DEVELOP_HISTORY_CHANGE,
-                            G_CALLBACK(_lib_history_change_callback), self);
+  
+  GtkWidget *blending_label = dt_ui_section_label_new(_("Blending"));
+  gtk_widget_set_margin_top(blending_label, DT_PIXEL_APPLY_DPI(12));
+  gtk_box_pack_start(GTK_BOX(self->widget), blending_label, TRUE, TRUE, 0);
+
+  d->blending_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  gtk_box_pack_start(GTK_BOX(self->widget), d->blending_box, FALSE, FALSE, 0);
+
+
+  gtk_widget_show_all(self->widget);
+  gtk_widget_hide(d->blending_box);
+
+  DT_DEBUG_CONTROL_SIGNAL_CONNECT(darktable.signals, DT_SIGNAL_MASK_CHANGED, G_CALLBACK(_lib_masks_handler_callback), self);
+  DT_DEBUG_CONTROL_SIGNAL_CONNECT(darktable.signals, DT_SIGNAL_DEVELOP_MASKS_GUI_CHANGED,
+                                  G_CALLBACK(_lib_masks_blending_gui_changed_callback), self);
 
   // set proxy functions
   darktable.develop->proxy.masks.module = self;
@@ -1726,16 +2031,26 @@ void gui_init(dt_lib_module_t *self)
   darktable.develop->proxy.masks.list_update = _lib_masks_update_list;
   darktable.develop->proxy.masks.list_remove = _lib_masks_remove_item;
   darktable.develop->proxy.masks.selection_change = _lib_masks_selection_change;
+
+  _lib_masks_blending_gui_changed_callback(NULL, self);
 }
 
 void gui_cleanup(dt_lib_module_t *self)
 {
-  dt_control_signal_disconnect(darktable.signals, G_CALLBACK(_lib_history_change_callback), self);
+  if(self && self->data)
+  {
+    dt_lib_masks_t *d = (dt_lib_masks_t *)self->data;
+    _lib_masks_release_blending(d);
+  }
 
-  g_free(self->data);
-  self->data = NULL;
+  dt_free(self->data);
+
+  DT_DEBUG_CONTROL_SIGNAL_DISCONNECT(darktable.signals, G_CALLBACK(_lib_masks_handler_callback), self);
+  DT_DEBUG_CONTROL_SIGNAL_DISCONNECT(darktable.signals, G_CALLBACK(_lib_masks_blending_gui_changed_callback), self);
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

@@ -1,17 +1,31 @@
 /*
     This file is part of darktable,
-    copyright (c) 2013 Google Inc.
-
+    Copyright (C) 2013 Dimitrios Psychogios.
+    Copyright (C) 2013-2014 Jérémy Rosen.
+    Copyright (C) 2013 Pascal de Bruijn.
+    Copyright (C) 2013-2017, 2019-2020 Tobias Ellinghaus.
+    Copyright (C) 2014, 2018, 2020-2021 Pascal Obry.
+    Copyright (C) 2014, 2016 Roman Lebedev.
+    Copyright (C) 2018 Edouard Gomez.
+    Copyright (C) 2019, 2022, 2025 Aurélien PIERRE.
+    Copyright (C) 2019 Sam Smith.
+    Copyright (C) 2020, 2022 Diederik Ter Rahe.
+    Copyright (C) 2020 Heiko Bauke.
+    Copyright (C) 2021 Hubert Kowalski.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 Miloš Komarčević.
+    Copyright (C) 2023 Alynx Zhou.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -30,6 +44,7 @@
 #include <stdlib.h>
 
 #include <webp/encode.h>
+#include <webp/mux.h>
 
 DT_MODULE(2)
 
@@ -90,56 +105,44 @@ const char *get_error_str(int err)
 {
   if (err < 0 || err >= sizeof(EncoderError)/sizeof(EncoderError[0]))
   {
-    return "unknown error (err=%d). consider filling a bug to DT to update the webp error list";
+    return "Unknown error. Consider open an issue to ansel to update the webp error list.";
   }
   return EncoderError[err];
 }
 
 void init(dt_imageio_module_format_t *self)
 {
-#ifdef USE_LUA
-  luaA_enum(darktable.lua_state.state, comp_type_t);
-  luaA_enum_value(darktable.lua_state.state, comp_type_t, webp_lossy);
-  luaA_enum_value(darktable.lua_state.state, comp_type_t, webp_lossless);
-  dt_lua_register_module_member(darktable.lua_state.state, self, dt_imageio_webp_t, comp_type, comp_type_t);
-  dt_lua_register_module_member(darktable.lua_state.state, self, dt_imageio_webp_t, quality, int);
-  luaA_enum(darktable.lua_state.state, hint_t);
-  luaA_enum_value(darktable.lua_state.state, hint_t, hint_default);
-  luaA_enum_value(darktable.lua_state.state, hint_t, hint_picture);
-  luaA_enum_value(darktable.lua_state.state, hint_t, hint_photo);
-  luaA_enum_value(darktable.lua_state.state, hint_t, hint_graphic);
-  dt_lua_register_module_member(darktable.lua_state.state, self, dt_imageio_webp_t, hint, hint_t);
-#endif
 }
+
 void cleanup(dt_imageio_module_format_t *self)
 {
 }
 
-static int FileWriter(const uint8_t *data, size_t data_size, const WebPPicture *const pic)
-{
-  FILE *const out = (FILE *)pic->custom_ptr;
-  return data_size ? (fwrite(data, data_size, 1, out) == 1) : 1;
-}
-
 int write_image(dt_imageio_module_data_t *webp, const char *filename, const void *in_tmp,
                 dt_colorspaces_color_profile_type_t over_type, const char *over_filename,
-                void *exif, int exif_len, int imgid, int num, int total, struct dt_dev_pixelpipe_t *pipe)
+                void *exif, int exif_len, int32_t imgid, int num, int total, struct dt_dev_pixelpipe_t *pipe,
+                const gboolean export_masks)
 {
+  int res = 1;
   FILE *out = NULL;
+  uint8_t *buf = NULL;
   WebPPicture pic;
-  int pic_init = 0;
+  WebPMemoryWriter writer;
+  WebPMemoryWriterInit(&writer);
+  WebPData icc_profile;
+  WebPDataInit(&icc_profile);
+  WebPData bitstream;
+  WebPDataInit(&bitstream);
+  WebPData assembled_data;
+  WebPDataInit(&assembled_data);
+  WebPMux *mux = WebPMuxNew();
+  WebPMuxError err;
 
   dt_imageio_webp_t *webp_data = (dt_imageio_webp_t *)webp;
-  out = g_fopen(filename, "w+b");
-  if (!out)
-  {
-    fprintf(stderr, "[webp export] error saving to %s\n", filename);
-    goto error;
-  }
 
   // Create, configure and validate a WebPConfig instance
   WebPConfig config;
-  if(!WebPConfigPreset(&config, webp_data->hint, (float)webp_data->quality)) goto error;
+  if(!WebPConfigPreset(&config, webp_data->hint, (float)webp_data->quality)) goto out;
 
   // TODO(jinxos): expose more config options in the UI
   config.lossless = webp_data->comp_type;
@@ -153,16 +156,42 @@ int write_image(dt_imageio_module_data_t *webp, const char *filename, const void
   if(!WebPValidateConfig(&config))
   {
     fprintf(stderr, "[webp export] error validating encoder configuration\n");
-    goto error;
+    goto out;
   }
 
-  if(!WebPPictureInit(&pic)) goto error;
-  pic_init = 1;
+  // embed ICC profile
+  cmsHPROFILE out_profile = dt_colorspaces_get_output_profile(imgid, &over_type, over_filename)->profile;
+  uint32_t len = 0;
+  cmsSaveProfileToMem(out_profile, NULL, &len);
+  if(len > 0)
+  {
+    buf = (uint8_t *)g_malloc(len);
+    if(buf)
+    {
+      cmsSaveProfileToMem(out_profile, buf, &len);
+      icc_profile.bytes = buf;
+      icc_profile.size = len;
+      err = WebPMuxSetChunk(mux, "ICCP", &icc_profile, 0);
+      if(err != WEBP_MUX_OK)
+      {
+        fprintf(stderr, "[webp export] error adding ICC profile to WebP stream\n");
+        goto out;
+      }
+    }
+    else
+    {
+      fprintf(stderr, "[webp export] error allocating ICC profile buffer\n");
+      goto out;
+    }
+  }
+
+  // encode image data to memory and add to mux
+  if(!WebPPictureInit(&pic)) goto out;
   pic.width = webp_data->global.width;
   pic.height = webp_data->global.height;
   pic.use_argb = !!(config.lossless);
-  pic.writer = FileWriter;
-  pic.custom_ptr = out;
+  pic.writer = WebPMemoryWrite;
+  pic.custom_ptr = &writer;
 
   WebPPictureImportRGBX(&pic, (const uint8_t *)in_tmp, webp_data->global.width * 4);
   if(!config.lossless)
@@ -171,29 +200,57 @@ int write_image(dt_imageio_module_data_t *webp, const char *filename, const void
     // let the encoder where best to spend its bits instead of forcing it
     // to spend bits equally on RGB data that doesn't weight the same when
     // considering the human visual system.
-    WebPPictureARGBToYUVA(&pic, WEBP_YUV420A);
+    // use the slower, but better and sharper YUV conversion.
+    WebPPictureSharpARGBToYUVA(&pic);
   }
 
   if(!WebPEncode(&config, &pic))
   {
-    fprintf(stderr, "[webp export] error during encoding (err:%d - %s)\n",
+    fprintf(stderr, "[webp export] error during encoding (error: %d - %s)\n",
             pic.error_code, get_error_str(pic.error_code));
-    goto error;
+    goto out;
   }
 
+  bitstream.bytes = writer.mem;
+  bitstream.size = writer.size;
+  err = WebPMuxSetImage(mux, &bitstream, 0);
+  if(err != WEBP_MUX_OK)
+  {
+    fprintf(stderr, "[webp export] error adding image to WebP stream\n");
+    goto out;
+  }
+
+  // finally write out assembled data to file
+  err = WebPMuxAssemble(mux, &assembled_data);
+  if(err != WEBP_MUX_OK)
+  {
+    fprintf(stderr, "[webp export] error assembling the WebP file\n");
+    goto out;
+  }
+
+  out = g_fopen(filename, "w+b");
+  if(IS_NULL_PTR(out))
+  {
+    fprintf(stderr, "[webp export] error creating file %s\n", filename);
+    goto out;
+  }
+  if(fwrite(assembled_data.bytes, assembled_data.size, 1, out) != 1)
+  {
+    fprintf(stderr, "[webp export] error writing %zu bytes to file %s\n", assembled_data.size, filename);
+    goto out;
+  }
+
+  res = 0;
+
+out:
   WebPPictureFree(&pic);
-  pic_init = 0;
+  WebPMemoryWriterClear(&writer); // no need to WebPDataClear(&bitstream) as well
+  dt_free(buf); // instead of WebPDataClear(&icc_profile)
+  WebPDataClear(&assembled_data);
+  WebPMuxDelete(mux);
   fclose(out);
-  out = NULL;
-
-  dt_exif_write_blob(exif, exif_len, filename, 1);
-
-  return 0;
-
-error:
-  if (pic_init) WebPPictureFree(&pic);
-  if(out) fclose(out);
-  return 1;
+  if(!res && exif) dt_exif_write_blob(exif, exif_len, filename, 1);
+  return res;
 }
 
 size_t params_size(dt_imageio_module_format_t *self)
@@ -225,7 +282,6 @@ void *legacy_params(dt_imageio_module_format_t *self, const void *const old_para
     n->global.width = o->width;
     n->global.height = o->height;
     g_strlcpy(n->global.style, o->style, sizeof(o->style));
-    n->global.style_append = FALSE;
     n->comp_type = o->comp_type;
     n->quality = o->quality;
     n->hint = o->hint;
@@ -260,7 +316,7 @@ int set_params(dt_imageio_module_format_t *self, const void *params, const int s
 
 void free_params(dt_imageio_module_format_t *self, dt_imageio_module_data_t *params)
 {
-  free(params);
+  dt_free(params);
 }
 
 int bpp(dt_imageio_module_data_t *p)
@@ -293,6 +349,11 @@ static void compression_changed(GtkWidget *widget, gpointer user_data)
 {
   const int comp_type = dt_bauhaus_combobox_get(widget);
   dt_conf_set_int("plugins/imageio/format/webp/comp_type", comp_type);
+
+  if (comp_type == webp_lossless)
+    gtk_widget_set_sensitive(GTK_WIDGET(user_data), FALSE);
+  else
+    gtk_widget_set_sensitive(GTK_WIDGET(user_data), TRUE);
 }
 
 static void quality_changed(GtkWidget *slider, gpointer user_data)
@@ -317,26 +378,34 @@ void gui_init(dt_imageio_module_format_t *self)
 
   self->widget = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
 
-  gui->compression = dt_bauhaus_combobox_new(NULL);
-  dt_bauhaus_widget_set_label(gui->compression, NULL, _("compression type"));
+  gui->compression = dt_bauhaus_combobox_new(darktable.bauhaus, DT_GUI_MODULE(NULL));
+  dt_bauhaus_widget_set_label(gui->compression, N_("compression type"));
   dt_bauhaus_combobox_add(gui->compression, _("lossy"));
   dt_bauhaus_combobox_add(gui->compression, _("lossless"));
   dt_bauhaus_combobox_set(gui->compression, comp_type);
-  g_signal_connect(G_OBJECT(gui->compression), "value-changed", G_CALLBACK(compression_changed), NULL);
   gtk_box_pack_start(GTK_BOX(self->widget), gui->compression, TRUE, TRUE, 0);
 
-  gui->quality = dt_bauhaus_slider_new_with_range(NULL, 5, 100, 1, 95, 0);
-  dt_bauhaus_widget_set_label(gui->quality, NULL, _("quality"));
-  dt_bauhaus_slider_set_default(gui->quality, 95);
-  dt_bauhaus_slider_set_format(gui->quality, "%.2f%%");
+  gui->quality = dt_bauhaus_slider_new_with_range(darktable.bauhaus, DT_GUI_MODULE(NULL),
+                                                  dt_confgen_get_int("plugins/imageio/format/webp/quality", DT_MIN),
+                                                  dt_confgen_get_int("plugins/imageio/format/webp/quality", DT_MAX),
+                                                  1,
+                                                  dt_confgen_get_int("plugins/imageio/format/webp/quality", DT_DEFAULT),
+                                                  0);
+  dt_bauhaus_widget_set_label(gui->quality, N_("quality"));
+  dt_bauhaus_slider_set_default(gui->quality, dt_confgen_get_int("plugins/imageio/format/webp/quality", DT_DEFAULT));
+  dt_bauhaus_slider_set_format(gui->quality, "%");
   gtk_widget_set_tooltip_text(gui->quality, _("applies only to lossy setting"));
   if(quality > 0 && quality <= 100) dt_bauhaus_slider_set(gui->quality, quality);
   gtk_box_pack_start(GTK_BOX(self->widget), gui->quality, TRUE, TRUE, 0);
   g_signal_connect(G_OBJECT(gui->quality), "value-changed", G_CALLBACK(quality_changed), (gpointer)0);
 
+  g_signal_connect(G_OBJECT(gui->compression), "value-changed", G_CALLBACK(compression_changed), (gpointer)gui->quality);
 
-  gui->hint = dt_bauhaus_combobox_new(NULL);
-  dt_bauhaus_widget_set_label(gui->hint, NULL, _("image hint"));
+  if (comp_type == webp_lossless)
+    gtk_widget_set_sensitive(gui->quality, FALSE);
+
+  gui->hint = dt_bauhaus_combobox_new(darktable.bauhaus, DT_GUI_MODULE(NULL));
+  dt_bauhaus_widget_set_label(gui->hint, N_("image hint"));
   gtk_widget_set_tooltip_text(gui->hint,
                _("image characteristics hint for the underlying encoder.\n"
                "picture : digital picture, like portrait, inner shot\n"
@@ -353,19 +422,28 @@ void gui_init(dt_imageio_module_format_t *self)
 
 void gui_cleanup(dt_imageio_module_format_t *self)
 {
-  free(self->gui_data);
+  dt_free(self->gui_data);
 }
 
 void gui_reset(dt_imageio_module_format_t *self)
 {
+  dt_imageio_webp_gui_data_t *gui = (dt_imageio_webp_gui_data_t *)self->gui_data;
+  const int comp_type = dt_confgen_get_int("plugins/imageio/format/webp/comp_type", DT_DEFAULT);
+  const int quality = dt_confgen_get_int("plugins/imageio/format/webp/quality", DT_DEFAULT);
+  const int hint = dt_confgen_get_int("plugins/imageio/format/webp/hint", DT_DEFAULT);
+  dt_bauhaus_combobox_set(gui->compression, comp_type);
+  dt_bauhaus_slider_set(gui->quality, quality);
+  dt_bauhaus_combobox_set(gui->hint, hint);
 }
 
 int flags(dt_imageio_module_data_t *data)
 {
-  // TODO(jinxos): support embedded XMP/ICC
-  return 0;
+  // TODO(jinxos): support embedded ICC
+  return FORMAT_FLAGS_SUPPORT_XMP;
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

@@ -1,17 +1,28 @@
 /*
     This file is part of darktable,
-    copyright (c) 2010 Henrik Andersson.
-
+    Copyright (C) 2009-2010, 2014 johannes hanika.
+    Copyright (C) 2010 Christian Himpel.
+    Copyright (C) 2012, 2014 Ulrich Pegelow.
+    Copyright (C) 2013-2016 Roman Lebedev.
+    Copyright (C) 2013-2014, 2016-2017 Tobias Ellinghaus.
+    Copyright (C) 2019, 2026 Aurélien PIERRE.
+    Copyright (C) 2019 Philippe Weyland.
+    Copyright (C) 2020 Hubert Kowalski.
+    Copyright (C) 2020-2021 Pascal Obry.
+    Copyright (C) 2021 Miloš Komarčević.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2023-2024 Alynx Zhou.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -35,7 +46,7 @@ int read_header(const char *filename, dt_imageio_png_t *png)
 {
   png->f = g_fopen(filename, "rb");
 
-  if(!png->f) return 1;
+  if(IS_NULL_PTR(png->f)) return 1;
 
 #define NUM_BYTES_CHECK (8)
 
@@ -51,14 +62,14 @@ int read_header(const char *filename, dt_imageio_png_t *png)
 
   png->png_ptr = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
 
-  if(!png->png_ptr)
+  if(IS_NULL_PTR(png->png_ptr))
   {
     fclose(png->f);
     return 1;
   }
 
   png->info_ptr = png_create_info_struct(png->png_ptr);
-  if(!png->info_ptr)
+  if(IS_NULL_PTR(png->info_ptr))
   {
     fclose(png->f);
     png_destroy_read_struct(&png->png_ptr, NULL, NULL);
@@ -124,7 +135,7 @@ int read_image(dt_imageio_png_t *png, void *out)
     return 1;
   }
 
-  png_bytep *row_pointers = malloc((size_t)png->height * sizeof(png_bytep));
+  png_bytep *row_pointers = malloc(sizeof(png_bytep) * png->height);
 
   png_bytep row_pointer = (png_bytep)out;
   const size_t rowbytes = png_get_rowbytes(png->png_ptr, png->info_ptr);
@@ -139,7 +150,7 @@ int read_image(dt_imageio_png_t *png, void *out)
   png_read_end(png->png_ptr, png->info_ptr);
   png_destroy_read_struct(&png->png_ptr, &png->info_ptr, NULL);
 
-  free(row_pointers);
+  dt_free(row_pointers);
   fclose(png->f);
   return 0;
 }
@@ -165,11 +176,26 @@ dt_imageio_retval_t dt_imageio_open_png(dt_image_t *img, const char *filename, d
   height = img->height = image.height;
   bpp = image.bit_depth;
 
-  img->buf_dsc.channels = 4;
-  img->buf_dsc.datatype = TYPE_FLOAT;
+  img->dsc.channels = 4;
+  img->dsc.datatype = TYPE_FLOAT;
+  img->dsc.bpp = 4 * sizeof(float);
+  img->dsc.cst = IOP_CS_RGB; // png is always RGB
+  img->dsc.filters = 0u;
+  img->flags &= ~DT_IMAGE_RAW;
+  img->flags &= ~DT_IMAGE_S_RAW;
+  img->flags &= ~DT_IMAGE_HDR;
+  img->flags |= DT_IMAGE_LDR;
+  img->loader = LOADER_PNG;
+
+  if(IS_NULL_PTR(mbuf))
+  {
+    png_destroy_read_struct(&image.png_ptr, &image.info_ptr, NULL);
+    fclose(image.f);
+    return DT_IMAGEIO_OK;
+  }
 
   float *mipbuf = (float *)dt_mipmap_cache_alloc(mbuf, img);
-  if(!mipbuf)
+  if(IS_NULL_PTR(mipbuf))
   {
     fclose(image.f);
     png_destroy_read_struct(&image.png_ptr, &image.info_ptr, NULL);
@@ -177,9 +203,11 @@ dt_imageio_retval_t dt_imageio_open_png(dt_image_t *img, const char *filename, d
     return DT_IMAGEIO_CACHE_FULL;
   }
 
-  buf = dt_alloc_align(64, (size_t)image.height * png_get_rowbytes(image.png_ptr, image.info_ptr));
+  buf = dt_pixelpipe_cache_alloc_align_cache(
+      (size_t)image.height * png_get_rowbytes(image.png_ptr, image.info_ptr),
+      0);
 
-  if(!buf)
+  if(IS_NULL_PTR(buf))
   {
     fclose(image.f);
     png_destroy_read_struct(&image.png_ptr, &image.info_ptr, NULL);
@@ -189,7 +217,7 @@ dt_imageio_retval_t dt_imageio_open_png(dt_image_t *img, const char *filename, d
 
   if(read_image(&image, (void *)buf) != 0)
   {
-    dt_free_align(buf);
+    dt_pixelpipe_cache_free_align(buf);
     fprintf(stderr, "[png_open] could not read image `%s'\n", img->filename);
     return DT_IMAGEIO_FILE_CORRUPTED;
   }
@@ -207,7 +235,8 @@ dt_imageio_retval_t dt_imageio_open_png(dt_image_t *img, const char *filename, d
                                              + buf[2 * (3 * (j * width + i) + k) + 1]) * (1.0f / 65535.0f);
   }
 
-  dt_free_align(buf);
+  dt_pixelpipe_cache_free_align(buf);
+
   return DT_IMAGEIO_OK;
 }
 
@@ -232,7 +261,7 @@ int dt_imageio_png_read_profile(const char *filename, uint8_t **out)
   if(png_get_valid(image.png_ptr, image.info_ptr, PNG_INFO_iCCP) != 0
      && png_get_iCCP(image.png_ptr, image.info_ptr, &name, &compression_type, &profile, &proflen) != 0)
   {
-    *out = (uint8_t *)malloc(proflen);
+    *out = (uint8_t *)g_malloc(proflen);
     memcpy(*out, profile, proflen);
   }
   else
@@ -245,6 +274,8 @@ int dt_imageio_png_read_profile(const char *filename, uint8_t **out)
   return proflen;
 }
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

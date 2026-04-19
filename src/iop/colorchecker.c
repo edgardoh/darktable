@@ -1,36 +1,63 @@
 /*
     This file is part of darktable,
-    copyright (c) 2017 johannes hanika.
-
+    Copyright (C) 2016-2017 johannes hanika.
+    Copyright (C) 2016 Roman Lebedev.
+    Copyright (C) 2016, 2018-2019 Tobias Ellinghaus.
+    Copyright (C) 2016-2017 Ulrich Pegelow.
+    Copyright (C) 2017 Heiko Bauke.
+    Copyright (C) 2017 luzpaz.
+    Copyright (C) 2018-2020, 2022-2023, 2025-2026 Aurélien PIERRE.
+    Copyright (C) 2018 Edgardo Hoszowski.
+    Copyright (C) 2018 Maurizio Paglia.
+    Copyright (C) 2018-2022 Pascal Obry.
+    Copyright (C) 2018 rawfiner.
+    Copyright (C) 2019 Andreas Schneider.
+    Copyright (C) 2019 Bill Ferguson.
+    Copyright (C) 2019-2022 Diederik Ter Rahe.
+    Copyright (C) 2019 Diederik ter Rahe.
+    Copyright (C) 2019 mepi0011.
+    Copyright (C) 2020 Aldric Renaudin.
+    Copyright (C) 2020 Chris Elston.
+    Copyright (C) 2020-2021 Hubert Kowalski.
+    Copyright (C) 2020-2021 Ralf Brown.
+    Copyright (C) 2021 Dan Torop.
+    Copyright (C) 2021 Frank Loemker.
+    Copyright (C) 2021 lhietal.
+    Copyright (C) 2022 Hanno Schwalm.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2022 Philipp Lutz.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
+#include "common/darktable.h"
 #include "bauhaus/bauhaus.h"
-#include "common/colorspaces.h"
+#include "common/colorspaces_inline_conversions.h"
+#include "common/math.h"
 #include "common/opencl.h"
 #include "common/exif.h"
 #include "control/control.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
 #include "develop/imageop_math.h"
+#include "develop/openmp_maths.h"
 #include "develop/tiling.h"
 #include "dtgtk/drawingarea.h"
-#include "gui/accelerators.h"
+
 #include "gui/gtk.h"
 #include "gui/presets.h"
 #include "iop/iop_api.h"
 #include "iop/gaussian_elimination.h"
-#include "libs/colorpicker.h"
 
 #include <assert.h>
 #include <math.h>
@@ -91,7 +118,6 @@ typedef struct dt_iop_colorchecker_gui_data_t
 {
   GtkWidget *area, *combobox_patch, *scale_L, *scale_a, *scale_b, *scale_C, *combobox_target;
   int patch, drawn_patch;
-  cmsHTRANSFORM xform;
   int absolute_target; // 0: show relative offsets in sliders, 1: show absolute Lab values
 } dt_iop_colorchecker_gui_data_t;
 
@@ -115,6 +141,21 @@ const char *name()
   return _("color look up table");
 }
 
+const char *aliases()
+{
+  return _("profile|lut|color grading");
+}
+
+const char **description(struct dt_iop_module_t *self)
+{
+  return dt_iop_set_description(self, _("perform color space corrections and apply looks"),
+                                      _("corrective or creative"),
+                                      _("linear or non-linear, Lab, display-referred"),
+                                      _("defined by profile, Lab"),
+                                      _("linear or non-linear, Lab, display-referred"));
+}
+
+
 int default_group()
 {
   return IOP_GROUP_COLOR;
@@ -122,12 +163,20 @@ int default_group()
 
 int flags()
 {
-  return IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_ALLOW_TILING;
+  return IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_ALLOW_TILING | IOP_FLAGS_DEPRECATED;
 }
 
-int default_colorspace(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
+int default_colorspace(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece)
 {
-  return iop_cs_Lab;
+  return IOP_CS_LAB;
+}
+
+void input_format(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece,
+                  dt_iop_buffer_dsc_t *dsc)
+{
+  default_input_format(self, pipe, piece, dsc);
+  dsc->channels = 4;
+  dsc->datatype = TYPE_FLOAT;
 }
 
 int legacy_params(
@@ -268,11 +317,12 @@ void init_presets(dt_iop_module_so_t *self)
   p.target_b[21] = p.source_b[21] = 33.434604644775391;
   p.target_b[22] = p.source_b[22] = 9.5750093460083008;
   p.target_b[23] = p.source_b[23] = 41.285167694091797;
-  dt_gui_presets_add_generic(_("it8 skin tones"), self->op, self->version(), &p, sizeof(p), 1);
+  dt_gui_presets_add_generic(_("it8 skin tones"), self->op,
+                             self->version(), &p, sizeof(p), 1, DEVELOP_BLEND_CS_RGB_DISPLAY);
 
   // helmholtz/kohlrausch effect applied to black and white conversion.
   // implemented by wmader as an iop and matched as a clut for increased
-  // flexibility. this was done using darktable-chart and this is copied
+  // flexibility. this was done using ansel-chart and this is copied
   // from the resulting dtstyle output file:
   const char *hk_params_input =
     "9738b84231c098426fb8814234a82d422ac41d422e3fa04100004843f7daa24257e09a422a1a984225113842f89cc9410836ca4295049542ad1c9242887370427cb32b427c512242b5a40742545bd141808740412cc6964262e484429604c44100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ef6d3bc152c2acc1ef6566c093a522c2e7d4e4c1a87c7cc100000000b4c4dd407af09e40d060df418afc7d421dadd0413ec5124097d79041fcba2642fc9f484183eb92415d6b7040fcdcdc41b8fe2f42b64a1740fc8612c1276defc144432ec100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000d237eb4022a72842f5639742396d1442a2660d411c338b40000000006e35ca408df2054289658d4132327a4118427741d4cf08c0f8a4d5c03abed7c13fac36c23b41a6c03c2230c07d5088c26caff7c1e0e9c6bff14ecec073b028c29e0accc10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000085f2b642a4ba9a423c9a8442a6493c428baf28425667b64100004843a836a142a84e9b4226719d421cb15d424c22ee4175fcca4211ae96426e6d9a4243878142ef45354222f82542629527420280ff416c2066417e3996420d838e424182e3410000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000fa370000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000c8b700000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004837000000000000c8b60000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000018000000";
@@ -281,11 +331,12 @@ void init_presets(dt_iop_module_so_t *self)
       hk_params_input, strlen(hk_params_input), &params_len);
   assert(params_len == sizeof(dt_iop_colorchecker_params_t));
   assert(hk_params);
-  dt_gui_presets_add_generic(_("helmholtz/kohlrausch monochrome"), self->op, self->version(), hk_params, params_len, 1);
-  free(hk_params);
+  dt_gui_presets_add_generic(_("helmholtz/kohlrausch monochrome"), self->op,
+                             self->version(), hk_params, params_len, 1, DEVELOP_BLEND_CS_RGB_DISPLAY);
+  dt_free(hk_params);
 
   /** The following are based on Jo's Fuji film emulations, without tonecurve which is let to user choice
-   *  https://jo.dreggn.org/blog/darktable-fuji-styles.tar.xz
+   *  https://jo.dreggn.org/blog/ansel-fuji-styles.tar.xz
    * **/
 
   const char *astia_params_input =
@@ -296,8 +347,9 @@ void init_presets(dt_iop_module_so_t *self)
 
   assert(params_len == sizeof(dt_iop_colorchecker_params_t));
   assert(astia_params);
-  dt_gui_presets_add_generic(_("Fuji Astia emulation"), self->op, self->version(), astia_params, params_len, 1);
-  free(astia_params);
+  dt_gui_presets_add_generic(_("Fuji Astia emulation"), self->op,
+                             self->version(), astia_params, params_len, 1, DEVELOP_BLEND_CS_RGB_DISPLAY);
+  dt_free(astia_params);
 
 
   const char *chrome_params_input =
@@ -308,8 +360,9 @@ void init_presets(dt_iop_module_so_t *self)
 
   assert(params_len == sizeof(dt_iop_colorchecker_params_t));
   assert(chrome_params);
-  dt_gui_presets_add_generic(_("Fuji Classic Chrome emulation"), self->op, self->version(), chrome_params, params_len, 1);
-  free(chrome_params);
+  dt_gui_presets_add_generic(_("Fuji Classic Chrome emulation"), self->op,
+                             self->version(), chrome_params, params_len, 1, DEVELOP_BLEND_CS_RGB_DISPLAY);
+  dt_free(chrome_params);
 
 
   const char *mchrome_params_input =
@@ -320,8 +373,9 @@ void init_presets(dt_iop_module_so_t *self)
 
   assert(params_len == sizeof(dt_iop_colorchecker_params_t));
   assert(mchrome_params);
-  dt_gui_presets_add_generic(_("Fuji Monochrome emulation"), self->op, self->version(), mchrome_params, params_len, 1);
-  free(mchrome_params);
+  dt_gui_presets_add_generic(_("Fuji Monochrome emulation"), self->op,
+                             self->version(), mchrome_params, params_len, 1, DEVELOP_BLEND_CS_RGB_DISPLAY);
+  dt_free(mchrome_params);
 
 
   const char *provia_params_input =
@@ -332,8 +386,9 @@ void init_presets(dt_iop_module_so_t *self)
 
   assert(params_len == sizeof(dt_iop_colorchecker_params_t));
   assert(provia_params);
-  dt_gui_presets_add_generic(_("Fuji Provia emulation"), self->op, self->version(), provia_params, params_len, 1);
-  free(provia_params);
+  dt_gui_presets_add_generic(_("Fuji Provia emulation"), self->op,
+                             self->version(), provia_params, params_len, 1, DEVELOP_BLEND_CS_RGB_DISPLAY);
+  dt_free(provia_params);
 
 
   const char *velvia_params_input =
@@ -344,9 +399,9 @@ void init_presets(dt_iop_module_so_t *self)
 
   assert(params_len == sizeof(dt_iop_colorchecker_params_t));
   assert(velvia_params);
-  dt_gui_presets_add_generic(_("Fuji Velvia emulation"), self->op, self->version(), velvia_params, params_len, 1);
-  free(velvia_params);
-
+  dt_gui_presets_add_generic(_("Fuji Velvia emulation"), self->op,
+                             self->version(), velvia_params, params_len, 1, DEVELOP_BLEND_CS_RGB_DISPLAY);
+  dt_free(velvia_params);
 }
 
 // fast logarithms stolen from paul mineiro http://fastapprox.googlecode.com/svn/trunk/fastapprox/src/fastonebigheader.h
@@ -398,25 +453,6 @@ static inline v4sf kerneldist4(const float *x, const float *y)
 }
 #endif
 
-static inline float
-fastlog2 (float x)
-{
-  union { float f; uint32_t i; } vx = { x };
-  union { uint32_t i; float f; } mx = { (vx.i & 0x007FFFFF) | 0x3f000000 };
-  float y = vx.i;
-  y *= 1.1920928955078125e-7f;
-
-  return y - 124.22551499f
-    - 1.498030302f * mx.f
-    - 1.72587999f / (0.3520887068f + mx.f);
-}
-
-static inline float
-fastlog (float x)
-{
-  return 0.69314718f * fastlog2 (x);
-}
-
 // static inline float
 // fasterlog(float x)
 // {
@@ -428,7 +464,7 @@ fastlog (float x)
 
 // thinplate spline kernel \phi(r) = 2 r^2 ln(r)
 #if defined(_OPENMP) && defined(OPENMP_SIMD_)
-#pragma omp declare SIMD()
+#pragma omp declare simd
 #endif
 static inline float kernel(const float *x, const float *y)
 {
@@ -443,17 +479,15 @@ static inline float kernel(const float *x, const float *y)
   return r2*fastlog(MAX(1e-8f,r2));
 }
 
-void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
-             void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+__DT_CLONE_TARGETS__
+int process(struct dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
+             void *const ovoid)
 {
+  const dt_iop_roi_t *const roi_in = &piece->roi_in;
+  const dt_iop_roi_t *const roi_out = &piece->roi_out;
   const dt_iop_colorchecker_data_t *const data = (dt_iop_colorchecker_data_t *)piece->data;
-  const int ch = piece->colors;
-#ifdef _OPENMP
-#pragma omp parallel for default(none) \
-  dt_omp_firstprivate(ch, data, ivoid, ovoid, roi_in, roi_out) \
-  schedule(static) \
-  collapse(2)
-#endif
+  const int ch = 4;
+  __OMP_PARALLEL_FOR__(collapse(2))
   for(int j=0;j<roi_out->height;j++)
   {
     for(int i=0;i<roi_out->width;i++)
@@ -474,7 +508,7 @@ void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const 
                 data->coeff_b[data->num_patches+2] * in[1] +
                 data->coeff_b[data->num_patches+3] * in[2];
 #if defined(_OPENMP) && defined(OPENMP_SIMD_) // <== nice try, i don't think this does anything here
-#pragma omp SIMD()
+#pragma omp simd
 #endif
       for(int k=0;k<data->num_patches;k++)
       { // rbf from thin plate spline
@@ -485,68 +519,19 @@ void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const 
       }
     }
   }
-  if(piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK) dt_iop_alpha_copy(ivoid, ovoid, roi_out->width, roi_out->height);
+  if(pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK) dt_iop_alpha_copy(ivoid, ovoid, roi_out->width, roi_out->height);
+  return 0;
 }
 
-#if 0 // TODO:
-void process_sse2(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
-             void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_colorchecker_data_t *const data = (dt_iop_colorchecker_data_t *)piece->data;
-  const int ch = piece->colors;
-  // TODO: swizzle this so we can eval the distance of one point
-  // TODO: to four patches at the same time
-  v4sf source_Lab[data->num_patches];
-  for(int i=0;i<data->num_patches;i++)
-    source_Lab[i] = _mm_set_ps(1.0,
-        data->source_Lab[3*i+0],
-        data->source_Lab[3*i+1],
-        data->source_Lab[3*i+2]);
-#ifdef _OPENMP
-#pragma omp parallel for default(none) schedule(static) collapse(2)
-#endif
-  for(int j=0;j<roi_out->height;j++)
-  {
-    for(int i=0;i<roi_out->width;i++)
-    {
-      const float *in = ((float *)ivoid) + (size_t)ch * (j * roi_in->width + i);
-      float *out = ((float *)ovoid) + (size_t)ch * (j * roi_in->width + i);
-      // TODO: do this part in SSE (maybe need to store coeff_L in _mm128 on data struct)
-      out[0] = data->coeff_L[data->num_patches];
-      out[1] = data->coeff_a[data->num_patches];
-      out[2] = data->coeff_b[data->num_patches];
-      // polynomial part:
-      out[0] += data->coeff_L[data->num_patches+1] * in[0] +
-                data->coeff_L[data->num_patches+2] * in[1] +
-                data->coeff_L[data->num_patches+3] * in[2];
-      out[1] += data->coeff_a[data->num_patches+1] * in[0] +
-                data->coeff_a[data->num_patches+2] * in[1] +
-                data->coeff_a[data->num_patches+3] * in[2];
-      out[2] += data->coeff_b[data->num_patches+1] * in[0] +
-                data->coeff_b[data->num_patches+2] * in[1] +
-                data->coeff_b[data->num_patches+3] * in[2];
-      for(int k=0;k<data->num_patches;k+=4)
-      { // rbf from thin plate spline
-        const v4sf phi = kerneldist4(in, source_Lab[k]);
-        // TODO: add up 4x output channels
-        out[0] += data->coeff_L[k] * phi[0];
-        out[1] += data->coeff_a[k] * phi[0];
-        out[2] += data->coeff_b[k] * phi[0];
-      }
-    }
-  }
-  if(piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK) dt_iop_alpha_copy(ivoid, ovoid, roi_out->width, roi_out->height);
-}
-#endif
 
 #ifdef HAVE_OPENCL
-int process_cl(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+int process_cl(struct dt_iop_module_t *self, const dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out)
 {
+  const dt_iop_roi_t *const roi_out = &piece->roi_out;
   dt_iop_colorchecker_data_t *d = (dt_iop_colorchecker_data_t *)piece->data;
   dt_iop_colorchecker_global_data_t *gd = (dt_iop_colorchecker_global_data_t *)self->global_data;
 
-  const int devid = piece->pipe->devid;
+  const int devid = pipe->devid;
   const int width = roi_out->width;
   const int height = roi_out->height;
   const int num_patches = d->num_patches;
@@ -576,9 +561,9 @@ int process_cl(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_m
   }
 
   dev_params = dt_opencl_copy_host_to_device_constant(devid, params_size, params);
-  if(dev_params == NULL) goto error;
+  if(IS_NULL_PTR(dev_params)) goto error;
 
-  size_t sizes[3] = { ROUNDUPWD(width), ROUNDUPHT(height), 1 };
+  size_t sizes[3] = { ROUNDUPDWD(width, devid), ROUNDUPDHT(height, devid), 1 };
   dt_opencl_set_kernel_arg(devid, gd->kernel_colorchecker, 0, sizeof(cl_mem), (void *)&dev_in);
   dt_opencl_set_kernel_arg(devid, gd->kernel_colorchecker, 1, sizeof(cl_mem), (void *)&dev_out);
   dt_opencl_set_kernel_arg(devid, gd->kernel_colorchecker, 2, sizeof(int), (void *)&width);
@@ -589,11 +574,11 @@ int process_cl(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_m
   if(err != CL_SUCCESS) goto error;
 
   dt_opencl_release_mem_object(dev_params);
-  free(params);
+  dt_free(params);
   return TRUE;
 
 error:
-  free(params);
+  dt_free(params);
   dt_opencl_release_mem_object(dev_params);
   dt_print(DT_DEBUG_OPENCL, "[opencl_colorchecker] couldn't enqueue kernel! %d\n", err);
   return FALSE;
@@ -607,7 +592,7 @@ void commit_params(struct dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pix
   dt_iop_colorchecker_params_t *p = (dt_iop_colorchecker_params_t *)p1;
   dt_iop_colorchecker_data_t *d = (dt_iop_colorchecker_data_t *)piece->data;
 
-  d->num_patches = MIN(MAX_PATCHES, p->num_patches);
+  d->num_patches = CLAMP(p->num_patches, 0, MAX_PATCHES);
   const int N = d->num_patches, N4 = N + 4;
   for(int k = 0; k < N; k++)
   {
@@ -768,8 +753,8 @@ void commit_params(struct dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pix
   default:
   {
     // setup linear system of equations
-    double *A = malloc(N4 * N4 * sizeof(*A));
-    double *b = malloc(N4 * sizeof(*b));
+    double *A = malloc(sizeof(double) * N4 * N4);
+    double *b = malloc(sizeof(double) * N4);
     // coefficients from nonlinear radial kernel functions
     for(int j=0;j<N;j++)
       for(int i=j;i<N;i++)
@@ -784,7 +769,7 @@ void commit_params(struct dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pix
       for(int i=N;i<N4;i++)
         A[j*N4+i] = 0;
     // make coefficient matrix triangular
-    int *pivot = malloc(N4 * sizeof(*pivot));
+    int *pivot = malloc(sizeof(*pivot) * N4);
     if (gauss_make_triangular(A, pivot, N4))
     {
       // calculate coefficients for L channel
@@ -804,38 +789,36 @@ void commit_params(struct dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pix
       for(int i=0;i<N+4;i++) d->coeff_b[i] = b[i];
     }
     // free resources
-    free(pivot);
-    free(b);
-    free(A);
+    dt_free(pivot);
+    dt_free(b);
+    dt_free(A);
   }
   }
 }
 
 void init_pipe(struct dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = malloc(sizeof(dt_iop_colorchecker_data_t));
-  self->commit_params(self, self->default_params, pipe, piece);
+  piece->data = dt_calloc_align(sizeof(dt_iop_colorchecker_data_t));
+  piece->data_size = sizeof(dt_iop_colorchecker_data_t);
 }
 
 void cleanup_pipe(struct dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  free(piece->data);
+  dt_free_align(piece->data);
   piece->data = NULL;
 }
 
 void gui_reset(struct dt_iop_module_t *self)
 {
-  dt_iop_colorchecker_gui_data_t *g = (dt_iop_colorchecker_gui_data_t *)self->gui_data;
-  self->request_color_pick = DT_REQUEST_COLORPICK_OFF;
-  dt_bauhaus_widget_set_quad_active(g->combobox_patch, 0);
+  dt_iop_color_picker_reset(self, TRUE);
 }
 
-void gui_update(struct dt_iop_module_t *self)
+void _colorchecker_rebuild_patch_list(struct dt_iop_module_t *self)
 {
-  dt_iop_module_t *module = (dt_iop_module_t *)self;
   dt_iop_colorchecker_gui_data_t *g = (dt_iop_colorchecker_gui_data_t *)self->gui_data;
-  dt_iop_colorchecker_params_t *p = (dt_iop_colorchecker_params_t *)module->params;
+  dt_iop_colorchecker_params_t *p = (dt_iop_colorchecker_params_t *)self->params;
   if(g->patch >= p->num_patches || g->patch < 0) return;
+
   if(dt_bauhaus_combobox_length(g->combobox_patch) != p->num_patches)
   {
     dt_bauhaus_combobox_clear(g->combobox_patch);
@@ -849,7 +832,17 @@ void gui_update(struct dt_iop_module_t *self)
       dtgtk_drawing_area_set_aspect_ratio(g->area, 2.0/3.0);
     else
       dtgtk_drawing_area_set_aspect_ratio(g->area, 1.0);
+    // FIXME: why not just use g->patch for everything?
+    g->drawn_patch = dt_bauhaus_combobox_get(g->combobox_patch);
   }
+}
+
+void _colorchecker_update_sliders(struct dt_iop_module_t *self)
+{
+  dt_iop_colorchecker_gui_data_t *g = (dt_iop_colorchecker_gui_data_t *)self->gui_data;
+  dt_iop_colorchecker_params_t *p = (dt_iop_colorchecker_params_t *)self->params;
+  if(g->patch >= p->num_patches || g->patch < 0) return;
+
   if(g->absolute_target)
   {
     dt_bauhaus_slider_set(g->scale_L, p->target_L[g->patch]);
@@ -873,10 +866,16 @@ void gui_update(struct dt_iop_module_t *self)
         p->target_b[g->patch]*p->target_b[g->patch]);
     dt_bauhaus_slider_set(g->scale_C, Cout-Cin);
   }
-  gtk_widget_queue_draw(g->area);
+}
 
-  if (self->request_color_pick == DT_REQUEST_COLORPICK_OFF)
-    dt_bauhaus_widget_set_quad_active(g->combobox_patch, 0);
+void gui_update(struct dt_iop_module_t *self)
+{
+  dt_iop_colorchecker_gui_data_t *g = (dt_iop_colorchecker_gui_data_t *)self->gui_data;
+
+  _colorchecker_rebuild_patch_list(self);
+  _colorchecker_update_sliders(self);
+
+  gtk_widget_queue_draw(g->area);
 }
 
 void init(dt_iop_module_t *module)
@@ -886,22 +885,15 @@ void init(dt_iop_module_t *module)
   module->default_enabled = 0;
   module->params_size = sizeof(dt_iop_colorchecker_params_t);
   module->gui_data = NULL;
-  dt_iop_colorchecker_params_t tmp;
-  tmp.num_patches = 24;
-  for(int k=0;k<tmp.num_patches;k++) tmp.source_L[k] = colorchecker_Lab[3*k+0];
-  for(int k=0;k<tmp.num_patches;k++) tmp.source_a[k] = colorchecker_Lab[3*k+1];
-  for(int k=0;k<tmp.num_patches;k++) tmp.source_b[k] = colorchecker_Lab[3*k+2];
-  for(int k=0;k<tmp.num_patches;k++) tmp.target_L[k] = colorchecker_Lab[3*k+0];
-  for(int k=0;k<tmp.num_patches;k++) tmp.target_a[k] = colorchecker_Lab[3*k+1];
-  for(int k=0;k<tmp.num_patches;k++) tmp.target_b[k] = colorchecker_Lab[3*k+2];
-  memcpy(module->params, &tmp, sizeof(dt_iop_colorchecker_params_t));
-  memcpy(module->default_params, &tmp, sizeof(dt_iop_colorchecker_params_t));
-}
 
-void cleanup(dt_iop_module_t *module)
-{
-  free(module->params);
-  module->params = NULL;
+  dt_iop_colorchecker_params_t *d = module->default_params;
+  d->num_patches = colorchecker_patches;
+  for(int k = 0; k < d->num_patches; k++)
+  {
+    d->source_L[k] = d->target_L[k] = colorchecker_Lab[3*k+0];
+    d->source_a[k] = d->target_a[k] = colorchecker_Lab[3*k+1];
+    d->source_b[k] = d->target_b[k] = colorchecker_Lab[3*k+2];
+  }
 }
 
 void init_global(dt_iop_module_so_t *module)
@@ -918,28 +910,40 @@ void cleanup_global(dt_iop_module_so_t *module)
 {
   dt_iop_colorchecker_global_data_t *gd = (dt_iop_colorchecker_global_data_t *)module->data;
   dt_opencl_free_kernel(gd->kernel_colorchecker);
-  free(module->data);
-  module->data = NULL;
+  dt_free(module->data);
 }
 
-static void picker_callback(GtkWidget *button, gpointer user_data)
+void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_module_t *self = (dt_iop_module_t *)user_data;
-  if(darktable.gui->reset) return;
+  dt_iop_colorchecker_gui_data_t *g = (dt_iop_colorchecker_gui_data_t *)self->gui_data;
+  dt_iop_colorchecker_params_t *p = (dt_iop_colorchecker_params_t *)self->params;
+  if(p->num_patches <= 0) return;
 
-  if(self->request_color_pick != DT_REQUEST_COLORPICK_MODULE)
-    self->request_color_pick = DT_REQUEST_COLORPICK_MODULE;
-  else
-    self->request_color_pick = DT_REQUEST_COLORPICK_OFF;
+  // determine patch based on color picker result
+  const dt_aligned_pixel_t picked_mean = { self->picked_color[0], self->picked_color[1], self->picked_color[2] };
+  int best_patch = 0;
+  for(int patch = 1; patch < p->num_patches; patch++)
+  {
+    const dt_aligned_pixel_t Lab = { p->source_L[patch], p->source_a[patch], p->source_b[patch] };
+    if((self->request_color_pick == DT_REQUEST_COLORPICK_MODULE)
+       && (sqf(picked_mean[0] - Lab[0])
+               + sqf(picked_mean[1] - Lab[1])
+               + sqf(picked_mean[2] - Lab[2])
+           < sqf(picked_mean[0] - p->source_L[best_patch])
+                 + sqf(picked_mean[1] - p->source_a[best_patch])
+                 + sqf(picked_mean[2] - p->source_b[best_patch])))
+      best_patch = patch;
+  }
 
-  dt_iop_request_focus(self);
-
-  if(self->request_color_pick != DT_REQUEST_COLORPICK_OFF)
-    dt_dev_reprocess_all(self->dev);
-  else
-    dt_control_queue_redraw();
-
-  if(self->off) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(self->off), 1);
+  if(best_patch != g->drawn_patch)
+  {
+    g->patch = g->drawn_patch = best_patch;
+    ++darktable.gui->reset;
+    dt_bauhaus_combobox_set(g->combobox_patch, g->drawn_patch);
+    _colorchecker_update_sliders(self);
+    --darktable.gui->reset;
+    gtk_widget_queue_draw(g->area);
+  }
 }
 
 static void target_L_callback(GtkWidget *slider, gpointer user_data)
@@ -952,7 +956,7 @@ static void target_L_callback(GtkWidget *slider, gpointer user_data)
     p->target_L[g->patch] = dt_bauhaus_slider_get(slider);
   else
     p->target_L[g->patch] = p->source_L[g->patch] + dt_bauhaus_slider_get(slider);
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
 }
 
 static void target_a_callback(GtkWidget *slider, gpointer user_data)
@@ -967,10 +971,9 @@ static void target_a_callback(GtkWidget *slider, gpointer user_data)
     const float Cout = sqrtf(
         p->target_a[g->patch]*p->target_a[g->patch]+
         p->target_b[g->patch]*p->target_b[g->patch]);
-    const int reset = darktable.gui->reset;
-    darktable.gui->reset = 1; // avoid history item
+    ++darktable.gui->reset; // avoid history item
     dt_bauhaus_slider_set(g->scale_C, Cout);
-    darktable.gui->reset = reset;
+    --darktable.gui->reset;
   }
   else
   {
@@ -981,12 +984,11 @@ static void target_a_callback(GtkWidget *slider, gpointer user_data)
     const float Cout = sqrtf(
         p->target_a[g->patch]*p->target_a[g->patch]+
         p->target_b[g->patch]*p->target_b[g->patch]);
-    const int reset = darktable.gui->reset;
-    darktable.gui->reset = 1; // avoid history item
+    ++darktable.gui->reset; // avoid history item
     dt_bauhaus_slider_set(g->scale_C, Cout-Cin);
-    darktable.gui->reset = reset;
+    --darktable.gui->reset;
   }
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
 }
 
 static void target_b_callback(GtkWidget *slider, gpointer user_data)
@@ -1001,10 +1003,9 @@ static void target_b_callback(GtkWidget *slider, gpointer user_data)
     const float Cout = sqrtf(
         p->target_a[g->patch]*p->target_a[g->patch]+
         p->target_b[g->patch]*p->target_b[g->patch]);
-    const int reset = darktable.gui->reset;
-    darktable.gui->reset = 1; // avoid history item
+    ++darktable.gui->reset; // avoid history item
     dt_bauhaus_slider_set(g->scale_C, Cout);
-    darktable.gui->reset = reset;
+    --darktable.gui->reset;
   }
   else
   {
@@ -1015,12 +1016,11 @@ static void target_b_callback(GtkWidget *slider, gpointer user_data)
     const float Cout = sqrtf(
         p->target_a[g->patch]*p->target_a[g->patch]+
         p->target_b[g->patch]*p->target_b[g->patch]);
-    const int reset = darktable.gui->reset;
-    darktable.gui->reset = 1; // avoid history item
+    ++darktable.gui->reset; // avoid history item
     dt_bauhaus_slider_set(g->scale_C, Cout-Cin);
-    darktable.gui->reset = reset;
+    --darktable.gui->reset;
   }
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
 }
 
 static void target_C_callback(GtkWidget *slider, gpointer user_data)
@@ -1041,24 +1041,22 @@ static void target_C_callback(GtkWidget *slider, gpointer user_data)
     const float Cnew = CLAMP(dt_bauhaus_slider_get(slider), 0.01, 128.0);
     p->target_a[g->patch] = CLAMP(p->target_a[g->patch]*Cnew/Cout, -128.0, 128.0);
     p->target_b[g->patch] = CLAMP(p->target_b[g->patch]*Cnew/Cout, -128.0, 128.0);
-    const int reset = darktable.gui->reset;
-    darktable.gui->reset = 1; // avoid history item
+    ++darktable.gui->reset; // avoid history item
     dt_bauhaus_slider_set(g->scale_a, p->target_a[g->patch]);
     dt_bauhaus_slider_set(g->scale_b, p->target_b[g->patch]);
-    darktable.gui->reset = reset;
+    --darktable.gui->reset;
   }
   else
   {
     const float Cnew = CLAMP(Cin + dt_bauhaus_slider_get(slider), 0.01, 128.0);
     p->target_a[g->patch] = CLAMP(p->target_a[g->patch]*Cnew/Cout, -128.0, 128.0);
     p->target_b[g->patch] = CLAMP(p->target_b[g->patch]*Cnew/Cout, -128.0, 128.0);
-    const int reset = darktable.gui->reset;
-    darktable.gui->reset = 1; // avoid history item
+    ++darktable.gui->reset; // avoid history item
     dt_bauhaus_slider_set(g->scale_a, p->target_a[g->patch] - p->source_a[g->patch]);
     dt_bauhaus_slider_set(g->scale_b, p->target_b[g->patch] - p->source_b[g->patch]);
-    darktable.gui->reset = reset;
+    --darktable.gui->reset;
   }
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
 }
 
 static void target_callback(GtkWidget *combo, gpointer user_data)
@@ -1066,19 +1064,25 @@ static void target_callback(GtkWidget *combo, gpointer user_data)
   dt_iop_module_t *self = (dt_iop_module_t *)user_data;
   dt_iop_colorchecker_gui_data_t *g = (dt_iop_colorchecker_gui_data_t *)self->gui_data;
   g->absolute_target = dt_bauhaus_combobox_get(combo);
+  ++darktable.gui->reset;
+  _colorchecker_update_sliders(self);
+  --darktable.gui->reset;
   // switch off colour picker, it'll interfere with other changes of the patch:
-  self->request_color_pick = DT_REQUEST_COLORPICK_OFF;
-  self->gui_update(self);
+  dt_iop_color_picker_reset(self, TRUE);
+  gtk_widget_queue_draw(g->area);
 }
 
 static void patch_callback(GtkWidget *combo, gpointer user_data)
 {
   dt_iop_module_t *self = (dt_iop_module_t *)user_data;
   dt_iop_colorchecker_gui_data_t *g = (dt_iop_colorchecker_gui_data_t *)self->gui_data;
-  g->patch = dt_bauhaus_combobox_get(combo);
+  g->drawn_patch = g->patch = dt_bauhaus_combobox_get(combo);
+  ++darktable.gui->reset;
+  _colorchecker_update_sliders(self);
+  --darktable.gui->reset;
   // switch off colour picker, it'll interfere with other changes of the patch:
-  self->request_color_pick = DT_REQUEST_COLORPICK_OFF;
-  self->gui_update(self);
+  dt_iop_color_picker_reset(self, TRUE);
+  gtk_widget_queue_draw(g->area);
 }
 
 static gboolean checker_draw(GtkWidget *widget, cairo_t *crf, gpointer user_data)
@@ -1096,42 +1100,22 @@ static gboolean checker_draw(GtkWidget *widget, cairo_t *crf, gpointer user_data
   cairo_set_source_rgb(cr, .2, .2, .2);
   cairo_paint(cr);
 
-  const float *picked_mean = self->picked_color;
-  int besti = 0, bestj = 0;
   cairo_set_antialias(cr, CAIRO_ANTIALIAS_NONE);
-  int cells_x = 6, cells_y = 4;
-  if(p->num_patches > 24)
-  {
-    cells_x = 7;
-    cells_y = 7;
-  }
+  const int cells_x = p->num_patches > 24 ? 7 : 6;
+  const int cells_y = p->num_patches > 24 ? 7 : 4;
   for(int j = 0; j < cells_y; j++)
   {
     for(int i = 0; i < cells_x; i++)
     {
-      double rgb[3] = { 0.5, 0.5, 0.5 }; // Lab: rgb grey converted to Lab
-      cmsCIELab Lab;
       const int patch = i + j*cells_x;
       if(patch >= p->num_patches) continue;
-      Lab.L = p->source_L[patch];
-      Lab.a = p->source_a[patch];
-      Lab.b = p->source_b[patch];
-      if((self->request_color_pick == DT_REQUEST_COLORPICK_MODULE)
-         && ((picked_mean[0] - Lab.L) * (picked_mean[0] - Lab.L)
-                 + (picked_mean[1] - Lab.a) * (picked_mean[1] - Lab.a)
-                 + (picked_mean[2] - Lab.b) * (picked_mean[2] - Lab.b)
-             < (picked_mean[0] - p->source_L[cells_x * bestj + besti])
-                       * (picked_mean[0] - p->source_L[cells_x * bestj + besti])
-                   + (picked_mean[1] - p->source_a[cells_x * bestj + besti])
-                         * (picked_mean[1] - p->source_a[cells_x * bestj + besti])
-                   + (picked_mean[2] - p->source_b[cells_x * bestj + besti])
-                         * (picked_mean[2] - p->source_b[cells_x * bestj + besti])))
-      {
-        besti = i;
-        bestj = j;
-      }
-      cmsDoTransform(g->xform, &Lab, rgb, 1);
+
+      const dt_aligned_pixel_t Lab = { p->source_L[patch], p->source_a[patch], p->source_b[patch] };
+      dt_aligned_pixel_t rgb, XYZ;
+      dt_Lab_to_XYZ(Lab, XYZ);
+      dt_XYZ_to_sRGB(XYZ, rgb);
       cairo_set_source_rgb(cr, rgb[0], rgb[1], rgb[2]);
+
       cairo_rectangle(cr, width * i / (float)cells_x, height * j / (float)cells_y,
           width / (float)cells_x - DT_PIXEL_APPLY_DPI(1),
           height / (float)cells_y - DT_PIXEL_APPLY_DPI(1));
@@ -1160,39 +1144,17 @@ static gboolean checker_draw(GtkWidget *widget, cairo_t *crf, gpointer user_data
     }
   }
 
-  dt_bauhaus_widget_set_quad_paint(
-      g->combobox_patch, dtgtk_cairo_paint_colorpicker,
-      (self->request_color_pick == DT_REQUEST_COLORPICK_MODULE ? CPF_ACTIVE : CPF_NONE), NULL);
-
-  // highlight patch that is closest to picked colour,
-  // or the one selected in the combobox.
-  if(self->request_color_pick != DT_REQUEST_COLORPICK_MODULE)
-  {
-    int i = dt_bauhaus_combobox_get(g->combobox_patch);
-    besti = i % cells_x;
-    bestj = i / cells_x;
-    g->drawn_patch = cells_x * bestj + besti;
-  }
-  else if(self->request_color_pick == DT_REQUEST_COLORPICK_MODULE)
-  {
-    // freshly picked, also select it in gui:
-    int pick = self->request_color_pick;
-    g->drawn_patch = cells_x * bestj + besti;
-    const int reset = darktable.gui->reset;
-    darktable.gui->reset = 1;
-    dt_bauhaus_combobox_set(g->combobox_patch, g->drawn_patch);
-    g->patch = g->drawn_patch;
-    self->gui_update(self);
-    darktable.gui->reset = reset;
-    self->request_color_pick = pick; // restore, the combobox will kill it
-  }
+  const int draw_i = g->drawn_patch % cells_x;
+  const int draw_j = g->drawn_patch / cells_x;
+  float color = 1.0;
+  if(p->source_L[g->drawn_patch] > 80) color = 0.0;
   cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(2.));
-  cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+  cairo_set_source_rgb(cr, color, color, color);
   cairo_rectangle(cr,
-      width * besti / (float)cells_x + DT_PIXEL_APPLY_DPI(5),
-      height * bestj / (float)cells_y + DT_PIXEL_APPLY_DPI(5),
-      width / (float)cells_x - DT_PIXEL_APPLY_DPI(11),
-      height / (float)cells_y - DT_PIXEL_APPLY_DPI(11));
+      width * draw_i / (float) cells_x + DT_PIXEL_APPLY_DPI(5),
+      height * draw_j / (float) cells_y + DT_PIXEL_APPLY_DPI(5),
+      width / (float) cells_x - DT_PIXEL_APPLY_DPI(11),
+      height / (float) cells_y - DT_PIXEL_APPLY_DPI(11));
   cairo_stroke(cr);
 
   cairo_destroy(cr);
@@ -1229,9 +1191,9 @@ static gboolean checker_motion_notify(GtkWidget *widget, GdkEventMotion *event,
       _("(%2.2f %2.2f %2.2f)\n"
         "altered patches are marked with an outline\n"
         "click to select\n"
-        "double click to reset\n"
+        "double-click to reset\n"
         "right click to delete patch\n"
-        "shift-click while color picking to replace patch"),
+        "shift+click while color picking to replace patch"),
       p->source_L[patch], p->source_a[patch], p->source_b[patch]);
   gtk_widget_set_tooltip_text(g->area, tooltip);
   return TRUE;
@@ -1263,8 +1225,11 @@ static gboolean checker_button_press(GtkWidget *widget, GdkEventButton *event,
     p->target_L[patch] = p->source_L[patch];
     p->target_a[patch] = p->source_a[patch];
     p->target_b[patch] = p->source_b[patch];
-    dt_dev_add_history_item(darktable.develop, self, TRUE);
-    self->gui_update(self);
+    dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
+    ++darktable.gui->reset;
+    _colorchecker_update_sliders(self);
+    --darktable.gui->reset;
+    gtk_widget_queue_draw(g->area);
     return TRUE;
   }
   else if(event->button == 3 && (patch < p->num_patches))
@@ -1278,12 +1243,16 @@ static gboolean checker_button_press(GtkWidget *widget, GdkEventButton *event,
     memmove(p->source_a+patch, p->source_a+patch+1, sizeof(float)*(p->num_patches-1-patch));
     memmove(p->source_b+patch, p->source_b+patch+1, sizeof(float)*(p->num_patches-1-patch));
     p->num_patches--;
-    dt_dev_add_history_item(darktable.develop, self, TRUE);
-    self->gui_update(self);
+    dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
+    ++darktable.gui->reset;
+    _colorchecker_rebuild_patch_list(self);
+    _colorchecker_update_sliders(self);
+    --darktable.gui->reset;
+    gtk_widget_queue_draw(g->area);
     return TRUE;
   }
   else if((event->button == 1) &&
-          ((event->state & GDK_SHIFT_MASK) == GDK_SHIFT_MASK) &&
+          dt_modifier_is(event->state, GDK_SHIFT_MASK) &&
           (self->request_color_pick == DT_REQUEST_COLORPICK_MODULE))
   {
     // shift-left while colour picking: replace source colour
@@ -1311,8 +1280,15 @@ static gboolean checker_button_press(GtkWidget *widget, GdkEventButton *event,
       p->target_L[patch] = p->source_L[patch] = self->picked_color[0];
       p->target_a[patch] = p->source_a[patch] = self->picked_color[1];
       p->target_b[patch] = p->source_b[patch] = self->picked_color[2];
-      dt_dev_add_history_item(darktable.develop, self, TRUE);
-      self->gui_update(self);
+      dt_dev_add_history_item(darktable.develop, self, TRUE, TRUE);
+
+      ++darktable.gui->reset;
+      _colorchecker_rebuild_patch_list(self);
+      dt_bauhaus_combobox_set(g->combobox_patch, patch);
+      _colorchecker_update_sliders(self);
+      --darktable.gui->reset;
+      g->patch = g->drawn_patch = patch;
+      gtk_widget_queue_draw(g->area);
     }
     return TRUE;
   }
@@ -1329,20 +1305,18 @@ static gboolean checker_leave_notify(GtkWidget *widget, GdkEventCrossing *event,
 
 void gui_init(struct dt_iop_module_t *self)
 {
-  self->gui_data = malloc(sizeof(dt_iop_colorchecker_gui_data_t));
-  dt_iop_colorchecker_gui_data_t *g = (dt_iop_colorchecker_gui_data_t *)self->gui_data;
-  dt_iop_colorchecker_params_t *p = (dt_iop_colorchecker_params_t *)self->params;
+  dt_iop_colorchecker_gui_data_t *g = IOP_GUI_ALLOC(colorchecker);
+  dt_iop_colorchecker_params_t *p = (dt_iop_colorchecker_params_t *)self->default_params;
 
   self->widget = gtk_box_new(GTK_ORIENTATION_VERTICAL, DT_BAUHAUS_SPACE);
-  dt_gui_add_help_link(self->widget, dt_get_help_url(self->op));
 
   // custom 24-patch widget in addition to combo box
   g->area = dtgtk_drawing_area_new_with_aspect_ratio(4.0/6.0);
   gtk_box_pack_start(GTK_BOX(self->widget), g->area, TRUE, TRUE, 0);
 
-  gtk_widget_add_events(GTK_WIDGET(g->area), GDK_POINTER_MOTION_MASK | GDK_POINTER_MOTION_HINT_MASK
+  gtk_widget_add_events(GTK_WIDGET(g->area), GDK_POINTER_MOTION_MASK
                                              | GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK
-                                             | GDK_LEAVE_NOTIFY_MASK | GDK_SCROLL_MASK);
+                                             | GDK_LEAVE_NOTIFY_MASK);
   g_signal_connect(G_OBJECT(g->area), "draw", G_CALLBACK(checker_draw), self);
   g_signal_connect(G_OBJECT(g->area), "button-press-event", G_CALLBACK(checker_button_press), self);
   g_signal_connect(G_OBJECT(g->area), "motion-notify-event", G_CALLBACK(checker_motion_notify), self);
@@ -1350,8 +1324,8 @@ void gui_init(struct dt_iop_module_t *self)
 
   g->patch = 0;
   g->drawn_patch = -1;
-  g->combobox_patch = dt_bauhaus_combobox_new(self);
-  dt_bauhaus_widget_set_label(g->combobox_patch, NULL, _("patch"));
+  g->combobox_patch = dt_bauhaus_combobox_new(darktable.bauhaus, DT_GUI_MODULE(self));
+  dt_bauhaus_widget_set_label(g->combobox_patch, N_("patch"));
   gtk_widget_set_tooltip_text(g->combobox_patch, _("color checker patch"));
   char cboxentry[1024];
   for(int k=0;k<p->num_patches;k++)
@@ -1359,35 +1333,35 @@ void gui_init(struct dt_iop_module_t *self)
     snprintf(cboxentry, sizeof(cboxentry), _("patch #%d"), k);
     dt_bauhaus_combobox_add(g->combobox_patch, cboxentry);
   }
-  self->request_color_pick = DT_REQUEST_COLORPICK_OFF;
-  dt_bauhaus_widget_set_quad_paint(g->combobox_patch, dtgtk_cairo_paint_colorpicker, CPF_NONE, NULL);
 
-  g->scale_L = dt_bauhaus_slider_new_with_range(self, -100.0, 200.0, 1.0, 0.0f, 2);
-  gtk_widget_set_tooltip_text(g->scale_L, _("lightness offset"));
-  dt_bauhaus_widget_set_label(g->scale_L, NULL, _("lightness"));
+  dt_color_picker_new(self, DT_COLOR_PICKER_POINT_AREA, g->combobox_patch);
 
-  g->scale_a = dt_bauhaus_slider_new_with_range(self, -256.0, 256.0, 1.0, 0.0f, 2);
-  gtk_widget_set_tooltip_text(g->scale_a, _("chroma offset green/red"));
-  dt_bauhaus_widget_set_label(g->scale_a, NULL, _("green/red"));
+  g->scale_L = dt_bauhaus_slider_new_with_range(darktable.bauhaus, DT_GUI_MODULE(self), -100.0, 200.0, 0, 0.0f, 2);
+  gtk_widget_set_tooltip_text(g->scale_L, _("adjust target color Lab 'L' channel\nlower values darken target color while higher brighten it"));
+  dt_bauhaus_widget_set_label(g->scale_L, N_("lightness"));
+
+  g->scale_a = dt_bauhaus_slider_new_with_range(darktable.bauhaus, DT_GUI_MODULE(self), -256.0, 256.0, 0, 0.0f, 2);
+  gtk_widget_set_tooltip_text(g->scale_a, _("adjust target color Lab 'a' channel\nlower values shift target color towards greens while higher shift towards magentas"));
+  dt_bauhaus_widget_set_label(g->scale_a, N_("green-magenta offset"));
   dt_bauhaus_slider_set_stop(g->scale_a, 0.0, 0.0, 1.0, 0.2);
   dt_bauhaus_slider_set_stop(g->scale_a, 0.5, 1.0, 1.0, 1.0);
   dt_bauhaus_slider_set_stop(g->scale_a, 1.0, 1.0, 0.0, 0.2);
 
-  g->scale_b = dt_bauhaus_slider_new_with_range(self, -256.0, 256.0, 1.0, 0.0f, 2);
-  gtk_widget_set_tooltip_text(g->scale_b, _("chroma offset blue/yellow"));
-  dt_bauhaus_widget_set_label(g->scale_b, NULL, _("blue/yellow"));
+  g->scale_b = dt_bauhaus_slider_new_with_range(darktable.bauhaus, DT_GUI_MODULE(self), -256.0, 256.0, 0, 0.0f, 2);
+  gtk_widget_set_tooltip_text(g->scale_b, _("adjust target color Lab 'b' channel\nlower values shift target color towards blues while higher shift towards yellows"));
+  dt_bauhaus_widget_set_label(g->scale_b, N_("blue-yellow offset"));
   dt_bauhaus_slider_set_stop(g->scale_b, 0.0, 0.0, 0.0, 1.0);
   dt_bauhaus_slider_set_stop(g->scale_b, 0.5, 1.0, 1.0, 1.0);
   dt_bauhaus_slider_set_stop(g->scale_b, 1.0, 1.0, 1.0, 0.0);
 
-  g->scale_C = dt_bauhaus_slider_new_with_range(self, -128.0, 128.0, 1.0f, 0.0f, 2);
-  gtk_widget_set_tooltip_text(g->scale_C, _("saturation offset"));
-  dt_bauhaus_widget_set_label(g->scale_C, NULL, _("saturation"));
+  g->scale_C = dt_bauhaus_slider_new_with_range(darktable.bauhaus, DT_GUI_MODULE(self), -128.0, 128.0, 0, 0.0f, 2);
+  gtk_widget_set_tooltip_text(g->scale_C, _("adjust target color saturation\nadjusts 'a' and 'b' channels of target color in Lab space simultaneously\nlower values scale towards lower saturation while higher scale towards higher saturation"));
+  dt_bauhaus_widget_set_label(g->scale_C, N_("saturation"));
 
   g->absolute_target = 0;
-  g->combobox_target = dt_bauhaus_combobox_new(self);
-  dt_bauhaus_widget_set_label(g->combobox_target, 0, _("target color"));
-  gtk_widget_set_tooltip_text(g->combobox_target, _("control target color of the patches via relative offsets or via absolute Lab values"));
+  g->combobox_target = dt_bauhaus_combobox_new(darktable.bauhaus, DT_GUI_MODULE(self));
+  dt_bauhaus_widget_set_label(g->combobox_target, N_("target color"));
+  gtk_widget_set_tooltip_text(g->combobox_target, _("control target color of the patches\nrelative - target color is relative from the patch original color\nabsolute - target color is absolute Lab value"));
   dt_bauhaus_combobox_add(g->combobox_target, _("relative"));
   dt_bauhaus_combobox_add(g->combobox_target, _("absolute"));
 
@@ -1399,29 +1373,17 @@ void gui_init(struct dt_iop_module_t *self)
   gtk_box_pack_start(GTK_BOX(self->widget), g->combobox_target, TRUE, TRUE, 0);
 
   g_signal_connect(G_OBJECT(g->combobox_patch), "value-changed", G_CALLBACK(patch_callback), self);
-  g_signal_connect(G_OBJECT(g->combobox_patch), "quad-pressed", G_CALLBACK(picker_callback), self);
   g_signal_connect(G_OBJECT(g->scale_L), "value-changed", G_CALLBACK(target_L_callback), self);
   g_signal_connect(G_OBJECT(g->scale_a), "value-changed", G_CALLBACK(target_a_callback), self);
   g_signal_connect(G_OBJECT(g->scale_b), "value-changed", G_CALLBACK(target_b_callback), self);
   g_signal_connect(G_OBJECT(g->scale_C), "value-changed", G_CALLBACK(target_C_callback), self);
   g_signal_connect(G_OBJECT(g->combobox_target), "value-changed", G_CALLBACK(target_callback), self);
-
-  cmsHPROFILE hsRGB = dt_colorspaces_get_profile(DT_COLORSPACE_SRGB, "", DT_PROFILE_DIRECTION_IN)->profile;
-  cmsHPROFILE hLab = dt_colorspaces_get_profile(DT_COLORSPACE_LAB, "", DT_PROFILE_DIRECTION_ANY)->profile;
-  g->xform = cmsCreateTransform(hLab, TYPE_Lab_DBL, hsRGB, TYPE_RGB_DBL, INTENT_PERCEPTUAL,
-                                0); // cmsFLAGS_NOTPRECALC);
-}
-
-void gui_cleanup(struct dt_iop_module_t *self)
-{
-  dt_iop_colorchecker_gui_data_t *g = (dt_iop_colorchecker_gui_data_t *)self->gui_data;
-  cmsDeleteTransform(g->xform);
-  free(self->gui_data);
-  self->gui_data = NULL;
 }
 
 #undef MAX_PATCHES
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

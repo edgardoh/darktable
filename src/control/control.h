@@ -1,18 +1,40 @@
 /*
     This file is part of darktable,
-    copyright (c) 2009--2010 johannes hanika.
-    copyright (c) 2011 henrik andersson.
-
+    Copyright (C) 2009-2012, 2014-2015 johannes hanika.
+    Copyright (C) 2010-2011 Henrik Andersson.
+    Copyright (C) 2011 Robert Bieber.
+    Copyright (C) 2012 Richard Wonka.
+    Copyright (C) 2012-2017 Tobias Ellinghaus.
+    Copyright (C) 2013 Jochem Kossen.
+    Copyright (C) 2013, 2015 Jérémy Rosen.
+    Copyright (C) 2013 Simon Spannagel.
+    Copyright (C) 2014, 2019-2020 Aldric Renaudin.
+    Copyright (C) 2014, 2020-2021 Pascal Obry.
+    Copyright (C) 2014-2016 Roman Lebedev.
+    Copyright (C) 2015 Bruce Guenter.
+    Copyright (C) 2016-2017 Peter Budai.
+    Copyright (C) 2018 Andreas Schneider.
+    Copyright (C) 2018-2019 Edgardo Hoszowski.
+    Copyright (C) 2018 rawfiner.
+    Copyright (C) 2019, 2022-2023, 2025 Aurélien PIERRE.
+    Copyright (C) 2020 Chris Elston.
+    Copyright (C) 2020-2022 Diederik Ter Rahe.
+    Copyright (C) 2020 Hanno Schwalm.
+    Copyright (C) 2021 Ralf Brown.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2024, 2026 Guillaume Stutin.
+    Copyright (C) 2025 Alynx Zhou.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -21,6 +43,7 @@
 
 #include "common/darktable.h"
 #include "common/dtpthread.h"
+
 #include "control/settings.h"
 
 #include <gtk/gtk.h>
@@ -38,34 +61,64 @@
 #include <shobjidl.h>
 #endif
 
-// A mask to strip out the Ctrl, Shift, and Alt mod keys for shortcuts
-#define KEY_STATE_MASK (GDK_CONTROL_MASK | GDK_SHIFT_MASK | GDK_MOD1_MASK)
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 struct dt_lib_backgroundjob_element_t;
 
 typedef GdkCursorType dt_cursor_t;
 
+typedef struct dt_control_pointer_input_t
+{
+  /* Widget-space pointer position from the latest motion/button event. */
+  double x;
+  double y;
+  /* Normalized in [0, 1]. */
+  double pressure;
+  gboolean has_pressure;
+  /* Raw tablet tilt axes (typically in [-1, 1]). */
+  double tilt_x;
+  double tilt_y;
+  /* Magnitude of tilt vector, normalized in [0, 1]. */
+  double tilt;
+  gboolean has_tilt;
+  /* Normalized in [0, 1]. */
+  double acceleration;
+  guint32 time_ms;
+} dt_control_pointer_input_t;
+
 // called from gui
 void *dt_control_expose(void *voidptr);
-gboolean dt_control_draw_endmarker(GtkWidget *widget, cairo_t *crf, gpointer user_data);
 void dt_control_button_pressed(double x, double y, double pressure, int which, int type, uint32_t state);
 void dt_control_button_released(double x, double y, int which, uint32_t state);
 void dt_control_mouse_moved(double x, double y, double pressure, int which);
+void dt_control_set_pointer_input(const dt_control_pointer_input_t *input);
+void dt_control_get_pointer_input(dt_control_pointer_input_t *input);
+void dt_control_key_pressed(GdkEventKey *event);
 void dt_control_mouse_leave();
 void dt_control_mouse_enter();
-int dt_control_key_pressed(guint key, guint state);
-int dt_control_key_released(guint key, guint state);
-int dt_control_key_pressed_override(guint key, guint state);
 gboolean dt_control_configure(GtkWidget *da, GdkEventConfigure *event, gpointer user_data);
 void dt_control_log(const char *msg, ...) __attribute__((format(printf, 1, 2)));
+void dt_toast_log(const char *msg, ...) __attribute__((format(printf, 1, 2)));
+void dt_toast_markup_log(const char *msg, ...) __attribute__((format(printf, 1, 2)));
 void dt_control_log_busy_enter();
+void dt_control_toast_busy_enter();
 void dt_control_log_busy_leave();
+void dt_control_toast_busy_leave();
+void dt_control_draw_busy_msg(cairo_t *cr, int width, int height);
 // disable the possibility to change the cursor shape with dt_control_change_cursor
 void dt_control_forbid_change_cursor();
 // enable the possibility to change the cursor shape with dt_control_change_cursor
 void dt_control_allow_change_cursor();
 void dt_control_change_cursor(dt_cursor_t cursor);
+// set darktable.control->cursor to the desired cursor shape
+void dt_control_set_cursor(dt_cursor_t cursor);
+// commit the currently set cursor shape from darktable.control->cursor
+void dt_control_commit_cursor();
 void dt_control_write_sidecar_files();
+void dt_control_save_xmp(const int32_t imgid);
+void dt_control_save_xmps(const GList *imgids, const gboolean check_history);
 void dt_control_delete_images();
 
 /** \brief request redraw of the workspace.
@@ -92,35 +145,31 @@ void dt_control_queue_redraw_widget(GtkWidget *widget);
  */
 void dt_control_navigation_redraw();
 
-void dt_ctl_switch_mode();
+/** \brief request redraw of the log widget.
+    This redraws the message label.
+ */
+void dt_control_log_redraw();
+
+/** \brief request redraw of the toast widget.
+    This redraws the message label.
+ */
+void dt_control_toast_redraw();
+
 void dt_ctl_switch_mode_to(const char *mode);
 void dt_ctl_switch_mode_to_by_view(const dt_view_t *view);
+void dt_ctl_reload_view(const char *mode);
 
 struct dt_control_t;
 
 /** sets the hinter message */
 void dt_control_hinter_message(const struct dt_control_t *s, const char *message);
 
-/** turn the use of key accelerators on */
-void dt_control_key_accelerators_on(struct dt_control_t *s);
-/** turn the use of key accelerators on */
-void dt_control_key_accelerators_off(struct dt_control_t *s);
-
-int dt_control_is_key_accelerators_on(struct dt_control_t *s);
-
-// All the accelerator keys for the key_pressed style shortcuts
-typedef struct dt_control_accels_t
-{
-  GtkAccelKey filmstrip_forward, filmstrip_back, lighttable_up, lighttable_down, lighttable_right, lighttable_left,
-      lighttable_center, lighttable_preview, lighttable_preview_display_focus, lighttable_preview_sticky,
-      lighttable_preview_sticky_focus, lighttable_timeline, lighttable_preview_zoom_100,
-      lighttable_preview_zoom_fit, global_sideborders, global_header, global_accels_window, darkroom_preview,
-      slideshow_start, global_zoom_in, global_zoom_out, darkroom_skip_mouse_events, darkroom_search_modules_focus;
-} dt_control_accels_t;
-
 #define DT_CTL_LOG_SIZE 10
-#define DT_CTL_LOG_MSG_SIZE 200
-#define DT_CTL_LOG_TIMEOUT 5000
+#define DT_CTL_LOG_MSG_SIZE 1000
+#define DT_CTL_LOG_TIMEOUT 8000
+#define DT_CTL_TOAST_SIZE 10
+#define DT_CTL_TOAST_MSG_SIZE 300
+#define DT_CTL_TOAST_TIMEOUT 5000
 /**
  * this manages everything time-consuming.
  * distributes the jobs on all processors,
@@ -128,24 +177,6 @@ typedef struct dt_control_accels_t
  */
 typedef struct dt_control_t
 {
-  // Keyboard accelerator groups
-  GtkAccelGroup *accelerators;
-
-  // Accelerator group path lists
-  GSList *accelerator_list;
-  GSList *dynamic_accelerator_list;
-  GSList *dynamic_accelerator_valid;
-
-  // Cached accelerator keys for key_pressed shortcuts
-  dt_control_accels_t accels;
-
-  // Accel remapping data
-  gchar *accel_remap_str;
-  GtkTreePath *accel_remap_path;
-
-  char vimkey[256];
-  int vimkey_cnt;
-
   // gui related stuff
   double tabborder;
   int32_t width, height;
@@ -154,13 +185,9 @@ typedef struct dt_control_t
   double button_x, button_y;
   int history_start;
   int32_t mouse_over_id;
+  int32_t keyboard_over_id;
   gboolean lock_cursor_shape;
-
-  // TODO: move these to some darkroom struct
-  // synchronized navigation
-  float dev_zoom_x, dev_zoom_y, dev_zoom_scale;
-  dt_dev_zoom_t dev_zoom;
-  int dev_closeup;
+  dt_cursor_t cursor; // cursor to draw at the end of mouse_moved
 
   // message log
   int log_pos, log_ack;
@@ -169,10 +196,16 @@ typedef struct dt_control_t
   int log_busy;
   dt_pthread_mutex_t log_mutex;
 
+  // toast log
+  int toast_pos, toast_ack;
+  char toast_message[DT_CTL_TOAST_SIZE][DT_CTL_TOAST_MSG_SIZE];
+  guint toast_message_timeout_id;
+  int toast_busy;
+  dt_pthread_mutex_t toast_mutex;
+
   // gui settings
   dt_pthread_mutex_t global_mutex, image_mutex;
   double last_expose_time;
-  int key_accelerators_on;
 
   // job management
   int32_t running;
@@ -219,6 +252,8 @@ typedef struct dt_control_t
   } progress_system;
 
   /* proxy */
+  // TODO: this is unused now, but deleting it makes g_free(darktable.control)
+  // segfault on double free or corruption. Find out why.
   struct
   {
 
@@ -249,34 +284,15 @@ int dt_control_running();
 int32_t dt_control_get_mouse_over_id();
 void dt_control_set_mouse_over_id(int32_t value);
 
-float dt_control_get_dev_zoom_x();
-void dt_control_set_dev_zoom_x(float value);
+int32_t dt_control_get_keyboard_over_id();
+void dt_control_set_keyboard_over_id(int32_t value);
 
-float dt_control_get_dev_zoom_y();
-void dt_control_set_dev_zoom_y(float value);
-
-float dt_control_get_dev_zoom_scale();
-void dt_control_set_dev_zoom_scale(float value);
-
-int dt_control_get_dev_closeup();
-void dt_control_set_dev_closeup(int value);
-
-dt_dev_zoom_t dt_control_get_dev_zoom();
-void dt_control_set_dev_zoom(dt_dev_zoom_t value);
-
-static inline int32_t dt_ctl_get_num_procs()
-{
-#ifdef _OPENMP
-  return omp_get_num_procs();
-#else
-#ifdef _SC_NPROCESSORS_ONLN
-  return sysconf(_SC_NPROCESSORS_ONLN);
-#else
-  return 1;
-#endif
-#endif
+#ifdef __cplusplus
 }
+#endif
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

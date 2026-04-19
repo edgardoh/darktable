@@ -1,17 +1,27 @@
 /*
     This file is part of darktable,
-    copyright (c) 2012 tobias ellinghaus.
-
+    Copyright (C) 2012 Moritz Lipp.
+    Copyright (C) 2012-2014, 2016-2017 Tobias Ellinghaus.
+    Copyright (C) 2014 johannes hanika.
+    Copyright (C) 2014, 2016 Roman Lebedev.
+    Copyright (C) 2014 Ulrich Pegelow.
+    Copyright (C) 2020 Heiko Bauke.
+    Copyright (C) 2020-2021 Pascal Obry.
+    Copyright (C) 2021 François Guerraz.
+    Copyright (C) 2021 Miloš Komarčević.
+    Copyright (C) 2022 Martin Bařinka.
+    Copyright (C) 2023 Alynx Zhou.
+    
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
     the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
-
+    
     darktable is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
     GNU General Public License for more details.
-
+    
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
@@ -21,6 +31,7 @@
 #include "common/darktable.h"
 #include "common/exif.h"
 #include "common/imageio_j2k.h"
+#include "develop/imageop.h"         // for IOP_CS_RGB
 
 #include <assert.h>
 #include <math.h>
@@ -69,15 +80,14 @@ sample debug callback expecting no client object
 
 static int get_file_format(const char *filename)
 {
-  unsigned int i;
   static const char *extension[] = { "j2k", "jp2", "jpt", "j2c", "jpc" };
   static const int format[] = { J2K_CFMT, JP2_CFMT, JPT_CFMT, J2K_CFMT, J2K_CFMT };
   char *ext = strrchr(filename, '.');
-  if(ext == NULL) return -1;
+  if(IS_NULL_PTR(ext)) return -1;
   ext++;
   if(*ext)
   {
-    for(i = 0; i < sizeof(format) / sizeof(*format); i++)
+    for(unsigned int i = 0; i < sizeof(format) / sizeof(*format); i++)
     {
       if(strncasecmp(ext, extension[i], 3) == 0)
       {
@@ -111,7 +121,7 @@ dt_imageio_retval_t dt_imageio_open_j2k(dt_image_t *img, const char *filename, d
   if(!img->exif_inited) (void)dt_exif_read(img, filename);
 
   fsrc = g_fopen(filename, "rb");
-  if(!fsrc)
+  if(IS_NULL_PTR(fsrc))
   {
     fprintf(stderr, "[j2k_open] Error: failed to open `%s' for reading\n", filename);
     return DT_IMAGEIO_FILE_NOT_FOUND;
@@ -153,7 +163,7 @@ dt_imageio_retval_t dt_imageio_open_j2k(dt_image_t *img, const char *filename, d
   }
 
   d_codec = opj_create_decompress(codec);
-  if(!d_codec)
+  if(IS_NULL_PTR(d_codec))
   {
     fprintf(stderr, "[j2k_open] Error: failed to create the decoder\n");
     return DT_IMAGEIO_FILE_CORRUPTED;
@@ -164,6 +174,16 @@ dt_imageio_retval_t dt_imageio_open_j2k(dt_image_t *img, const char *filename, d
   // opj_set_warning_handler(d_codec, error_callback, stderr);
   // opj_set_info_handler(d_codec, error_callback, stderr);
 
+  /* Decode JPEG-2000 with using multiple threads */
+  if(!opj_codec_set_threads(d_codec, darktable.num_openmp_threads))
+  {
+    /* This may not seem like a critical error but failure to initialise the treads
+     is a symptom of major resource exhaustion, bail out as quickly as possible */
+    fprintf(stderr, "[j2k_open] Error: failed to setup the threads for decoder %s\n", parameters.infile);
+    opj_destroy_codec(d_codec);
+    return DT_IMAGEIO_FILE_CORRUPTED;
+  }
+
   /* setup the decoder decoding parameters using user parameters */
   if(!opj_setup_decoder(d_codec, &parameters))
   {
@@ -173,7 +193,7 @@ dt_imageio_retval_t dt_imageio_open_j2k(dt_image_t *img, const char *filename, d
   }
 
   d_stream = opj_stream_create_default_file_stream(parameters.infile, 1);
-  if(!d_stream)
+  if(IS_NULL_PTR(d_stream))
   {
     fprintf(stderr, "[j2k_open] Error: failed to create the stream from the file %s\n", parameters.infile);
     opj_destroy_codec(d_codec);
@@ -203,7 +223,7 @@ dt_imageio_retval_t dt_imageio_open_j2k(dt_image_t *img, const char *filename, d
   /* Close the byte stream */
   opj_stream_destroy(d_stream);
 
-  if(!image)
+  if(IS_NULL_PTR(image))
   {
     fprintf(stderr, "[j2k_open] Error: failed to decode image `%s'\n", filename);
     ret = DT_IMAGEIO_FILE_CORRUPTED;
@@ -221,8 +241,7 @@ dt_imageio_retval_t dt_imageio_open_j2k(dt_image_t *img, const char *filename, d
     color_apply_icc_profile(image);
 #endif
 
-    free(image->icc_profile_buf);
-    image->icc_profile_buf = NULL;
+    dt_free(image->icc_profile_buf);
     image->icc_profile_len = 0;
   }
 
@@ -259,11 +278,25 @@ dt_imageio_retval_t dt_imageio_open_j2k(dt_image_t *img, const char *filename, d
   img->width = image->x1;
   img->height = image->y1;
 
-  img->buf_dsc.channels = 4;
-  img->buf_dsc.datatype = TYPE_FLOAT;
+  img->dsc.channels = 4;
+  img->dsc.datatype = TYPE_FLOAT;
+  img->dsc.bpp = 4 * sizeof(float);
+  img->dsc.cst = IOP_CS_RGB; // j2k is always RGB
+  img->dsc.filters = 0u;
+  img->flags &= ~DT_IMAGE_RAW;
+  img->flags &= ~DT_IMAGE_HDR;
+  img->flags &= ~DT_IMAGE_S_RAW;
+  img->flags |= DT_IMAGE_LDR;
+  img->loader = LOADER_J2K;
+
+  if(IS_NULL_PTR(mbuf))
+  {
+    ret = DT_IMAGEIO_OK;
+    goto end_of_the_world;
+  }
 
   float *buf = (float *)dt_mipmap_cache_alloc(mbuf, img);
-  if(!buf)
+  if(IS_NULL_PTR(buf))
   {
     ret = DT_IMAGEIO_CACHE_FULL;
     goto end_of_the_world;
@@ -318,7 +351,6 @@ int dt_imageio_j2k_read_profile(const char *filename, uint8_t **out)
   opj_codec_t *d_codec = NULL;
   OPJ_CODEC_FORMAT codec;
   opj_stream_t *d_stream = NULL; /* Stream */
-  gboolean res = FALSE;
   unsigned int length = 0;
   *out = NULL;
 
@@ -333,7 +365,7 @@ int dt_imageio_j2k_read_profile(const char *filename, uint8_t **out)
   /* read the input file and put it in memory */
   /* ---------------------------------------- */
   fsrc = g_fopen(filename, "rb");
-  if(!fsrc)
+  if(IS_NULL_PTR(fsrc))
   {
     fprintf(stderr, "[j2k_read_profile] Error: failed to open `%s' for reading\n", filename);
     goto another_end_of_the_world;
@@ -366,7 +398,7 @@ int dt_imageio_j2k_read_profile(const char *filename, uint8_t **out)
 
   /* get a decoder handle */
   d_codec = opj_create_decompress(codec);
-  if(!d_codec)
+  if(IS_NULL_PTR(d_codec))
   {
     fprintf(stderr, "[j2k_read_profile] Error: failed to create the decoder\n");
     return DT_IMAGEIO_FILE_CORRUPTED;
@@ -380,7 +412,7 @@ int dt_imageio_j2k_read_profile(const char *filename, uint8_t **out)
   }
 
   d_stream = opj_stream_create_default_file_stream(parameters.infile, 1);
-  if(!d_stream)
+  if(IS_NULL_PTR(d_stream))
   {
     fprintf(stderr, "[j2k_read_profile] Error: failed to create the stream from the file %s\n", parameters.infile);
     return DT_IMAGEIO_FILE_CORRUPTED;
@@ -414,20 +446,17 @@ int dt_imageio_j2k_read_profile(const char *filename, uint8_t **out)
   /* Close the byte stream */
   opj_stream_destroy(d_stream);
 
-  if(!image)
+  if(IS_NULL_PTR(image))
   {
     fprintf(stderr, "[j2k_read_profile] Error: failed to decode image `%s'\n", filename);
     goto another_end_of_the_world;
   }
 
-  if(image->icc_profile_buf)
+  if(image->icc_profile_len > 0 && image->icc_profile_buf)
   {
-    res = TRUE;
     length = image->icc_profile_len;
-    *out = image->icc_profile_buf;
-
-    image->icc_profile_buf = NULL;
-    image->icc_profile_len = 0;
+    *out = (uint8_t *)g_malloc(image->icc_profile_len);
+    memcpy(*out, image->icc_profile_buf, image->icc_profile_len);
   }
 
 another_end_of_the_world:
@@ -437,7 +466,7 @@ another_end_of_the_world:
   /* free image data structure */
   opj_image_destroy(image);
 
-  return res ? length : 0;
+  return length;
 }
 
 
@@ -517,11 +546,11 @@ static void sycc444_to_rgb(opj_image_t *img)
     ++g;
     ++b;
   }
-  free(img->comps[0].data);
+  dt_free(img->comps[0].data);
   img->comps[0].data = d0;
-  free(img->comps[1].data);
+  dt_free(img->comps[1].data);
   img->comps[1].data = d1;
-  free(img->comps[2].data);
+  dt_free(img->comps[2].data);
   img->comps[2].data = d2;
 } /* sycc444_to_rgb() */
 
@@ -568,11 +597,11 @@ static void sycc422_to_rgb(opj_image_t *img)
       ++cr;
     }
   }
-  free(img->comps[0].data);
+  dt_free(img->comps[0].data);
   img->comps[0].data = d0;
-  free(img->comps[1].data);
+  dt_free(img->comps[1].data);
   img->comps[1].data = d1;
-  free(img->comps[2].data);
+  dt_free(img->comps[2].data);
   img->comps[2].data = d2;
 
   img->comps[1].w = maxw;
@@ -587,36 +616,30 @@ static void sycc422_to_rgb(opj_image_t *img)
 
 static void sycc420_to_rgb(opj_image_t *img)
 {
-  int *d0, *d1, *d2, *r, *g, *b, *nr, *ng, *nb;
-  const int *y, *cb, *cr, *ny;
-  size_t maxw, maxh, max;
-  int offset, upb;
-  int i, j;
+  const int offset = 1 << (img->comps[0].prec - 1);
+  const int upb = (1 << img->comps[0].prec) - 1;
 
-  i = img->comps[0].prec;
-  offset = 1 << (i - 1);
-  upb = (1 << i) - 1;
+  size_t maxw = img->comps[0].w;
+  size_t maxh = img->comps[0].h;
+  size_t max = maxw * maxh;
 
-  maxw = img->comps[0].w;
-  maxh = img->comps[0].h;
-  max = maxw * maxh;
+  const int *y = img->comps[0].data;
+  const int *cb = img->comps[1].data;
+  const int *cr = img->comps[2].data;
 
-  y = img->comps[0].data;
-  cb = img->comps[1].data;
-  cr = img->comps[2].data;
-
+  int *d0, *d1, *d2, *r, *g, *b;
   d0 = r = (int *)calloc(max, sizeof(int));
   d1 = g = (int *)calloc(max, sizeof(int));
   d2 = b = (int *)calloc(max, sizeof(int));
 
-  for(i = 0; i < maxh; i += 2)
+  for(int i = 0; i < maxh; i += 2)
   {
-    ny = y + maxw;
-    nr = r + maxw;
-    ng = g + maxw;
-    nb = b + maxw;
+    const int *ny = y + maxw;
+    int *nr = r + maxw;
+    int *ng = g + maxw;
+    int *nb = b + maxw;
 
-    for(j = 0; j < maxw; j += 2)
+    for(int j = 0; j < maxw; j += 2)
     {
       sycc_to_rgb(offset, upb, *y, *cb, *cr, r, g, b);
       ++y;
@@ -649,11 +672,11 @@ static void sycc420_to_rgb(opj_image_t *img)
     g += maxw;
     b += maxw;
   }
-  free(img->comps[0].data);
+  dt_free(img->comps[0].data);
   img->comps[0].data = d0;
-  free(img->comps[1].data);
+  dt_free(img->comps[1].data);
   img->comps[1].data = d1;
-  free(img->comps[2].data);
+  dt_free(img->comps[2].data);
   img->comps[2].data = d2;
 
   img->comps[1].w = maxw;
@@ -699,6 +722,8 @@ static void color_sycc_to_rgb(opj_image_t *img)
   img->color_space = OPJ_CLRSPC_SRGB;
 } /* color_sycc_to_rgb() */
 
-// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.sh
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on
